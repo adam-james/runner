@@ -157,6 +157,9 @@ to see its whole history, including runs still in progress. Launching without
 `--session` starts on a new session, which its first prompt creates. It takes the
 same `--agent` and `--deadline-secs` flags as `chat`. Unlike `chat`, it also
 shows failed and cancelled turns, marked as not saved to the conversation.
+Replies are rendered as Markdown: headings, emphasis, lists, quotes, code and
+tables. A link shows its full URL after its text, so it can be copied, and a
+table too wide for the pane is shown as one "Header: value" record per row.
 
 | Key | Does |
 | --- | --- |

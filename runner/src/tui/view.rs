@@ -11,6 +11,7 @@ use ratatui::widgets::{
 };
 
 use super::app::{App, Block, Focus, Outcome, Popup, Turn};
+use super::markdown;
 use crate::db::{Notification, Run, Session};
 use crate::notify;
 use crate::ui::{agent_details, size};
@@ -216,6 +217,7 @@ fn draw_runs(frame: &mut Frame, app: &App, area: Rect, now: i64) {
 }
 
 fn draw_conversation(frame: &mut Frame, app: &mut App, area: Rect, now: i64) {
+    let width = area.width.saturating_sub(2) as usize;
     let mut lines = Vec::new();
     // Where the revealed run's lines start.
     let mut revealed = None;
@@ -226,7 +228,7 @@ fn draw_conversation(frame: &mut Frame, app: &mut App, area: Rect, now: i64) {
         if app.reveal.as_ref() == Some(&turn.run.id) {
             revealed = Some(lines.len());
         }
-        turn_lines(turn, now, &mut lines);
+        turn_lines(turn, now, width, &mut lines);
     }
     if lines.is_empty() {
         let hint = if app.session.is_none() {
@@ -288,7 +290,7 @@ fn draw_conversation(frame: &mut Frame, app: &mut App, area: Rect, now: i64) {
 }
 
 /// The prompt, then what the run has done so far.
-fn turn_lines(turn: &Turn, now: i64, lines: &mut Vec<Line<'static>>) {
+fn turn_lines(turn: &Turn, now: i64, width: usize, lines: &mut Vec<Line<'static>>) {
     for (index, line) in turn.run.prompt.lines().enumerate() {
         let marker = if index == 0 { "> " } else { "  " };
         lines.push(Line::from(vec![
@@ -299,9 +301,7 @@ fn turn_lines(turn: &Turn, now: i64, lines: &mut Vec<Line<'static>>) {
     let active = !turn.run.terminal();
     for block in &turn.blocks {
         match block {
-            Block::Text(text) => {
-                lines.extend(text.lines().map(|line| Line::from(line.to_string())))
-            }
+            Block::Text(text) => lines.extend(markdown::lines(text, width)),
             Block::Dim(text) => lines.push(Line::from(text.clone().dim())),
             Block::Tool { call, outcome } => {
                 let result = match outcome {
