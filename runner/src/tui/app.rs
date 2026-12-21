@@ -224,6 +224,8 @@ pub struct App {
     pub turns: Vec<Turn>,
     pub run_cursor: usize,
     pub focus: Focus,
+    /// Sessions and Runs are shown; while hidden, they still show when focused.
+    pub sidebar: bool,
     pub input: String,
     /// The input cursor, in chars.
     pub cursor: usize,
@@ -262,6 +264,7 @@ impl App {
             turns: Vec::new(),
             run_cursor: 0,
             focus: Focus::Input,
+            sidebar: true,
             input: String::new(),
             cursor: 0,
             scroll: 0,
@@ -532,6 +535,7 @@ impl App {
             KeyCode::Char('g') if ctrl => self.popup = Some(Popup::Notifications(0)),
             KeyCode::Char('a') if ctrl => self.open_agents(),
             KeyCode::Char('o') if ctrl => self.focus_sessions(),
+            KeyCode::Char('b') if ctrl => self.toggle_sidebar(),
             KeyCode::Tab => self.cycle_focus(1),
             KeyCode::BackTab => self.cycle_focus(FOCUS_ORDER.len() - 1),
             KeyCode::PageUp => self.scroll = self.scroll.saturating_add(PAGE),
@@ -543,14 +547,36 @@ impl App {
     }
 
     fn cycle_focus(&mut self, step: usize) {
-        let index = FOCUS_ORDER
+        let mut index = FOCUS_ORDER
             .iter()
             .position(|f| *f == self.focus)
             .unwrap_or(0);
-        match FOCUS_ORDER[(index + step) % FOCUS_ORDER.len()] {
-            Focus::Sessions => self.focus_sessions(),
-            focus => self.focus = focus,
+        loop {
+            index = (index + step) % FOCUS_ORDER.len();
+            match FOCUS_ORDER[index] {
+                // A hidden sidebar's panes are skipped.
+                Focus::Sessions | Focus::Runs if !self.sidebar => {}
+                Focus::Sessions => return self.focus_sessions(),
+                focus => return self.focus = focus,
+            }
         }
+    }
+
+    /// Hiding the sidebar moves focus out of it, to the prompt.
+    fn toggle_sidebar(&mut self) {
+        self.sidebar = !self.sidebar;
+        if !self.sidebar && self.sidebar_focused() {
+            self.focus = Focus::Input;
+        }
+    }
+
+    /// Sessions and Runs are drawn: shown, or hidden but focused.
+    pub fn sidebar_shown(&self) -> bool {
+        self.sidebar || self.sidebar_focused()
+    }
+
+    fn sidebar_focused(&self) -> bool {
+        matches!(self.focus, Focus::Sessions | Focus::Runs)
     }
 
     fn focus_sessions(&mut self) {
@@ -651,6 +677,7 @@ impl App {
             KeyCode::Char('?') => self.popup = Some(Popup::Help),
             KeyCode::Char('n') => return vec![self.select(None)],
             KeyCode::Char('a') => self.open_agents(),
+            KeyCode::Char('b') => self.toggle_sidebar(),
             KeyCode::Char('i') | KeyCode::Esc => self.focus = Focus::Input,
             KeyCode::End => self.scroll = 0,
             KeyCode::Home => self.scroll = u16::MAX,
@@ -1275,5 +1302,29 @@ mod tests {
         assert_eq!(app.update(ctrl('c')), vec![Action::Quit]);
         app.update(press(KeyCode::Tab));
         assert_eq!(app.update(press(KeyCode::Char('q'))), vec![Action::Quit]);
+    }
+
+    #[test]
+    fn a_hidden_sidebar_is_skipped_but_shows_while_focused() {
+        let mut app = app(Some("s"));
+        app.update(press(KeyCode::Tab));
+        assert_eq!(app.focus, Focus::Sessions);
+        app.update(ctrl('b'));
+        assert!(!app.sidebar && !app.sidebar_shown());
+        assert_eq!(app.focus, Focus::Input, "hiding moves focus out of it");
+        app.update(press(KeyCode::Tab));
+        assert_eq!(app.focus, Focus::Conversation);
+        app.update(press(KeyCode::Tab));
+        assert_eq!(app.focus, Focus::Input);
+        app.update(press(KeyCode::BackTab));
+        assert_eq!(app.focus, Focus::Conversation);
+        app.update(ctrl('o'));
+        assert!(app.sidebar_shown(), "picking a session shows it");
+        app.update(press(KeyCode::Enter));
+        assert!(!app.sidebar_shown());
+        app.update(press(KeyCode::Esc));
+        assert_eq!(app.focus, Focus::Conversation);
+        app.update(press(KeyCode::Char('b')));
+        assert!(app.sidebar);
     }
 }

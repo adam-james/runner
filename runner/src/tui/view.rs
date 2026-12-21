@@ -25,6 +25,7 @@ const HELP: &[(&str, &str)] = &[
     ("Ctrl-N", "new session, to run something alongside this one"),
     ("Ctrl-O", "pick a past session (↑/↓, Enter)"),
     ("Ctrl-A", "new session with another agent"),
+    ("Ctrl-B", "hide or show the sessions and runs"),
     (
         "Ctrl-G",
         "notifications: Enter opens the run, r read, R all read",
@@ -35,7 +36,7 @@ const HELP: &[(&str, &str)] = &[
     ("Home / End", "top of the conversation / follow new output"),
     ("Tab / Shift-Tab", "move between panes"),
     ("Esc", "leave the prompt box, for one-letter keys:"),
-    ("  n a q", "new session · agent · quit"),
+    ("  n a b q", "new session · agent · sidebar · quit"),
     ("  c", "cancel the highlighted run (Runs pane)"),
     ("Ctrl-C", "quit; runs keep going in the daemon"),
 ];
@@ -44,10 +45,13 @@ const HELP: &[(&str, &str)] = &[
 pub fn draw(frame: &mut Frame, app: &mut App, now: i64) {
     let [main, status] =
         Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(frame.area());
+    let sidebar = if app.sidebar_shown() {
+        SIDEBAR_WIDTH
+    } else {
+        0
+    };
     let [side, right] =
-        Layout::horizontal([Constraint::Length(SIDEBAR_WIDTH), Constraint::Min(0)]).areas(main);
-    let [sessions, runs] =
-        Layout::vertical([Constraint::Percentage(60), Constraint::Percentage(40)]).areas(side);
+        Layout::horizontal([Constraint::Length(sidebar), Constraint::Min(0)]).areas(main);
     let input_width = right.width.saturating_sub(2).max(1) as usize;
     let (input_lines, (cursor_row, cursor_col)) = wrap_input(&app.input, app.cursor, input_width);
     let rows = input_lines.len().max(cursor_row + 1);
@@ -57,8 +61,12 @@ pub fn draw(frame: &mut Frame, app: &mut App, now: i64) {
     ])
     .areas(right);
 
-    draw_sessions(frame, app, sessions, now);
-    draw_runs(frame, app, runs, now);
+    if sidebar > 0 {
+        let [sessions, runs] =
+            Layout::vertical([Constraint::Percentage(60), Constraint::Percentage(40)]).areas(side);
+        draw_sessions(frame, app, sessions, now);
+        draw_runs(frame, app, runs, now);
+    }
     draw_conversation(frame, app, conversation, now);
 
     let top = cursor_row.saturating_sub(INPUT_ROWS - 1);
@@ -103,7 +111,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, now: i64) {
             }
             spans.extend([
                 details.dim(),
-                "  ·  ^N new · ^O sessions · ^A agent · ^G notifications · ? help".dim(),
+                "  ·  ^N new · ^O sessions · ^A agent · ^B sidebar · ^G notifications · ? help"
+                    .dim(),
             ]);
             Line::from(spans)
         }
@@ -661,6 +670,26 @@ mod tests {
         let top = screen(&mut app, 0);
         assert!(top.contains("> prompt 0 "), "{top}");
         assert!(top.contains("End to follow"));
+    }
+
+    #[test]
+    fn a_hidden_sidebar_gives_the_conversation_the_width() {
+        let mut app = App::new(vec![], "default".into(), Some("trip".into()));
+        app.update(Msg::Runs(
+            "trip".into(),
+            vec![run("r1", "hello", "completed")],
+        ));
+        assert!(screen(&mut app, 0).contains(" Runs "));
+        app.sidebar = false;
+        let hidden = screen(&mut app, 0);
+        assert!(
+            !hidden.contains(" Runs ") && !hidden.contains(" Sessions "),
+            "{hidden}"
+        );
+        assert!(
+            hidden.lines().nth(1).unwrap().starts_with("│> hello"),
+            "{hidden}"
+        );
     }
 
     #[test]
