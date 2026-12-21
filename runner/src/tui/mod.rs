@@ -4,6 +4,7 @@
 //! quits, and reopening a session shows all of them again.
 
 mod app;
+mod markdown;
 mod view;
 
 use std::io::{self, Write};
