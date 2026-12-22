@@ -3,6 +3,7 @@ wit_bindgen::generate!({
     path: "../../wit",
 });
 
+use std::io::Write;
 use std::path::Path;
 
 use exports::local::agent::tool_api::{Guest, ToolDescription};
@@ -17,7 +18,8 @@ impl Guest for EditFile {
                           `old_string` must match the file exactly, whitespace included, and \
                           appear in it only once, unless `replace_all` is set; include enough \
                           surrounding lines to make it unique. Paths start at /. Read the file \
-                          first, and leave out the line numbers read_file adds."
+                          first, and leave out the line numbers read_file adds. To create a \
+                          file that doesn't exist yet, leave `old_string` empty."
                 .to_string(),
             input_schema_json: serde_json::json!({
                 "type": "object",
@@ -28,11 +30,13 @@ impl Guest for EditFile {
                     },
                     "old_string": {
                         "type": "string",
-                        "description": "Text to replace, exactly as it is in the file.",
+                        "description": "Text to replace, exactly as it is in the file. Empty \
+                                        only to create a new file.",
                     },
                     "new_string": {
                         "type": "string",
-                        "description": "What to replace it with. Empty deletes it.",
+                        "description": "What to replace it with, or a new file's contents. \
+                                        Empty deletes the old text.",
                     },
                     "replace_all": {
                         "type": "boolean",
@@ -69,7 +73,30 @@ fn run(input_json: &str) -> anyhow::Result<String> {
 
     // The only directory there is is mounted at /, so a relative path can
     // only mean one under it.
-    edit_file(&Path::new("/").join(path), old, new, replace_all)
+    let path = Path::new("/").join(path);
+    if old.is_empty() {
+        return create_file(&path, new);
+    }
+    edit_file(&path, old, new, replace_all)
+}
+
+/// Creates `path`, and any missing parent directories. Never touches a file
+/// that's already there, so an empty `old_string` can't wipe one.
+fn create_file(path: &Path, content: &str) -> anyhow::Result<String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| anyhow::anyhow!("{}: {e}", parent.display()))?;
+    }
+    let mut file = std::fs::File::create_new(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => anyhow::anyhow!(
+            "{} already exists, so 'old_string' can't be empty; give the text to replace",
+            path.display()
+        ),
+        _ => anyhow::anyhow!("{}: {e}", path.display()),
+    })?;
+    file.write_all(content.as_bytes())
+        .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+    Ok(format!("Created {}", path.display()))
 }
 
 fn edit_file(path: &Path, old: &str, new: &str, replace_all: bool) -> anyhow::Result<String> {
@@ -100,7 +127,7 @@ fn replace(
     replace_all: bool,
 ) -> anyhow::Result<(String, Vec<usize>)> {
     if old.is_empty() {
-        anyhow::bail!("'old_string' is empty; use write_file to write a whole file");
+        anyhow::bail!("'old_string' is empty");
     }
     if old == new {
         anyhow::bail!("'old_string' and 'new_string' are the same, so nothing would change");
@@ -170,6 +197,20 @@ mod tests {
         let out = edit_file(&file, "two", "2", false).unwrap();
         assert!(out.ends_with("replaced at line 2"), "{out}");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\n2\nthree\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn creates_a_missing_file_but_never_replaces_one() {
+        let dir = temp_dir("create");
+        let file = dir.join("notes/a.txt");
+        let out = create_file(&file, "one\n").unwrap();
+        assert!(out.starts_with("Created "), "{out}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\n");
+
+        let err = create_file(&file, "two\n").unwrap_err().to_string();
+        assert!(err.contains("already exists"), "{err}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\n");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

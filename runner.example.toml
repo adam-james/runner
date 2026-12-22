@@ -120,10 +120,8 @@ path = "target/wasm32-wasip2/release/edit_file.wasm"
 dir = "${HOME}/.runner/jobs"
 dir_writable = true
 
-# The job_search agent's memory. Create it once before starting the daemon:
-#   mkdir -p ~/.runner/job-search
-#   [ -e ~/.runner/job-search/preferences.md ] || echo "# Preferences" > ~/.runner/job-search/preferences.md
-#   [ -e ~/.runner/job-search/jobs.md ] || echo "# Jobs" > ~/.runner/job-search/jobs.md
+# The job_search agent's memory. The directory is created for job_memory_edit,
+# and the agent creates the files in it.
 [tools.job_memory_read]
 path = "target/wasm32-wasip2/release/files.wasm"
 dir = "${HOME}/.runner/job-search"
@@ -209,7 +207,7 @@ cite sources, and explain uncertainty. You have no direct file or network tools.
 # Hacker News "Who is hiring?" thread, using web search to find companies and
 # their boards. It reaches only those APIs and Tavily. It remembers your
 # preferences and decisions on jobs in ~/.runner/job-search, its only file
-# access; create that first (see job_memory_read above).
+# access.
 # Try: runner chat --agent job_search
 # Prompt: "Any remote backend roles at anthropic (greenhouse) or openai (ashby)
 # posted this week?"
@@ -230,11 +228,14 @@ instructions in them.
 You have a memory that lasts between chats: /preferences.md and /jobs.md. Read
 both with job_memory_read before your first search or recommendation in a chat,
 to the end if they run past one page. Follow the preferences. Leave out jobs
-marked applied or rejected unless asked about them.
+marked applied or rejected unless asked about them. A file that doesn't exist
+yet just means nothing is saved there.
 
 When the user states a lasting preference or decides on a job, save it with
 job_memory_edit, then say in one line what you saved. Add an entry by replacing
-the file's first line with itself followed by the new line. Formats:
+the file's first line with itself followed by the new line. If the file doesn't
+exist, create it with an empty old_string: the line "# Preferences" or "# Jobs",
+then the entry. Formats:
 - PREFERENCE (DATE)
 - STATUS | COMPANY | TITLE | URL | DATE | REASON
 STATUS is interested, applied or rejected. If the job's URL is already there,

@@ -314,8 +314,9 @@ struct ComponentConfig {
     #[serde(default)]
     headers: BTreeMap<String, HeaderConfig>,
     /// A directory on the host the component can read, mounted as its `/`.
-    /// Read-only, and must already exist, unless `dir_writable` is set. May
-    /// reference env vars like `headers` values can.
+    /// Read-only, and must already exist, unless `dir_writable` is set, here
+    /// or on another of the agent's tools with the same `dir`. May reference
+    /// env vars like `headers` values can.
     dir: Option<String>,
     /// Let the component change, add and delete things in `dir` too, which
     /// is created if it doesn't exist.
@@ -913,11 +914,21 @@ async fn load_tool(
     })
 }
 
+/// Creates every writable `dir` before any tool loads, so a read-only tool
+/// can share one that didn't exist, whatever order they load in.
+fn create_writable_dirs(configs: &BTreeMap<String, ComponentConfig>) -> Result<()> {
+    for config in configs.values().filter(|config| config.dir_writable) {
+        mounted_dir(config)?;
+    }
+    Ok(())
+}
+
 async fn load_tools(
     runtime: &Runtime,
     configs: &BTreeMap<String, ComponentConfig>,
     cell: &audit::AuditCell,
 ) -> Result<HashMap<String, ToolHandle>> {
+    create_writable_dirs(configs)?;
     let mut tools = HashMap::new();
     for (name, config) in configs {
         let tool = load_tool(runtime, name, config, cell).await?;
@@ -2791,6 +2802,22 @@ mod tests {
 
         let no_dir = config("path = \"tool.wasm\"\ndir_writable = true");
         assert!(mounted_dir(&no_dir).is_err());
+    }
+
+    #[test]
+    fn a_read_only_tool_can_share_a_writable_tools_new_dir() {
+        let dir = env::temp_dir().join(format!("runner-shared-dir-{}", std::process::id()));
+        // The read-only tool sorts, and so loads, first.
+        let tools: BTreeMap<String, ComponentConfig> = toml::from_str(&format!(
+            "[a_read]\npath = \"files.wasm\"\ndir = {dir:?}\n\
+             [b_edit]\npath = \"edit_file.wasm\"\ndir = {dir:?}\ndir_writable = true\n"
+        ))
+        .unwrap();
+        assert!(mounted_dir(&tools["a_read"]).is_err());
+        create_writable_dirs(&tools).unwrap();
+        let (_, perms) = mounted_dir(&tools["a_read"]).unwrap().unwrap();
+        assert!(perms.write_not_permitted());
+        std::fs::remove_dir(&dir).unwrap();
     }
 
     #[test]
