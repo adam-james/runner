@@ -10,6 +10,7 @@ struct Search;
 
 const DEFAULT_MAX_RESULTS: u64 = 5;
 const MAX_MAX_RESULTS: u64 = 10;
+const TIME_RANGES: [&str; 4] = ["day", "week", "month", "year"];
 
 impl Guest for Search {
     fn describe() -> ToolDescription {
@@ -29,6 +30,12 @@ impl Guest for Search {
                         "type": "string",
                         "enum": ["general", "news"],
                         "description": "Use 'news' for recent events and current affairs. Defaults to 'general'.",
+                    },
+                    "time_range": {
+                        "type": "string",
+                        "enum": TIME_RANGES,
+                        "description": "Only results from the last day, week, month or year. \
+                                        Leave it out for any date.",
                     },
                     "max_results": {
                         "type": "integer",
@@ -50,6 +57,17 @@ impl Guest for Search {
 
 async fn run(input_json: String) -> anyhow::Result<String> {
     let input: serde_json::Value = serde_json::from_str(&input_json)?;
+    let (query, body) = request_body(&input)?;
+
+    // No credentials here -- the host adds `authorization` to this request on
+    // its way out, per this tool's `headers` in the runner config.
+    let results = post_json("https://api.tavily.com/search", &body).await?;
+
+    Ok(format_results(query, &results))
+}
+
+/// The query, and the body of the Tavily request for it.
+fn request_body(input: &serde_json::Value) -> anyhow::Result<(&str, serde_json::Value)> {
     let query = input["query"]
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("missing 'query' field"))?;
@@ -58,25 +76,30 @@ async fn run(input_json: String) -> anyhow::Result<String> {
         Some("news") => "news",
         Some(other) => anyhow::bail!("unsupported topic '{other}'"),
     };
+    let time_range = match &input["time_range"] {
+        serde_json::Value::Null => None,
+        value => Some(
+            value
+                .as_str()
+                .filter(|range| TIME_RANGES.contains(range))
+                .ok_or_else(|| anyhow::anyhow!("unsupported time_range {value}"))?,
+        ),
+    };
     let max_results = input["max_results"]
         .as_u64()
         .unwrap_or(DEFAULT_MAX_RESULTS)
         .clamp(1, MAX_MAX_RESULTS);
 
-    // No credentials here -- the host adds `authorization` to this request on
-    // its way out, per this tool's `headers` in the runner config.
-    let results = post_json(
-        "https://api.tavily.com/search",
-        &serde_json::json!({
-            "query": query,
-            "topic": topic,
-            "max_results": max_results,
-            "search_depth": "basic",
-        }),
-    )
-    .await?;
-
-    Ok(format_results(query, &results))
+    let mut body = serde_json::json!({
+        "query": query,
+        "topic": topic,
+        "max_results": max_results,
+        "search_depth": "basic",
+    });
+    if let Some(time_range) = time_range {
+        body["time_range"] = time_range.into();
+    }
+    Ok((query, body))
 }
 
 /// e.g. "1. Title (2026-10-17)\n   https://...\n   snippet...", one block per result.
@@ -125,6 +148,30 @@ export!(Search);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn time_range_is_sent_only_when_asked_for() {
+        let plain = serde_json::json!({"query": "rust"});
+        let (query, body) = request_body(&plain).unwrap();
+        assert_eq!(query, "rust");
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "query": "rust",
+                "topic": "general",
+                "max_results": 5,
+                "search_depth": "basic",
+            })
+        );
+        let recent = serde_json::json!({"query": "ai", "topic": "news", "time_range": "day"});
+        let (_, body) = request_body(&recent).unwrap();
+        assert_eq!(body["topic"], "news");
+        assert_eq!(body["time_range"], "day");
+        for bad in [serde_json::json!("hour"), serde_json::json!(1)] {
+            let input = serde_json::json!({"query": "ai", "time_range": bad});
+            assert!(request_body(&input).is_err(), "{input}");
+        }
+    }
 
     #[test]
     fn formats_results() {

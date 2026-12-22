@@ -2606,6 +2606,11 @@ mod tests {
         assert!(!agents["security_auditor"].read_audit_trails);
         assert!(agents["job_search"].include_date);
         assert!(!agents["default"].include_date);
+        assert!(agents["ai_news"].include_date);
+        assert_eq!(
+            agents["ai_news"].tools.keys().collect::<Vec<_>>(),
+            ["ai_news_read", "ai_news_write", "hacker_news", "web_search"]
+        );
         assert_eq!(
             agents["reader"].tools.keys().collect::<Vec<_>>(),
             ["read_file"]
