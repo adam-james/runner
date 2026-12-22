@@ -2371,3 +2371,118 @@ async fn every_current_agent_version_is_readable_before_any_run_uses_it() {
     );
     assert!(client.agent_version(&old).await.is_ok());
 }
+
+/// Serves `body` for every request, on a port of its own.
+fn serve_file(body: Vec<u8>) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/tool.wasm", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let _ = stream.read(&mut [0; 4096]);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(&body);
+        }
+    });
+    url
+}
+
+#[tokio::test]
+#[ignore = "requires WASM fixture build"]
+async fn a_packed_tool_installs_with_only_what_was_allowed() {
+    let fixture = Fixture::new();
+    let dir = fixture.dir.path();
+    let original = std::fs::read_to_string(&fixture.config).unwrap();
+    let parsed: toml::Table = toml::from_str(&original).unwrap();
+    let component = parsed["tools"]["fixture"]["path"].as_str().unwrap();
+    let manifest = dir.join("manifest.toml");
+    std::fs::write(
+        &manifest,
+        "allowed_hosts = [\"api.example.com\"]\ndir = \"${HOME}/notes\"\n\
+         [headers.authorization]\nvalue = \"Bearer ${FORECAST_KEY}\"\nhosts = [\"api.example.com\"]\n",
+    )
+    .unwrap();
+    let home = dir.join("home");
+    std::fs::create_dir_all(home.join("notes")).unwrap();
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_runner"))
+            .env("HOME", &home)
+            .env_remove("RUNNER_DATA_DIR")
+            .args(["tools"])
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned()
+            + &String::from_utf8_lossy(&output.stderr);
+        (output.status.success(), text)
+    };
+    let packed = dir.join("packed.wasm");
+    let packed = packed.to_str().unwrap();
+    let (ok, text) = run(&["pack", component, manifest.to_str().unwrap(), "-o", packed]);
+    assert!(ok, "{text}");
+    let digest = text.split_whitespace().next().unwrap().to_string();
+    let url = serve_file(std::fs::read(packed).unwrap());
+    let config = fixture.config.to_str().unwrap();
+
+    // Refused, leaving nothing behind.
+    let wrong = "0".repeat(64);
+    for (args, want) in [
+        (vec!["--yes"], "--sha256"),
+        (vec!["--yes", "--sha256", &wrong], "nothing was installed"),
+        (vec![], "not a terminal"),
+        (
+            vec!["--yes", "--sha256", &digest, "--allow-env", "OTHER"],
+            "no header it asks for",
+        ),
+    ] {
+        let (ok, text) = run(&[&["add", "new", &url, "--config", config], &args[..]].concat());
+        assert!(!ok && text.contains(want), "{args:?}: {text}");
+        assert_eq!(std::fs::read_to_string(&fixture.config).unwrap(), original);
+        assert!(!home.join(".runner/components").exists());
+    }
+
+    let add = ["--config", config, "--yes", "--sha256", &digest];
+    let (ok, text) = run(&[&["add", "bare", &url], &add[..]].concat());
+    assert!(ok, "{text}");
+    assert!(
+        text.contains("authorization: Bearer ${FORECAST_KEY}  ->  api.example.com"),
+        "{text}"
+    );
+    let tools = || {
+        let text = std::fs::read_to_string(&fixture.config).unwrap();
+        toml::from_str::<toml::Table>(&text).unwrap()["tools"].clone()
+    };
+    let bare = tools()["bare"].clone();
+    assert_eq!(bare["sha256"].as_str(), Some(digest.as_str()));
+    assert!(bare.get("headers").is_none() && bare.get("dir").is_none());
+
+    // The daemon loads it, until the stored file changes.
+    host::Runtime::new(config).await.unwrap();
+    let stored = bare["path"].as_str().unwrap();
+    std::fs::copy(component, stored).unwrap();
+    let error = host::Runtime::new(config).await.err().unwrap().to_string();
+    assert!(error.contains("the file changed"), "{error}");
+
+    let allow = [
+        "--allow-env",
+        "FORECAST_KEY",
+        "--allow-dir",
+        "${HOME}/notes",
+    ];
+    let (ok, text) = run(&[&["add", "full", &url], &add[..], &allow[..]].concat());
+    assert!(ok, "{text}");
+    let full = tools()["full"].clone();
+    assert_eq!(full["dir"].as_str(), Some("${HOME}/notes"));
+    assert!(full["headers"].get("authorization").is_some());
+    // Installing it again repaired the stored file.
+    assert_eq!(
+        std::fs::read(stored).unwrap(),
+        std::fs::read(packed).unwrap()
+    );
+}

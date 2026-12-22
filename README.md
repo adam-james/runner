@@ -942,6 +942,81 @@ A new tool is a new `[tools.<name>]` table pointing at its own component, with
 its own allow-list — the host's code never changes. A new provider is a
 new component exporting `provider-api` — the host's code never changes.
 
+### Installing a tool from a URL
+
+`runner tools add` downloads a tool someone else built, shows what it asks to
+be allowed to do, and adds it with what you approve:
+
+```bash
+runner tools add forecast https://example.com/releases/v1/forecast.wasm
+```
+
+1. It downloads the component, over HTTPS or plain HTTP to `localhost`. A
+   remote server can't redirect it to plain HTTP, even on `localhost`.
+2. It refuses a component this runner can't load, or a request that would stop
+   the daemon from starting, like a `dir` that holds the runner's own data.
+3. It prints a short summary: what the tool says it does (its own words, so
+   don't rely on them), the hosts it would reach, the secrets and files it
+   wants, and its SHA-256. `--details` adds what the component imports and what
+   the host enforces, as `runner tools wat` prints.
+4. It asks about each header that carries a secret, showing which env var goes
+   to which hosts and whether something else in the config already uses it, and
+   about access to a directory. Anything you decline is left out of the config;
+   the tool may not fully work without it.
+5. It shows the exact `[tools.<name>]` table and asks before adding it to the
+   config (`--config`, default `runner.toml`), keeping your comments and
+   layout. The component is kept as `~/.runner/components/sha256-<hex>.wasm`
+   (`--store DIR` to change that). Nothing is saved if you say no.
+
+The tool isn't added to any agent: put it in an agent's `tools` to use it, then
+restart the daemon.
+
+The config pins the SHA-256 of the file you approved, so it can't change later
+without the daemon refusing it. That doesn't vouch for the first download: if
+its author published a digest somewhere you trust, pass `--sha256 HEX` and
+anything else is refused. There are no signatures yet, so neither says who made
+a tool.
+
+In a script, `--yes` skips the questions. It needs `--sha256`, and leaves out
+secrets and directories unless you name them:
+
+```bash
+runner tools add forecast https://example.com/releases/v1/forecast.wasm \
+  --sha256 HEX --yes --allow-env EXAMPLE_API_KEY --allow-dir '${HOME}/.runner/example'
+```
+
+#### Publishing one
+
+What a tool asks for is in a manifest inside the component, so one SHA-256
+covers both. Write it as a `[tools.<name>]` table's fields, without `path` and
+`sha256`:
+
+```toml
+allowed_hosts = ["api.example.com"]
+timeout_secs = 30
+max_memory_mb = 128
+fresh_per_call = false
+dir = "${HOME}/.runner/example"   # optional; dir_writable = true to allow changes
+
+[headers.authorization]
+value = "Bearer ${EXAMPLE_API_KEY}"  # must name an env var, never hold a key
+hosts = ["api.example.com"]
+```
+
+then put it in, which also prints the digest to publish:
+
+```bash
+runner tools pack forecast.wasm manifest.toml --out dist/forecast.wasm
+```
+
+It's stored in a custom section named `runner:manifest`. A component without
+one can still be installed, with no hosts, headers or files.
+
+`sha256` works on any `[tools.<name>]` or `[providers.<name>]` table, not just
+installed ones, as hex with or without `sha256:` in front: if it's set, the
+daemon (and `runner tools wat`) refuses the file when its digest doesn't match,
+before compiling it.
+
 ## Verify the sandboxing
 
 ```bash

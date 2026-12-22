@@ -82,17 +82,32 @@ fn find<'a>(config: &'a RunnerConfig, kind: Kind, name: &str) -> Option<&'a Comp
     }
 }
 
-async fn describe(
+pub(crate) async fn describe(
     component: &ComponentConfig,
     kind: Kind,
     name: &str,
     detail: Detail,
 ) -> Result<String> {
+    let path = component.path.clone();
+    let bytes = tokio::task::spawn_blocking(move || std::fs::read(path))
+        .await
+        .map_err(|e| Error::msg(e.to_string()))?
+        .map_err(|e| Error::msg(format!("reading component {}: {e}", component.path)))?;
+    crate::check_sha256(component, &crate::audit::digest(&bytes))?;
+    describe_bytes(component, kind, name, detail, bytes).await
+}
+
+/// `describe` for a component that may not be at its config's `path` yet.
+pub(crate) async fn describe_bytes(
+    component: &ComponentConfig,
+    kind: Kind,
+    name: &str,
+    detail: Detail,
+    bytes: Vec<u8>,
+) -> Result<String> {
     let component = component.clone();
     let name = name.to_owned();
     let (mut out, bytes, structure) = tokio::task::spawn_blocking(move || -> Result<_> {
-        let bytes = std::fs::read(&component.path)
-            .map_err(|e| Error::msg(format!("reading component {}: {e}", component.path)))?;
         let mut out = capabilities(&component, kind, &name, bytes.len());
         out.push_str(&enforcement(&component, kind, &imports(&bytes)?));
         let structure = match detail {
@@ -105,16 +120,23 @@ async fn describe(
     .await
     .map_err(|e| Error::msg(e.to_string()))??;
     if kind == Kind::Tool {
-        out.push_str(&purpose(&bytes).await);
+        out.push_str(&match purpose(&bytes).await {
+            Some(description) => purpose_comment(&description),
+            // Do not expose arbitrary guest trap text as host commentary.
+            None => {
+                ";; tool describe(): unavailable (failed or exceeded inspection limits)\n".into()
+            }
+        });
     }
     out.push_str(&structure);
-    Ok(out)
+    // Names and descriptions in it are the component's own.
+    Ok(crate::install::printable(&out))
 }
 
 /// Run only `describe`, in a fresh sandbox with no configured capabilities.
 /// Fuel bounds CPU-bound guests, including component initialization; the timer
 /// also bounds guests waiting on WASI. Failures must not hide the static report.
-async fn purpose(bytes: &[u8]) -> String {
+pub(crate) async fn purpose(bytes: &[u8]) -> Option<String> {
     let result = async {
         let bytes = bytes.to_vec();
         let (pre, mut store) = tokio::task::spawn_blocking(move || -> Result<_> {
@@ -148,9 +170,8 @@ async fn purpose(bytes: &[u8]) -> String {
             .await
     };
     match tokio::time::timeout(std::time::Duration::from_secs(5), result).await {
-        Ok(Ok(description)) => purpose_comment(&description.description),
-        // Do not expose arbitrary guest trap text as host commentary.
-        _ => ";; tool describe(): unavailable (failed or exceeded inspection limits)\n".into(),
+        Ok(Ok(description)) => Some(description.description),
+        _ => None,
     }
 }
 
@@ -314,7 +335,7 @@ fn enforcement(component: &ComponentConfig, kind: Kind, imports: &[String]) -> S
 }
 
 /// The outer component's import names.
-fn imports(bytes: &[u8]) -> Result<Vec<String>> {
+pub(crate) fn imports(bytes: &[u8]) -> Result<Vec<String>> {
     let mut depth = 0usize;
     let mut names = Vec::new();
     for payload in Parser::new(0).parse_all(bytes) {
@@ -581,10 +602,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_describe_keeps_static_inspection_available() {
-        assert_eq!(
-            purpose(&wat_component()).await,
-            ";; tool describe(): unavailable (failed or exceeded inspection limits)\n"
-        );
+        assert_eq!(purpose(&wat_component()).await, None);
     }
 
     #[test]
