@@ -1022,7 +1022,9 @@ git tag weather-v0.1.0 origin/main && git push origin weather-v0.1.0
 
 A workflow builds it with `tools/release.sh`, which you can run yourself first
 to check that it builds, and creates the release with the install
-command and digest. A release is never replaced: to change a tool, release a
+command and digest. It also attests which commit and workflow built the file;
+the release notes have the `gh attestation verify` command that checks it.
+`tools add` doesn't check it itself. A release is never replaced: to change a tool, release a
 new version.
 
 `sha256` works on any `[tools.<name>]` or `[providers.<name>]` table, not just

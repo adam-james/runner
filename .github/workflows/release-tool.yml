@@ -34,18 +34,33 @@ jobs:
           path: dist
           if-no-files-found: error
 
-  # Apart from the build, so no dependency's build script can publish.
+  # Apart from the build, so no dependency's build script can publish or sign.
   publish:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: write
+      id-token: write # to sign the attestation as this workflow
+      attestations: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist
           path: dist
+      # Records which commit and workflow the file came from.
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/*.wasm
+      # As the release notes tell people to, so they're known to work.
+      - name: Verify the attestation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh attestation verify dist/*.wasm --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release-tool.yml" \
+            --source-ref "refs/tags/$TAG"
       # Fails if the release exists: a published file never changes.
       - name: Publish
         env:

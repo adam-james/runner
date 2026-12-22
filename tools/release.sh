@@ -41,6 +41,13 @@ It asks for:
 $(grep -v '^#' "$manifest")
 \`\`\`
 
-Built from $(git rev-parse HEAD).
+Built from $(git rev-parse HEAD). To check that before installing:
+
+\`\`\`bash
+gh release download $tag --repo $repo --pattern $tool.wasm
+gh attestation verify $tool.wasm --repo $repo \\
+  --signer-workflow $repo/.github/workflows/release-tool.yml \\
+  --source-ref refs/tags/$tag
+\`\`\`
 NOTES
 echo "$digest  dist/$tool.wasm"
