@@ -162,12 +162,29 @@ fn summary(request: &Request, digest: &str, checked: bool) -> String {
     } else {
         request.allowed_hosts.join(", ")
     };
-    let asks = |header: bool| {
-        let asks = request
-            .grants
-            .iter()
-            .any(|grant| matches!(grant, Grant::Header { .. }) == header);
-        if asks { "yes, see below" } else { "none" }
+    let (mut secrets, mut files) = (Vec::new(), Vec::new());
+    for grant in &request.grants {
+        match grant {
+            Grant::Header {
+                hosts, env_vars, ..
+            } => secrets.push(format!("{} -> {}", env_vars.join(", "), hosts.join(", "))),
+            Grant::Dir { dir, writable, .. } => files.push(format!(
+                "{dir} ({})",
+                if *writable {
+                    "read and write"
+                } else {
+                    "read-only"
+                }
+            )),
+        }
+    }
+    let list = |items: Vec<String>| {
+        if items.is_empty() {
+            "none".to_string()
+        } else {
+            // One per line, under the first.
+            items.join("\n           ")
+        }
     };
     let digest = digest.strip_prefix("sha256:").unwrap_or(digest);
     let checked = if checked {
@@ -178,8 +195,8 @@ fn summary(request: &Request, digest: &str, checked: bool) -> String {
     let mut out = format!(
         "  Purpose: {description}\n  Network: {hosts}\n  Secrets: {}\n  Files:   {}\n  \
          SHA-256: {digest} ({checked})\n",
-        asks(true),
-        asks(false),
+        list(secrets),
+        list(files),
     );
     for warning in &request.warnings {
         out += &format!("  Warning: {warning}\n");
@@ -607,18 +624,28 @@ mod tests {
             "x".repeat(500)
         ));
         request.allowed_hosts = vec!["a.example".into(), "b.example".into()];
-        request.grants = vec![Grant::Header {
+        let header = |env: &str| Grant::Header {
             name: "a".into(),
-            value: "${K}".into(),
+            value: format!("${{{env}}}"),
             hosts: vec!["a.example".into()],
-            env_vars: vec!["K".into()],
-        }];
+            env_vars: vec![env.into()],
+        };
+        request.grants = vec![header("ONE"), header("TWO")];
         let text = summary(&request, "sha256:ab", false);
-        assert_eq!(text.lines().count(), 5, "{text}");
+        assert_eq!(text.lines().count(), 6, "{text}");
         assert!(text.contains("  Network: a.example, b.example\n"), "{text}");
+        let secrets = "\n  Secrets: ONE -> a.example\n           TWO -> a.example\n";
+        assert!(text.contains(secrets), "{text}");
+        assert!(text.contains("\n  Files:   none\n"), "{text}");
+        request.grants = vec![Grant::Dir {
+            dir: "/notes".into(),
+            resolved: None,
+            writable: true,
+        }];
+        let files = summary(&request, "sha256:ab", false);
         assert!(
-            text.contains("\n  Secrets: yes, see below\n  Files:   none\n"),
-            "{text}"
+            files.contains("\n  Secrets: none\n  Files:   /notes (read and write)\n"),
+            "{files}"
         );
         assert!(!text.contains('\u{1b}') && text.len() < 500, "{text}");
     }

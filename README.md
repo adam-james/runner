@@ -952,8 +952,8 @@ runner tools add forecast https://example.com/releases/v1/forecast.wasm
 2. It refuses a component this runner can't load, or a request that would stop
    the daemon from starting, like a `dir` that holds the runner's own data.
 3. It prints a short summary: what the tool says it does (its own words, so
-   don't rely on them), the hosts it would reach, whether it wants secrets or
-   files, and its SHA-256. `--details` adds what the component imports and what
+   don't rely on them), the hosts it would reach, the secrets and files it
+   wants, and its SHA-256. `--details` adds what the component imports and what
    the host enforces, as `runner tools wat` prints.
 4. It asks about each header that carries a secret, showing which env var goes
    to which hosts and whether something else in the config already uses it, and
