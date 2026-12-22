@@ -301,7 +301,8 @@ struct ProviderConfig {
 #[derive(Clone, serde::Deserialize)]
 struct ComponentConfig {
     path: String,
-    /// The component file's expected digest, `sha256:<hex>`. If set, the
+    /// The component file's expected SHA-256, as hex, optionally after
+    /// `sha256:`. If set, the
     /// daemon refuses to start when the file's bytes don't match, so a file
     /// replaced on disk can't silently change what runs.
     sha256: Option<String>,
@@ -1412,13 +1413,7 @@ impl Runtime {
         for component in sandboxed_components(&config) {
             SandboxHooks::new(component)?;
         }
-        let mut options = Config::new();
-        options
-            .wasm_component_model(true)
-            .wasm_component_model_async(true)
-            .epoch_interruption(true);
-        options.cache(Some(Cache::from_file(None)?));
-        let engine = Engine::new(&options)?;
+        let engine = new_engine()?;
         let mut components = HashMap::new();
         let mut digests = HashMap::new();
         for path in sandboxed_components(&config).map(|component| &component.path) {
@@ -1756,16 +1751,32 @@ fn agent_versions(
         .collect()
 }
 
+/// The engine every component runs on.
+fn new_engine() -> Result<Engine> {
+    let mut options = Config::new();
+    options
+        .wasm_component_model(true)
+        .wasm_component_model_async(true)
+        .epoch_interruption(true);
+    options.cache(Some(Cache::from_file(None)?));
+    Engine::new(&options)
+}
+
 /// Fails if `component` pins a digest that `actual` doesn't match.
 fn check_sha256(component: &ComponentConfig, actual: &str) -> Result<()> {
-    match &component.sha256 {
-        Some(expected) if !expected.eq_ignore_ascii_case(actual) => bail!(
+    let Some(expected) = &component.sha256 else {
+        return Ok(());
+    };
+    let expected = install::normalize_digest(expected)
+        .map_err(|e| Error::msg(format!("sha256 for component {}: {e}", component.path)))?;
+    if expected != actual {
+        bail!(
             "component {} is {actual}, but its config pins sha256 = \"{expected}\"; \
              the file changed since it was installed",
             component.path
-        ),
-        _ => Ok(()),
+        );
     }
+    Ok(())
 }
 
 /// Every sandboxed component `config` declares: providers and tools.
@@ -2228,14 +2239,12 @@ mod tests {
             toml::from_str(&format!("path = \"t.wasm\"\nsha256 = \"{sha256}\"")).unwrap()
         };
         let actual = audit::digest(b"component");
-        assert!(check_sha256(&pinned(&actual), &actual).is_ok());
-        assert!(
-            check_sha256(
-                &pinned(&actual.to_uppercase().replace("SHA256", "sha256")),
-                &actual
-            )
-            .is_ok()
-        );
+        let hex = actual.strip_prefix("sha256:").unwrap();
+        for same in [&actual, hex, &hex.to_uppercase()] {
+            assert!(check_sha256(&pinned(same), &actual).is_ok(), "{same}");
+        }
+        let error = check_sha256(&pinned("abc"), &actual).err().unwrap();
+        assert!(error.to_string().contains("isn't a SHA-256"), "{error}");
         let error = check_sha256(&pinned(&audit::digest(b"other")), &actual)
             .err()
             .unwrap()

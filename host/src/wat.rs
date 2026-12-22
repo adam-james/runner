@@ -88,12 +88,26 @@ pub(crate) async fn describe(
     name: &str,
     detail: Detail,
 ) -> Result<String> {
+    let path = component.path.clone();
+    let bytes = tokio::task::spawn_blocking(move || std::fs::read(path))
+        .await
+        .map_err(|e| Error::msg(e.to_string()))?
+        .map_err(|e| Error::msg(format!("reading component {}: {e}", component.path)))?;
+    crate::check_sha256(component, &crate::audit::digest(&bytes))?;
+    describe_bytes(component, kind, name, detail, bytes).await
+}
+
+/// `describe` for a component that may not be at its config's `path` yet.
+pub(crate) async fn describe_bytes(
+    component: &ComponentConfig,
+    kind: Kind,
+    name: &str,
+    detail: Detail,
+    bytes: Vec<u8>,
+) -> Result<String> {
     let component = component.clone();
     let name = name.to_owned();
     let (mut out, bytes, structure) = tokio::task::spawn_blocking(move || -> Result<_> {
-        let bytes = std::fs::read(&component.path)
-            .map_err(|e| Error::msg(format!("reading component {}: {e}", component.path)))?;
-        crate::check_sha256(&component, &crate::audit::digest(&bytes))?;
         let mut out = capabilities(&component, kind, &name, bytes.len());
         out.push_str(&enforcement(&component, kind, &imports(&bytes)?));
         let structure = match detail {
@@ -109,7 +123,8 @@ pub(crate) async fn describe(
         out.push_str(&purpose(&bytes).await);
     }
     out.push_str(&structure);
-    Ok(out)
+    // Names and descriptions in it are the component's own.
+    Ok(crate::install::printable(&out))
 }
 
 /// Run only `describe`, in a fresh sandbox with no configured capabilities.

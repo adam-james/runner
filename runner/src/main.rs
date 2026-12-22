@@ -143,30 +143,43 @@ enum Tools {
         #[arg(long, default_value = "structure")]
         detail: host::wat::Detail,
     },
-    /// Download a tool component pinned by its SHA-256, show what its
-    /// manifest asks to be allowed, and on confirmation add it to the
-    /// config as `[tools.NAME]`. No daemon needed; restart it to load the
-    /// tool, and add it to an agent's `tools` to use it.
+    /// Download a tool component, show what the manifest inside it asks to
+    /// be allowed, and add it to the config as `[tools.NAME]` with what you
+    /// approve, pinned by its SHA-256. No daemon needed; restart it to load
+    /// the tool, and add it to an agent's `tools` to use it.
     Add {
         /// The tool's name in the config, and what the model calls it.
         name: String,
         /// Where the component is: https://, or http:// to localhost.
         url: String,
-        /// The component's expected SHA-256, as hex or `sha256:<hex>`.
+        /// The SHA-256 the component must have, as hex or `sha256:<hex>`.
+        /// Without it, the file you approve is the one that's pinned.
         #[arg(long)]
-        sha256: String,
-        /// The manifest's URL; by default the component's, with `.wasm`
-        /// replaced by `.manifest.toml`.
-        #[arg(long)]
-        manifest: Option<String>,
+        sha256: Option<String>,
         #[arg(long, default_value = "runner.toml")]
         config: PathBuf,
         /// Where installed components are kept, named by digest.
         #[arg(long, default_value_os_t = runner::install::default_store())]
         store: PathBuf,
-        /// Add it without asking.
-        #[arg(long)]
+        /// Add it without asking. Headers and directories are left out
+        /// unless --allow-env and --allow-dir name them.
+        #[arg(long, requires = "sha256")]
         yes: bool,
+        /// Allow headers that send this env var. Repeatable.
+        #[arg(long, value_name = "NAME")]
+        allow_env: Vec<String>,
+        /// Allow this directory, written as in the manifest.
+        #[arg(long, value_name = "DIR")]
+        allow_dir: Vec<String>,
+    },
+    /// Put a manifest inside a tool component, so one SHA-256 covers both,
+    /// and print it. For publishing a tool others can `tools add`.
+    Pack {
+        component: PathBuf,
+        manifest: PathBuf,
+        /// Where to write the component to publish.
+        #[arg(long, short)]
+        out: PathBuf,
     },
 }
 
@@ -353,10 +366,11 @@ async fn main() -> Result<()> {
                 name,
                 url,
                 sha256,
-                manifest,
                 config,
                 store,
                 yes,
+                allow_env,
+                allow_dir,
             },
     } = args.command
     {
@@ -364,12 +378,25 @@ async fn main() -> Result<()> {
             name,
             url,
             sha256,
-            manifest,
             config,
             store,
+            data_dir: args.data_dir,
             yes,
+            allow_env,
+            allow_dir,
         })
         .await;
+    }
+    if let Command::Tools {
+        command:
+            Tools::Pack {
+                component,
+                manifest,
+                out,
+            },
+    } = &args.command
+    {
+        return runner::install::pack(component, manifest, out);
     }
     let client = Client::connect(&args.data_dir)?;
     // Register before printing headers. Retain this future so a signal arriving
@@ -383,7 +410,7 @@ async fn main() -> Result<()> {
     match args.command {
         Command::Serve { .. }
         | Command::Tools {
-            command: Tools::Wat { .. } | Tools::Add { .. },
+            command: Tools::Wat { .. } | Tools::Add { .. } | Tools::Pack { .. },
         } => unreachable!(),
         Command::Run {
             prompt,

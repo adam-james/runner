@@ -940,35 +940,51 @@ new component exporting `provider-api` — the host's code never changes.
 
 ### Installing a tool from a URL
 
-`runner tools add` downloads a tool someone else built, pinned by its SHA-256,
-and shows what it would be allowed to do before adding it:
+`runner tools add` downloads a tool someone else built, shows what it asks to
+be allowed to do, and adds it with what you approve:
+
+```bash
+runner tools add forecast https://example.com/releases/v1/forecast.wasm
+```
+
+1. It downloads the component, over HTTPS or plain HTTP to `localhost`. A
+   remote server can't redirect it to plain HTTP, even on `localhost`.
+2. It refuses a component this runner can't load, or a request that would stop
+   the daemon from starting, like a `dir` that holds the runner's own data.
+3. It prints what the tool asks for, next to what the component actually
+   imports and what the host enforces (what `runner tools wat` prints), plus
+   the tool's own `describe()` text, quoted as an untrusted claim.
+4. It asks about each header that carries a secret, showing which env var goes
+   to which hosts and whether something else in the config already uses it, and
+   about access to a directory. Anything you decline is left out of the config;
+   the tool may not fully work without it.
+5. It shows the exact `[tools.<name>]` table and asks before adding it to the
+   config (`--config`, default `runner.toml`), keeping your comments and
+   layout. The component is kept as `~/.runner/components/sha256-<hex>.wasm`
+   (`--store DIR` to change that). Nothing is saved if you say no.
+
+The tool isn't added to any agent: put it in an agent's `tools` to use it, then
+restart the daemon.
+
+The config pins the SHA-256 of the file you approved, so it can't change later
+without the daemon refusing it. That doesn't vouch for the first download: if
+its author published a digest somewhere you trust, pass `--sha256 HEX` and
+anything else is refused. There are no signatures yet, so neither says who made
+a tool.
+
+In a script, `--yes` skips the questions. It needs `--sha256`, and leaves out
+secrets and directories unless you name them:
 
 ```bash
 runner tools add forecast https://example.com/releases/v1/forecast.wasm \
-  --sha256 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+  --sha256 HEX --yes --allow-env EXAMPLE_API_KEY --allow-dir '${HOME}/.runner/example'
 ```
 
-1. It downloads the component (HTTPS, or plain HTTP to `localhost`; redirects
-   must stay on HTTPS) and refuses it unless its SHA-256 matches `--sha256`.
-2. It downloads the manifest: by default the same URL with `.wasm` replaced by
-   `.manifest.toml`, or `--manifest URL`.
-3. It saves the component as `~/.runner/components/sha256-<hex>.wasm`
-   (`--store DIR` to change that) and prints what the manifest asks for, next
-   to what the component actually imports and what the host enforces — what
-   `runner tools wat` prints — plus the tool's own `describe()` text, quoted
-   as an untrusted claim. Warnings point out requests that don't add up, like
-   hosts for a component that doesn't import `wasi:http`, or a writable `dir`.
-4. It asks before changing anything (`--yes` to skip; without a terminal it
-   refuses unless `--yes` is given). A no removes the downloaded file.
-5. It appends `[tools.<name>]` to the config (`--config`, default
-   `runner.toml`), keeping your comments and layout, with `path` set to the
-   saved file and `sha256` to its digest. It isn't added to any agent: put it
-   in an agent's `tools` to use it, then restart the daemon.
+#### Publishing one
 
-The digest proves you got the bytes you asked for, not who made them; there
-are no signatures yet. The manifest isn't covered by the digest, which is why
-it's shown for review rather than trusted. A manifest has the same fields as a
-`[tools.<name>]` table, without `path` and `sha256`, and nothing else:
+What a tool asks for is in a manifest inside the component, so one SHA-256
+covers both. Write it as a `[tools.<name>]` table's fields, without `path` and
+`sha256`:
 
 ```toml
 allowed_hosts = ["api.example.com"]
@@ -982,14 +998,19 @@ value = "Bearer ${EXAMPLE_API_KEY}"  # must name an env var, never hold a key
 hosts = ["api.example.com"]
 ```
 
-Comments in a manifest aren't copied into your config. The prompt lists the
-env vars its headers and `dir` reference, which must be set where the daemon
-runs.
+then put it in, which also prints the digest to publish:
+
+```bash
+runner tools pack forecast.wasm manifest.toml --out dist/forecast.wasm
+```
+
+It's stored in a custom section named `runner:manifest`. A component without
+one can still be installed, with no hosts, headers or files.
 
 `sha256` works on any `[tools.<name>]` or `[providers.<name>]` table, not just
-installed ones: if it's set, the daemon (and `runner tools wat`) refuses to
-start when the file's digest doesn't match, before compiling it, so a component
-replaced on disk can't silently change what runs.
+installed ones, as hex with or without `sha256:` in front: if it's set, the
+daemon (and `runner tools wat`) refuses the file when its digest doesn't match,
+before compiling it.
 
 ## Verify the sandboxing
 

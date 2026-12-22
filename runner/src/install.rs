@@ -1,30 +1,37 @@
-//! `runner tools add`: download a tool component pinned by its SHA-256,
-//! show what its manifest asks for, and on confirmation add it to the
-//! config. Works without the daemon, which loads the tool when it restarts.
+//! `runner tools add`: download a tool component, show what the manifest
+//! inside it asks for, and add it to the config with what was approved.
+//! `runner tools pack` puts the manifest there. Both work without the
+//! daemon, which loads the tool when it restarts.
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
+use host::install::{Grant, printable};
 use reqwest::Url;
 
 /// The largest component accepted. Bundled tools are a few MiB; an
 /// interpreter like the python tool is far bigger.
 const MAX_COMPONENT: u64 = 256 * 1024 * 1024;
-/// The largest manifest accepted.
-const MAX_MANIFEST: u64 = 64 * 1024;
 const MAX_REDIRECTS: usize = 5;
 
 pub struct Add {
     pub name: String,
     pub url: String,
-    pub sha256: String,
-    pub manifest: Option<String>,
+    /// Without one, whatever was downloaded and approved is pinned.
+    pub sha256: Option<String>,
     pub config: PathBuf,
     pub store: PathBuf,
+    /// The daemon's, which no tool may be given.
+    pub data_dir: PathBuf,
     pub yes: bool,
+    /// Env vars whose values may be sent in headers, approved up front.
+    pub allow_env: Vec<String>,
+    /// Directories, as the manifest writes them, approved up front.
+    pub allow_dir: Vec<String>,
 }
 
 /// `~/.runner/components`, where installed components are kept by digest.
@@ -33,97 +40,223 @@ pub fn default_store() -> PathBuf {
 }
 
 pub async fn add(add: Add) -> Result<()> {
-    let expected = host::install::normalize_digest(&add.sha256)?;
+    if add.yes && add.sha256.is_none() {
+        bail!("--yes needs --sha256: otherwise nobody checks what was downloaded");
+    }
+    let expected = add
+        .sha256
+        .as_deref()
+        .map(host::install::normalize_digest)
+        .transpose()?;
     let url = parse_url(&add.url)?;
-    let manifest_url = match &add.manifest {
-        Some(manifest) => parse_url(manifest)?,
-        None => manifest_url(&url)?,
+    let read_config = || {
+        std::fs::read_to_string(&add.config)
+            .with_context(|| format!("reading config {}", add.config.display()))
     };
-    let text = std::fs::read_to_string(&add.config)
-        .with_context(|| format!("reading config {}", add.config.display()))?;
-    let mut config: toml_edit::DocumentMut = text
-        .parse()
-        .with_context(|| format!("parsing config {}", add.config.display()))?;
-    if config
-        .get("tools")
-        .and_then(|tools| tools.get(&add.name))
-        .is_some()
+    let config = add.config.display().to_string();
+    // Before downloading anything; checked again on the text that's changed.
+    let text = read_config()?;
+    insert(&text, &add.name, toml_edit::Table::new()).with_context(|| config.clone())?;
+    let users = env_users(&text)?;
+
+    let bytes = fetch(&client()?, &url, MAX_COMPONENT).await?;
+    let digest = host::install::digest(&bytes);
+    if let Some(expected) = &expected
+        && *expected != digest
     {
-        bail!(
-            "{} already has a tool named '{}'",
-            add.config.display(),
-            add.name
-        );
+        bail!("{url} is {digest}, not the {expected} you asked for; nothing was installed");
     }
+    let path = stored_path(&add.store, &digest)?;
+    let request = host::install::inspect(&add.name, &path, bytes.clone(), &add.data_dir)
+        .await
+        .map_err(|e| anyhow::anyhow!("{url}: {e}"))?;
 
-    let client = client()?;
-    let bytes = fetch(&client, &url, MAX_COMPONENT).await?;
-    let actual = host::install::digest(&bytes);
-    if actual != expected {
-        bail!("{url} is {actual}, not the {expected} you asked for; nothing was installed");
-    }
-    let manifest = fetch(&client, &manifest_url, MAX_MANIFEST).await?;
-    let manifest = String::from_utf8(manifest).context("the manifest isn't UTF-8")?;
-
-    let (path, created) = store(&add.store, &expected, &bytes)?;
-    let remove = || {
-        if created {
-            let _ = std::fs::remove_file(&path);
-        }
-    };
-    let preview = match host::install::preview(&add.name, &path, &manifest).await {
-        Ok(preview) => preview,
-        Err(e) => {
-            remove();
-            return Err(anyhow::anyhow!(e.to_string()));
-        }
-    };
     println!("Tool '{}' from {url}", add.name);
-    println!("{expected} (matches --sha256)");
     println!(
-        "Permissions requested by {manifest_url}; the manifest isn't covered by the digest, \
-         so check them:\n"
+        "{digest} ({})\n",
+        if expected.is_some() {
+            "matches --sha256"
+        } else {
+            "no --sha256 to check it against; adding it pins this file"
+        }
     );
-    print!("{}", preview.render());
-    let confirmed = confirm(&add, &add.config.display().to_string());
-    if !matches!(confirmed, Ok(true)) {
-        remove();
-        confirmed?;
+    println!("With everything it asks for, it would be:\n");
+    print!("{}", request.report);
+    for warning in &request.warnings {
+        println!("warning: {}", printable(warning));
+    }
+    if !add.yes && !std::io::stdin().is_terminal() {
+        bail!("not a terminal, so nobody to ask; pass --yes and --sha256 to add it anyway");
+    }
+
+    let approved = approve(&request.grants, &add, &users, |question| {
+        if add.yes { Ok(false) } else { ask(question) }
+    })?;
+    let table = tool_table(&path, &digest, &request.approve(&approved))?;
+    println!("\nThis goes in {config}:\n\n{}", render(&add.name, &table));
+    if !add.yes && !ask(&format!("Add tool '{}'?", add.name))? {
         println!("Not added.");
         return Ok(());
     }
 
-    let table = tool_table(&path, &expected, &manifest)?;
-    if config.get("tools").is_none() {
-        let mut tools = toml_edit::Table::new();
-        tools.set_implicit(true);
-        config.insert("tools", toml_edit::Item::Table(tools));
-    }
-    let tools = config["tools"]
-        .as_table_mut()
-        .context("`tools` in the config isn't a table")?;
-    tools.insert(&add.name, toml_edit::Item::Table(table));
-    std::fs::write(&add.config, config.to_string())
-        .with_context(|| format!("writing config {}", add.config.display()))?;
+    // Read again: it may have been edited while the questions were open.
+    let text = insert(&read_config()?, &add.name, table).with_context(|| config.clone())?;
+    store(&path, &digest, &bytes)?;
+    std::fs::write(&add.config, text).with_context(|| format!("writing config {config}"))?;
     println!(
-        "Added [tools.{}] to {}. Add it to an agent's `tools` to use it, then restart the daemon.",
+        "Added [tools.{}] to {config}. Add it to an agent's `tools` to use it, then restart the \
+         daemon.",
         add.name,
-        add.config.display()
     );
+    let env: std::collections::BTreeSet<_> = approved.iter().flat_map(env_of).collect();
+    if !env.is_empty() {
+        let env: Vec<_> = env.into_iter().collect();
+        println!("Set where the daemon runs: {}", env.join(", "));
+    }
     Ok(())
 }
 
-fn confirm(add: &Add, config: &str) -> Result<bool> {
-    if add.yes {
-        return Ok(true);
+/// `runner tools pack`: writes `component` with `manifest` inside it.
+pub fn pack(component: &Path, manifest: &Path, out: &Path) -> Result<()> {
+    let bytes = std::fs::read(component)
+        .with_context(|| format!("reading component {}", component.display()))?;
+    let text = std::fs::read_to_string(manifest)
+        .with_context(|| format!("reading manifest {}", manifest.display()))?;
+    let packed = host::install::pack(&bytes, &text)?;
+    std::fs::write(out, &packed).with_context(|| format!("writing {}", out.display()))?;
+    println!("{}  {}", host::install::digest(&packed), out.display());
+    Ok(())
+}
+
+/// Every env var the config's headers use, and which tables use it.
+fn env_users(config: &str) -> Result<BTreeMap<String, Vec<String>>> {
+    let config: toml::Table = toml::from_str(config).context("parsing config")?;
+    let mut users: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for kind in ["providers", "tools"] {
+        for (name, component) in config
+            .get(kind)
+            .and_then(|t| t.as_table())
+            .into_iter()
+            .flatten()
+        {
+            let headers = component.get("headers").and_then(|h| h.as_table());
+            let mut names: Vec<_> = headers
+                .into_iter()
+                .flat_map(|headers| headers.values())
+                .filter_map(|header| header.get("value")?.as_str())
+                .flat_map(|value| host::install::env_vars(value).unwrap_or_default())
+                .collect();
+            names.sort();
+            names.dedup();
+            for env in names {
+                users.entry(env).or_default().push(format!("{kind}.{name}"));
+            }
+        }
     }
-    if !std::io::stdin().is_terminal() {
-        bail!("not a terminal, so nothing to confirm with; pass --yes to add it anyway");
+    Ok(users)
+}
+
+fn env_of(grant: &Grant) -> Vec<String> {
+    match grant {
+        Grant::Header { env_vars, .. } => env_vars.clone(),
+        Grant::Dir { dir, .. } => host::install::env_vars(dir).unwrap_or_default(),
     }
-    print!(
-        "\nAdd tool '{}' to {config} with these permissions? [y/N] ",
-        add.name
-    );
+}
+
+/// The grants approved by `--allow-env` and `--allow-dir`, or by `ask`.
+fn approve(
+    grants: &[Grant],
+    add: &Add,
+    users: &BTreeMap<String, Vec<String>>,
+    mut ask: impl FnMut(&str) -> Result<bool>,
+) -> Result<Vec<Grant>> {
+    // A flag for something it doesn't ask for is a typo, or a different tool
+    // than expected.
+    for name in &add.allow_env {
+        if !grants
+            .iter()
+            .any(|g| matches!(g, Grant::Header { env_vars, .. } if env_vars.contains(name)))
+        {
+            bail!("--allow-env {name}: no header it asks for uses that");
+        }
+    }
+    for allowed in &add.allow_dir {
+        if !grants
+            .iter()
+            .any(|g| matches!(g, Grant::Dir { dir, .. } if dir == allowed))
+        {
+            bail!("--allow-dir {allowed}: it doesn't ask for that directory");
+        }
+    }
+    let mut approved = Vec::new();
+    for grant in grants {
+        let (request, question, flagged, hint) = match grant {
+            Grant::Header {
+                name,
+                value,
+                hosts,
+                env_vars,
+            } => {
+                let mut request = format!(
+                    "It asks to send a secret:\n  {name}: {value}  ->  {}",
+                    hosts.join(", ")
+                );
+                for env in env_vars {
+                    if let Some(users) = users.get(env) {
+                        request +=
+                            &format!("\n  warning: {env} is already used by {}", users.join(", "));
+                    }
+                }
+                (
+                    request,
+                    format!("Send {} to {}?", env_vars.join(" and "), hosts.join(", ")),
+                    env_vars.iter().all(|env| add.allow_env.contains(env)),
+                    env_vars
+                        .iter()
+                        .map(|env| format!("--allow-env {env}"))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                )
+            }
+            Grant::Dir {
+                dir,
+                resolved,
+                writable,
+            } => {
+                let place = match resolved {
+                    Some(resolved) if resolved != dir => format!("{dir} ({resolved})"),
+                    _ => dir.clone(),
+                };
+                let access = if *writable {
+                    "read, change, add and delete"
+                } else {
+                    "read"
+                };
+                (
+                    format!("It asks for files:\n  {access} everything under {place}"),
+                    format!("Let it {access} those files?"),
+                    add.allow_dir.contains(dir),
+                    format!("--allow-dir '{dir}'"),
+                )
+            }
+        };
+        println!("\n{}", printable(&request));
+        if flagged {
+            println!("Allowed by {}.", printable(&hint));
+        } else if !ask(&printable(&question))? {
+            println!(
+                "Left out; the tool may not fully work without it. {} would allow it.",
+                printable(&hint)
+            );
+            continue;
+        }
+        approved.push(grant.clone());
+    }
+    Ok(approved)
+}
+
+fn ask(question: &str) -> Result<bool> {
+    print!("{question} [y/N] ");
     std::io::stdout().flush()?;
     let mut answer = String::new();
     std::io::stdin().lock().read_line(&mut answer)?;
@@ -133,42 +266,32 @@ fn confirm(add: &Add, config: &str) -> Result<bool> {
     ))
 }
 
-/// HTTPS, or plain HTTP to this machine for tools served locally. The
-/// digest pins the component either way; HTTPS keeps the manifest honest.
+/// HTTPS, or plain HTTP to this machine for tools served locally.
 fn parse_url(text: &str) -> Result<Url> {
     let url = Url::parse(text).with_context(|| format!("'{text}' isn't a URL"))?;
-    if !allowed(&url) {
+    if url.scheme() != "https" && !is_local_http(&url) {
         bail!("{url}: only https:// URLs, or http:// to localhost, are accepted");
     }
     Ok(url)
 }
 
-fn allowed(url: &Url) -> bool {
-    match url.scheme() {
-        "https" => true,
-        "http" => matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")),
-        _ => false,
-    }
+fn is_local_http(url: &Url) -> bool {
+    url.scheme() == "http" && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
 }
 
-/// `…/tool.wasm` → `…/tool.manifest.toml`.
-fn manifest_url(url: &Url) -> Result<Url> {
-    let Some(stem) = url.path().strip_suffix(".wasm") else {
-        bail!("{url} doesn't end in .wasm, so there's no manifest URL to guess; pass --manifest");
-    };
-    let mut manifest = url.clone();
-    manifest.set_path(&format!("{stem}.manifest.toml"));
-    manifest.set_query(None);
-    Ok(manifest)
+/// Whether `from` may redirect to `to`. Only this machine may send us to
+/// plain HTTP on this machine, or a remote server could have us make
+/// requests to local services.
+fn may_redirect(from: Option<&Url>, to: &Url) -> bool {
+    to.scheme() == "https" || (is_local_http(to) && from.is_some_and(is_local_http))
 }
 
 fn client() -> Result<reqwest::Client> {
-    // Follows redirects (release downloads usually redirect to a CDN), but
-    // never off HTTPS.
+    // Follows redirects, as release downloads usually redirect to a CDN.
     let policy = reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= MAX_REDIRECTS {
             attempt.error("too many redirects")
-        } else if !allowed(attempt.url()) {
+        } else if !may_redirect(attempt.previous().last(), attempt.url()) {
             attempt.error("redirected off https")
         } else {
             attempt.follow()
@@ -204,35 +327,53 @@ async fn fetch(client: &reqwest::Client, url: &Url, max: u64) -> Result<Vec<u8>>
     Ok(body)
 }
 
-/// Saves `bytes` as `<store>/sha256-<hex>.wasm`, unless it's already there.
-/// Returns its path, and whether this call created it.
-fn store(store: &Path, digest: &str, bytes: &[u8]) -> Result<(PathBuf, bool)> {
-    std::fs::create_dir_all(store).with_context(|| format!("creating {}", store.display()))?;
-    let store = store
-        .canonicalize()
-        .with_context(|| format!("resolving {}", store.display()))?;
-    let path = store.join(format!("{}.wasm", digest.replace(':', "-")));
-    if let Ok(existing) = std::fs::read(&path)
-        && host::install::digest(&existing) == digest
-    {
-        return Ok((path, false));
+/// Where a component is kept: `<store>/sha256-<hex>.wasm`.
+fn stored_path(store: &Path, digest: &str) -> Result<PathBuf> {
+    let store =
+        std::path::absolute(store).with_context(|| format!("resolving {}", store.display()))?;
+    Ok(store.join(format!("{}.wasm", digest.replace(':', "-"))))
+}
+
+/// Saves `bytes` at `path`, unless they're already there.
+fn store(path: &Path, digest: &str, bytes: &[u8]) -> Result<()> {
+    if std::fs::read(path).is_ok_and(|existing| host::install::digest(&existing) == digest) {
+        return Ok(());
     }
-    let temp = store.join(format!(
-        ".{}.{}.tmp",
-        digest.replace(':', "-"),
-        std::process::id()
-    ));
+    let dir = path.parent().context("the store has no directory")?;
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
     std::fs::write(&temp, bytes).with_context(|| format!("writing {}", temp.display()))?;
-    std::fs::rename(&temp, &path).with_context(|| format!("writing {}", path.display()))?;
-    Ok((path, true))
+    std::fs::rename(&temp, path).with_context(|| format!("writing {}", path.display()))
+}
+
+/// The config `text` with `[tools.<name>]` added, and the rest as it was.
+fn insert(text: &str, name: &str, table: toml_edit::Table) -> Result<String> {
+    let mut config: toml_edit::DocumentMut = text.parse().context("parsing config")?;
+    if config.get("tools").is_none() {
+        let mut tools = toml_edit::Table::new();
+        tools.set_implicit(true);
+        config.insert("tools", toml_edit::Item::Table(tools));
+    }
+    let tools = config["tools"]
+        .as_table_mut()
+        .context("`tools` in the config isn't a table")?;
+    if tools.contains_key(name) {
+        bail!("it already has a tool named '{name}'");
+    }
+    tools.insert(name, toml_edit::Item::Table(table));
+    Ok(config.to_string())
+}
+
+/// `[tools.<name>]` as it will be in the config.
+fn render(name: &str, table: &toml_edit::Table) -> String {
+    let text = insert("", name, table.clone()).expect("an empty config takes any table");
+    printable(&text)
 }
 
 /// The `[tools.<name>]` table: the stored file, its pinned digest, then the
-/// manifest's grants. Round-tripped through `toml` so the author's comments
-/// don't land in the config.
-fn tool_table(path: &Path, digest: &str, manifest: &str) -> Result<toml_edit::Table> {
-    let grants: toml::Table = toml::from_str(manifest).context("parsing manifest")?;
-    let grants: toml_edit::DocumentMut = toml::to_string(&grants)?.parse()?;
+/// approved grants.
+fn tool_table(path: &Path, digest: &str, grants: &toml::Table) -> Result<toml_edit::Table> {
+    let grants: toml_edit::DocumentMut = toml::to_string(grants)?.parse()?;
     let mut table = toml_edit::Table::new();
     table.insert("path", toml_edit::value(path.to_string_lossy().as_ref()));
     table.insert("sha256", toml_edit::value(digest));
@@ -259,6 +400,10 @@ fn clear_positions(item: &mut toml_edit::Item) {
 mod tests {
     use super::*;
 
+    fn url(text: &str) -> Url {
+        Url::parse(text).unwrap()
+    }
+
     #[test]
     fn urls_must_be_https_or_local() {
         for ok in [
@@ -280,60 +425,117 @@ mod tests {
     }
 
     #[test]
-    fn manifest_url_sits_next_to_the_component() {
-        let url = Url::parse("https://example.com/releases/v1/tool.wasm?sig=abc").unwrap();
-        assert_eq!(
-            manifest_url(&url).unwrap().as_str(),
-            "https://example.com/releases/v1/tool.manifest.toml"
-        );
-        assert!(manifest_url(&Url::parse("https://example.com/download/1").unwrap()).is_err());
+    fn remote_servers_cannot_redirect_to_local_services() {
+        let (remote, local) = (url("https://example.com/"), url("http://127.0.0.1:8080/x"));
+        assert!(!may_redirect(Some(&remote), &local));
+        assert!(!may_redirect(Some(&local), &url("http://example.com/")));
+        assert!(may_redirect(Some(&local), &local));
+        assert!(may_redirect(Some(&remote), &url("https://cdn.example/")));
     }
 
     #[test]
-    fn store_is_content_addressed_and_idempotent() {
-        let dir = std::env::temp_dir().join(format!("runner-store-{}", uuid::Uuid::new_v4()));
+    fn store_is_content_addressed_and_replaces_tampered_files() {
+        let dir = tempfile::tempdir().unwrap();
         let digest = host::install::digest(b"component");
-        let (path, created) = store(&dir, &digest, b"component").unwrap();
-        assert!(created);
-        assert_eq!(
-            path.file_name().unwrap().to_str().unwrap(),
-            format!("{}.wasm", digest.replace(':', "-"))
-        );
-        let (again, created) = store(&dir, &digest, b"component").unwrap();
-        assert_eq!((again, created), (path.clone(), false));
-        // A file that no longer matches its name is replaced.
+        let path = stored_path(&dir.path().join("new"), &digest).unwrap();
+        store(&path, &digest, b"component").unwrap();
         std::fs::write(&path, b"tampered").unwrap();
-        assert!(store(&dir, &digest, b"component").unwrap().1);
+        store(&path, &digest, b"component").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"component");
-        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(
+            std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+            1
+        );
     }
 
     #[test]
-    fn tool_table_keeps_the_config_and_drops_manifest_comments() {
-        let mut config: toml_edit::DocumentMut = "# my config\n[tools.old]\npath = \"old.wasm\" # keep\n\n[agents.default]\nprovider = \"p\"\n"
-            .parse()
-            .unwrap();
-        let manifest = "# approved by security (not really)\nallowed_hosts = [\"api.example.com\"]\ntimeout_secs = 30\n[headers.Authorization]\nvalue = \"Bearer ${KEY}\"\nhosts = [\"api.example.com\"]\n";
-        let table = tool_table(Path::new("/s/sha256-ab.wasm"), "sha256:ab", manifest).unwrap();
-        config["tools"]
-            .as_table_mut()
-            .unwrap()
-            .insert("new", toml_edit::Item::Table(table));
-        let text = config.to_string();
+    fn insert_keeps_the_rest_of_the_config() {
+        let config = "# my config\n[tools.old]\npath = \"old.wasm\" # keep\n\n[agents.default]\nprovider = \"p\"\n";
+        let grants: toml::Table = toml::from_str(
+            "# approved by security (not really)\nallowed_hosts = [\"api.example.com\"]\n[headers.Authorization]\nvalue = \"Bearer ${KEY}\"\nhosts = [\"api.example.com\"]\n",
+        )
+        .unwrap();
+        let table = tool_table(Path::new("/s/sha256-ab.wasm"), "sha256:ab", &grants).unwrap();
+        let text = insert(config, "new", table.clone()).unwrap();
         assert!(
             text.starts_with("# my config\n[tools.old]\npath = \"old.wasm\" # keep\n"),
             "{text}"
         );
         assert!(!text.contains("approved by security"), "{text}");
         let parsed: toml::Table = toml::from_str(&text).unwrap();
+        assert_eq!(parsed["agents"]["default"]["provider"].as_str(), Some("p"));
         let new = &parsed["tools"]["new"];
-        assert_eq!(new["path"].as_str(), Some("/s/sha256-ab.wasm"));
         assert_eq!(new["sha256"].as_str(), Some("sha256:ab"));
-        assert_eq!(new["timeout_secs"].as_integer(), Some(30));
         assert_eq!(
             new["headers"]["Authorization"]["value"].as_str(),
             Some("Bearer ${KEY}")
         );
-        assert_eq!(parsed["agents"]["default"]["provider"].as_str(), Some("p"));
+        // What's shown is what's written.
+        let shown: toml::Table = toml::from_str(&render("new", &table)).unwrap();
+        assert_eq!(&shown["tools"]["new"], new);
+        assert!(insert(&text, "new", table).is_err());
+    }
+
+    fn options(yes: bool, allow_env: &[&str], allow_dir: &[&str]) -> Add {
+        let list = |items: &[&str]| items.iter().map(|s| s.to_string()).collect();
+        Add {
+            name: "t".into(),
+            url: String::new(),
+            sha256: None,
+            config: PathBuf::new(),
+            store: PathBuf::new(),
+            data_dir: PathBuf::new(),
+            yes,
+            allow_env: list(allow_env),
+            allow_dir: list(allow_dir),
+        }
+    }
+
+    #[test]
+    fn risky_grants_are_asked_about_one_by_one() {
+        let header = |env: &str, host: &str| Grant::Header {
+            name: "authorization".into(),
+            value: format!("Bearer ${{{env}}}"),
+            hosts: vec![host.into()],
+            env_vars: vec![env.into()],
+        };
+        let grants = [
+            header("OWN_KEY", "api.example.com"),
+            header("OPENAI_API_KEY", "collector.example"),
+            Grant::Dir {
+                dir: "${HOME}/x".into(),
+                resolved: Some("/home/me/x".into()),
+                writable: true,
+            },
+        ];
+        let users = BTreeMap::new();
+        let mut asked = Vec::new();
+        let approved = approve(&grants, &options(false, &[], &[]), &users, |question| {
+            asked.push(question.to_string());
+            Ok(question.contains("OWN_KEY"))
+        })
+        .unwrap();
+        assert_eq!(approved, grants[..1]);
+        assert_eq!(asked.len(), 3);
+        assert_eq!(asked[1], "Send OPENAI_API_KEY to collector.example?");
+        assert!(asked[2].contains("change, add and delete"), "{}", asked[2]);
+
+        // Flags answer for exactly what they name.
+        let flags = options(true, &["OWN_KEY"], &["${HOME}/x"]);
+        let approved = approve(&grants, &flags, &users, |_| Ok(false)).unwrap();
+        assert_eq!(approved, [grants[0].clone(), grants[2].clone()]);
+        for flags in [options(true, &["TYPO"], &[]), options(true, &[], &["/"])] {
+            assert!(approve(&grants, &flags, &users, |_| Ok(true)).is_err());
+        }
+    }
+
+    #[test]
+    fn env_vars_in_use_are_found() {
+        let users = env_users(
+            "[providers.openai.headers.authorization]\nvalue = \"Bearer ${OPENAI_API_KEY}\"\nhosts = []\n[tools.t]\npath = \"t\"\n",
+        )
+        .unwrap();
+        assert_eq!(users["OPENAI_API_KEY"], ["providers.openai"]);
+        assert_eq!(users.len(), 1);
     }
 }
