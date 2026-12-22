@@ -10,18 +10,30 @@ background run, so what it may do is fixed before it starts, and the audit log
 is how you find out what happened. Agents are the unit of capability: no separate grant
 system; for narrower access, define a narrower agent.
 
-## 1. Use other people's tools safely
+## 1. Build agents without writing code
 
-- component registry: signed, content-addressed components with capability manifests
+Describe the agent you want; runner finds the tools, puts it together, and asks
+you to approve it. A builder only proposes: the host shows what the agent could
+reach, from the config rather than the builder's words, and saves nothing until
+you say yes. Every agent is still fixed and reviewed before it runs.
+
+- `runner agents add`: create an agent from a name, prompt, provider and tools; show everything it could reach and ask before saving
+- load config changes without restarting the daemon, so adding an agent doesn't interrupt running work
+- tool search: installed tools first, then a catalog file with each tool's description, permissions, URL and SHA-256
+- a builder agent with two host tools, one to search for tools and one to propose an agent; it can suggest a test prompt and a schedule too
+- release the other useful bundled tools, so there's something to find
+
+## 2. Use other people's tools safely
+
+- component registry: content-addressed components with capability manifests
   - ~~`runner tools add <source>` shows a permission prompt before install~~ done: from a URL, with the manifest inside the component (`runner tools pack`) and secrets and directories approved one by one (README "Installing a tool from a URL")
-  - signatures: who made a component, not just which bytes; not Ed25519 or ECDSA alone, given the move to post-quantum (e.g. ML-DSA alongside)
   - a hosted registry or OCI images, if fetching by URL isn't enough
 - a tool to write tools: agent writes a tool, it compiles to a component, runs with no network/filesystem by default, and goes live only after its permissions are approved
 
-## 2. Portability and determinism
+## 3. Portability and determinism
 
-- record/replay (also a strong audit tool for background runs): capture a run's provider responses and HTTP traffic and replay exactly, for debugging, evals, and regression tests (builds on the deterministic test harness)
 - portable agents: bundle prompt, tools, and permissions into one artifact that runs with the same guarantees anywhere
+- record/replay (also a strong audit tool for background runs): capture a run's provider responses and HTTP traffic and replay exactly, for debugging, evals, and regression tests (builds on the deterministic test harness)
 
 ## Service foundation
 
