@@ -78,7 +78,10 @@ pub async fn add(add: Add) -> Result<()> {
         println!("{details}");
     }
     println!("Tool '{}' from {url}", add.name);
-    print!("{}", summary(&request, &digest, expected.is_some()));
+    print!(
+        "{}",
+        highlight(&summary(&request, &digest, expected.is_some()), color())
+    );
     if !add.yes && !std::io::stdin().is_terminal() {
         bail!("not a terminal, so nobody to ask; pass --yes and --sha256 to add it anyway");
     }
@@ -111,6 +114,32 @@ pub async fn add(add: Add) -> Result<()> {
         println!("Set where the daemon runs: {}", env.join(", "));
     }
     Ok(())
+}
+
+/// Whether to color what's printed: only for a person, and not if they've
+/// said no (https://no-color.org).
+fn color() -> bool {
+    std::io::stdout().is_terminal()
+        && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
+        && std::env::var_os("TERM").is_none_or(|term| term != "dumb")
+}
+
+/// `text` with its warning lines in bold yellow, if `color`. For text that's
+/// already `printable`, which would escape the colors.
+fn highlight(text: &str, color: bool) -> String {
+    if !color {
+        return text.to_string();
+    }
+    text.split_inclusive('\n')
+        .map(|line| {
+            let warning = line.trim_end_matches('\n');
+            if warning.starts_with("  Warning: ") {
+                format!("\x1b[1;33m{warning}\x1b[0m{}", &line[warning.len()..])
+            } else {
+                line.to_string()
+            }
+        })
+        .collect()
 }
 
 /// What the tool is and asks for, one line each.
@@ -279,7 +308,7 @@ fn approve(
                 )
             }
         };
-        println!("\n{}", printable(&request));
+        println!("\n{}", highlight(&printable(&request), color()));
         if flagged {
             println!("Allowed by {}.", printable(&hint));
         } else if !ask(&printable(&question))? {
@@ -592,6 +621,16 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains('\u{1b}') && text.len() < 500, "{text}");
+    }
+
+    #[test]
+    fn only_warning_lines_are_highlighted() {
+        let text = "Tool\n  Purpose: \"  Warning: x\"\n  Warning: a\n  Warning: b";
+        assert_eq!(highlight(text, false), text);
+        assert_eq!(
+            highlight(text, true),
+            "Tool\n  Purpose: \"  Warning: x\"\n\x1b[1;33m  Warning: a\x1b[0m\n\x1b[1;33m  Warning: b\x1b[0m"
+        );
     }
 
     #[test]
