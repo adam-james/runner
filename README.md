@@ -568,6 +568,9 @@ Fixtures are test components and should not be included in normal configs.
 - `tools/search/` — web search via Tavily. The first tool that needs an
   API key; like the providers, it never sees it — the host injects the
   `authorization` header from the config's `headers`.
+- `tools/hacker-news/` — `hacker_news`: recent Hacker News stories, most
+  points first, with article and discussion links, from Algolia's public
+  search API (keyless). Titles only. See [AI news](#ai-news).
 - `tools/files/` — `read_file`: reads a text file with numbered lines, a
   page at a time for long ones, or lists a directory. It sees only its
   config's `dir`, read-only, mounted as `/`. See [Files](#files).
@@ -917,6 +920,22 @@ Whatever is in them is sent to the model provider. Text from a web page or
 listing that ends up in memory is also read by every later session, and only
 the prompt limits what gets saved, so check the files now and then, and be
 wary of giving memory to an agent that runs unattended.
+
+## AI news
+
+The `ai_news` agent in `runner.example.toml` writes a summary of the day's AI
+news, on developer tools and on business and policy, with a link for every
+story:
+
+```bash
+runner run --agent ai_news "Today's AI news"
+```
+
+It searches the web and Hacker News, replies with the summary, and saves it as
+`~/.runner/ai-news/YYYY-MM-DD.md`. It reads recent summaries first, so it
+doesn't repeat stories; asking again the same day updates that day's file. It
+works from search snippets and titles, not whole articles, so follow the links
+for anything that matters. To change the topics, edit its `system_prompt`.
 
 ## Rust docs
 
