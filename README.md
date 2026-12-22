@@ -653,8 +653,16 @@ different directories or permissions.
 An agent definition may set `system_prompt` to replace the default ("You are a
 helpful assistant."), `max_tokens` to cap each model reply (default 16384,
 hidden reasoning included), and `max_model_calls` to cap the model requests in
-one turn; a turn that hits either limit fails without being saved. The example
-config also defines two agents you can try after restarting the server:
+one turn; a turn that hits either limit fails without being saved.
+
+With `include_date = true`, each prompt the model gets starts with a line like
+"Today is Tuesday, 2026-12-22." The daemon reads the date when the turn starts,
+in its own time zone, and saves it with the turn, so a session resumed days
+later shows the model when each turn was. It's part of the agent's version, so
+turning it on pauses schedules pinned to that agent until you approve them.
+
+The example config also defines two agents you can try after restarting the
+server:
 
 ```bash
 runner chat --agent reader       # read_file only, using the default model

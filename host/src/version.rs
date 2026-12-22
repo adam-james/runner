@@ -55,6 +55,9 @@ pub(crate) struct Snapshot<'a> {
     pub max_model_calls: Option<u32>,
     /// SHA-256 of the system prompt it runs with, the default if it sets none.
     pub system_prompt_sha256: String,
+    /// Left out when off, so versions from before it existed stay the same.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub include_date: bool,
 }
 
 impl Snapshot<'_> {

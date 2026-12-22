@@ -125,6 +125,9 @@ struct AgentConfig {
     /// The system prompt sent with each model request; without one,
     /// `DEFAULT_SYSTEM_PROMPT`.
     system_prompt: Option<String>,
+    /// Starts each prompt with the date, in the host's time zone.
+    #[serde(default)]
+    include_date: bool,
     /// The most tokens one model reply may use, hidden reasoning included;
     /// `DEFAULT_MAX_TOKENS` if omitted.
     max_tokens: Option<u32>,
@@ -143,6 +146,7 @@ struct AgentDefinition {
     inspect_components: bool,
     read_audit_trails: bool,
     system_prompt: Option<String>,
+    include_date: bool,
     max_tokens: u32,
     max_model_calls: Option<u32>,
 }
@@ -281,6 +285,7 @@ fn resolve_agents(config: &RunnerConfig) -> Result<BTreeMap<String, AgentDefinit
                 inspect_components: agent.inspect_components,
                 read_audit_trails: agent.read_audit_trails,
                 system_prompt: agent.system_prompt.clone(),
+                include_date: agent.include_date,
                 max_tokens: agent.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
                 max_model_calls: agent.max_model_calls,
             },
@@ -1022,6 +1027,13 @@ const DEFAULT_SYSTEM_PROMPT: &str = "You are a helpful assistant.";
 /// needs headroom. Only tokens actually used are billed.
 pub const DEFAULT_MAX_TOKENS: u32 = 16384;
 
+/// `prompt` with the date ahead of it. It goes in the message, not the system
+/// prompt, so it's saved with the turn: a session resumed days later shows
+/// the model when each turn was, and its earlier messages don't change.
+fn dated(prompt: &str, date: chrono::NaiveDate) -> String {
+    format!("Today is {}.\n\n{prompt}", date.format("%A, %Y-%m-%d"))
+}
+
 impl SessionComponents {
     /// Runs one turn to completion on `history`: calls the model and the
     /// tools it asks for until it finishes, and returns the conversation with
@@ -1041,6 +1053,12 @@ impl SessionComponents {
             .as_deref()
             .unwrap_or(DEFAULT_SYSTEM_PROMPT);
         let max_tokens = definition.max_tokens;
+        // Read every turn, as the host can run for days.
+        let prompt = if definition.include_date {
+            dated(&prompt, chrono::Local::now().date_naive())
+        } else {
+            prompt
+        };
         history.push(Message {
             role: Role::User,
             content: vec![ContentBlock::Text(prompt)],
@@ -1756,6 +1774,7 @@ fn agent_versions(
                 max_tokens: definition.max_tokens,
                 max_model_calls: definition.max_model_calls,
                 system_prompt_sha256: audit::digest(prompt.as_bytes()),
+                include_date: definition.include_date,
             };
             (name.clone(), snapshot.version())
         })
@@ -2544,6 +2563,12 @@ mod tests {
     }
 
     #[test]
+    fn dated_prompts_start_with_the_weekday_and_date() {
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        assert_eq!(dated("hi", date), "Today is Tuesday, 2026-12-22.\n\nhi");
+    }
+
+    #[test]
     fn example_config_has_valid_named_tools_and_agents() {
         let config: RunnerConfig =
             toml::from_str(include_str!("../../runner.example.toml")).unwrap();
@@ -2579,6 +2604,8 @@ mod tests {
         assert!(agents["run_auditor"].inspect_components);
         assert!(agents["run_auditor"].tools.is_empty());
         assert!(!agents["security_auditor"].read_audit_trails);
+        assert!(agents["job_search"].include_date);
+        assert!(!agents["default"].include_date);
         assert_eq!(
             agents["reader"].tools.keys().collect::<Vec<_>>(),
             ["read_file"]
