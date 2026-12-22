@@ -951,9 +951,10 @@ runner tools add forecast https://example.com/releases/v1/forecast.wasm
    remote server can't redirect it to plain HTTP, even on `localhost`.
 2. It refuses a component this runner can't load, or a request that would stop
    the daemon from starting, like a `dir` that holds the runner's own data.
-3. It prints what the tool asks for, next to what the component actually
-   imports and what the host enforces (what `runner tools wat` prints), plus
-   the tool's own `describe()` text, quoted as an untrusted claim.
+3. It prints a short summary: what the tool says it does (its own words, so
+   don't rely on them), the hosts it would reach, whether it wants secrets or
+   files, and its SHA-256. `--details` adds what the component imports and what
+   the host enforces, as `runner tools wat` prints.
 4. It asks about each header that carries a secret, showing which env var goes
    to which hosts and whether something else in the config already uses it, and
    about access to a directory. Anything you decline is left out of the config;

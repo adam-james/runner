@@ -98,10 +98,15 @@ pub enum Grant {
 }
 
 /// What a tool asks for, checked but not approved.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Request {
-    /// What `runner tools wat` would print for it with everything granted.
-    pub report: String,
+    /// What the tool says it does; `None` if asking it failed. Its author's
+    /// words, so not to be trusted.
+    pub description: Option<String>,
+    pub allowed_hosts: Vec<String>,
+    /// If asked for, what `runner tools wat` would print for it with
+    /// everything granted.
+    pub details: Option<String>,
     /// Things worth a second look, e.g. hosts the component can't use.
     pub warnings: Vec<String>,
     /// Grants to approve one by one.
@@ -142,7 +147,13 @@ impl Request {
 /// embedded manifest asks for if it were added as `name`. Refuses anything
 /// that would stop the daemon, or every session using the tool, from
 /// starting. `data_dir` is the daemon's, which no tool may be given.
-pub async fn inspect(name: &str, path: &Path, bytes: Vec<u8>, data_dir: &Path) -> Result<Request> {
+pub async fn inspect(
+    name: &str,
+    path: &Path,
+    bytes: Vec<u8>,
+    data_dir: &Path,
+    details: bool,
+) -> Result<Request> {
     crate::validate_table_key("tool", name)?;
     if matches!(
         name,
@@ -198,10 +209,17 @@ pub async fn inspect(name: &str, path: &Path, bytes: Vec<u8>, data_dir: &Path) -
     })
     .await
     .map_err(|e| Error::msg(e.to_string()))??;
-    let report =
-        crate::wat::describe_bytes(&config, Kind::Tool, name, Detail::Interface, bytes).await?;
+    let description = crate::wat::purpose(&bytes).await;
+    let details = if details {
+        let detail = Detail::Interface;
+        Some(crate::wat::describe_bytes(&config, Kind::Tool, name, detail, bytes).await?)
+    } else {
+        None
+    };
     Ok(Request {
-        report,
+        description,
+        allowed_hosts: config.allowed_hosts,
+        details,
         warnings,
         grants,
         manifest: table,
@@ -558,7 +576,9 @@ mod tests {
         )
         .unwrap();
         let request = Request {
-            report: String::new(),
+            description: None,
+            allowed_hosts: Vec::new(),
+            details: None,
             warnings: Vec::new(),
             grants: grants(&config).unwrap(),
             manifest: manifest.clone(),
@@ -614,7 +634,15 @@ mod tests {
 
     #[tokio::test]
     async fn components_the_runner_cannot_load_are_refused() {
-        let inspect = |bytes| inspect("t", Path::new("/t.wasm"), bytes, Path::new("/no/data"));
+        let inspect = |bytes| {
+            inspect(
+                "t",
+                Path::new("/t.wasm"),
+                bytes,
+                Path::new("/no/data"),
+                false,
+            )
+        };
         let not_a_tool = wat::parse_str("(component)").unwrap();
         assert!(error(inspect(not_a_tool).await).contains("isn't a runner tool"));
         // The right name, with nothing behind it or at another version.

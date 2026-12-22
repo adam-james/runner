@@ -120,7 +120,13 @@ pub(crate) async fn describe_bytes(
     .await
     .map_err(|e| Error::msg(e.to_string()))??;
     if kind == Kind::Tool {
-        out.push_str(&purpose(&bytes).await);
+        out.push_str(&match purpose(&bytes).await {
+            Some(description) => purpose_comment(&description),
+            // Do not expose arbitrary guest trap text as host commentary.
+            None => {
+                ";; tool describe(): unavailable (failed or exceeded inspection limits)\n".into()
+            }
+        });
     }
     out.push_str(&structure);
     // Names and descriptions in it are the component's own.
@@ -130,7 +136,7 @@ pub(crate) async fn describe_bytes(
 /// Run only `describe`, in a fresh sandbox with no configured capabilities.
 /// Fuel bounds CPU-bound guests, including component initialization; the timer
 /// also bounds guests waiting on WASI. Failures must not hide the static report.
-async fn purpose(bytes: &[u8]) -> String {
+pub(crate) async fn purpose(bytes: &[u8]) -> Option<String> {
     let result = async {
         let bytes = bytes.to_vec();
         let (pre, mut store) = tokio::task::spawn_blocking(move || -> Result<_> {
@@ -164,9 +170,8 @@ async fn purpose(bytes: &[u8]) -> String {
             .await
     };
     match tokio::time::timeout(std::time::Duration::from_secs(5), result).await {
-        Ok(Ok(description)) => purpose_comment(&description.description),
-        // Do not expose arbitrary guest trap text as host commentary.
-        _ => ";; tool describe(): unavailable (failed or exceeded inspection limits)\n".into(),
+        Ok(Ok(description)) => Some(description.description),
+        _ => None,
     }
 }
 
@@ -597,10 +602,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_describe_keeps_static_inspection_available() {
-        assert_eq!(
-            purpose(&wat_component()).await,
-            ";; tool describe(): unavailable (failed or exceeded inspection limits)\n"
-        );
+        assert_eq!(purpose(&wat_component()).await, None);
     }
 
     #[test]

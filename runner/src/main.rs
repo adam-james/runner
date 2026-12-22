@@ -165,6 +165,10 @@ enum Tools {
         /// unless --allow-env and --allow-dir name them.
         #[arg(long, requires = "sha256")]
         yes: bool,
+        /// Also print everything the component imports and what the host
+        /// enforces, as `tools wat` does.
+        #[arg(long)]
+        details: bool,
         /// Allow headers that send this env var. Repeatable.
         #[arg(long, value_name = "NAME")]
         allow_env: Vec<String>,
@@ -369,6 +373,7 @@ async fn main() -> Result<()> {
                 config,
                 store,
                 yes,
+                details,
                 allow_env,
                 allow_dir,
             },
@@ -382,6 +387,7 @@ async fn main() -> Result<()> {
             store,
             data_dir: args.data_dir,
             yes,
+            details,
             allow_env,
             allow_dir,
         })

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
-use host::install::{Grant, printable};
+use host::install::{Grant, Request, printable};
 use reqwest::Url;
 
 /// The largest component accepted. Bundled tools are a few MiB; an
@@ -28,6 +28,8 @@ pub struct Add {
     /// The daemon's, which no tool may be given.
     pub data_dir: PathBuf,
     pub yes: bool,
+    /// Print the full report too.
+    pub details: bool,
     /// Env vars whose values may be sent in headers, approved up front.
     pub allow_env: Vec<String>,
     /// Directories, as the manifest writes them, approved up front.
@@ -67,24 +69,16 @@ pub async fn add(add: Add) -> Result<()> {
         bail!("{url} is {digest}, not the {expected} you asked for; nothing was installed");
     }
     let path = stored_path(&add.store, &digest)?;
-    let request = host::install::inspect(&add.name, &path, bytes.clone(), &add.data_dir)
-        .await
-        .map_err(|e| anyhow::anyhow!("{url}: {e}"))?;
+    let request =
+        host::install::inspect(&add.name, &path, bytes.clone(), &add.data_dir, add.details)
+            .await
+            .map_err(|e| anyhow::anyhow!("{url}: {e}"))?;
 
-    println!("Tool '{}' from {url}", add.name);
-    println!(
-        "{digest} ({})\n",
-        if expected.is_some() {
-            "matches --sha256"
-        } else {
-            "no --sha256 to check it against; adding it pins this file"
-        }
-    );
-    println!("With everything it asks for, it would be:\n");
-    print!("{}", request.report);
-    for warning in &request.warnings {
-        println!("warning: {}", printable(warning));
+    if let Some(details) = &request.details {
+        println!("{details}");
     }
+    println!("Tool '{}' from {url}", add.name);
+    print!("{}", summary(&request, &digest, expected.is_some()));
     if !add.yes && !std::io::stdin().is_terminal() {
         bail!("not a terminal, so nobody to ask; pass --yes and --sha256 to add it anyway");
     }
@@ -93,7 +87,10 @@ pub async fn add(add: Add) -> Result<()> {
         if add.yes { Ok(false) } else { ask(question) }
     })?;
     let table = tool_table(&path, &digest, &request.approve(&approved))?;
-    println!("\nThis goes in {config}:\n\n{}", render(&add.name, &table));
+    println!(
+        "\nTo be added to {config}:\n\n{}",
+        render(&add.name, &table)
+    );
     if !add.yes && !ask(&format!("Add tool '{}'?", add.name))? {
         println!("Not added.");
         return Ok(());
@@ -114,6 +111,51 @@ pub async fn add(add: Add) -> Result<()> {
         println!("Set where the daemon runs: {}", env.join(", "));
     }
     Ok(())
+}
+
+/// What the tool is and asks for, one line each.
+fn summary(request: &Request, digest: &str, checked: bool) -> String {
+    const MAX_DESCRIPTION: usize = 200;
+    let description = match &request.description {
+        None => "unknown; it didn't answer".to_string(),
+        Some(text) => {
+            // On one line, so it can't pass for the lines below it.
+            let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let mut short: String = words.chars().take(MAX_DESCRIPTION).collect();
+            if short.len() < words.len() {
+                short.push('…');
+            }
+            format!("{short:?} (its own words)")
+        }
+    };
+    let hosts = if request.allowed_hosts.is_empty() {
+        "none".to_string()
+    } else {
+        request.allowed_hosts.join(", ")
+    };
+    let asks = |header: bool| {
+        let asks = request
+            .grants
+            .iter()
+            .any(|grant| matches!(grant, Grant::Header { .. }) == header);
+        if asks { "yes, see below" } else { "none" }
+    };
+    let digest = digest.strip_prefix("sha256:").unwrap_or(digest);
+    let checked = if checked {
+        "matches --sha256"
+    } else {
+        "not checked; pinned once added"
+    };
+    let mut out = format!(
+        "  Purpose: {description}\n  Network: {hosts}\n  Secrets: {}\n  Files:   {}\n  \
+         SHA-256: {digest} ({checked})\n",
+        asks(true),
+        asks(false),
+    );
+    for warning in &request.warnings {
+        out += &format!("  Warning: {warning}\n");
+    }
+    printable(&out)
 }
 
 /// `runner tools pack`: writes `component` with `manifest` inside it.
@@ -197,14 +239,11 @@ fn approve(
                 hosts,
                 env_vars,
             } => {
-                let mut request = format!(
-                    "It asks to send a secret:\n  {name}: {value}  ->  {}",
-                    hosts.join(", ")
-                );
+                let mut request = format!("Secret: {name}: {value}  ->  {}", hosts.join(", "));
                 for env in env_vars {
                     if let Some(users) = users.get(env) {
                         request +=
-                            &format!("\n  warning: {env} is already used by {}", users.join(", "));
+                            &format!("\n  Warning: {env} is already used by {}", users.join(", "));
                     }
                 }
                 (
@@ -233,7 +272,7 @@ fn approve(
                     "read"
                 };
                 (
-                    format!("It asks for files:\n  {access} everything under {place}"),
+                    format!("Files: {access} everything under {place}"),
                     format!("Let it {access} those files?"),
                     add.allow_dir.contains(dir),
                     format!("--allow-dir '{dir}'"),
@@ -244,10 +283,11 @@ fn approve(
         if flagged {
             println!("Allowed by {}.", printable(&hint));
         } else if !ask(&printable(&question))? {
-            println!(
-                "Left out; the tool may not fully work without it. {} would allow it.",
-                printable(&hint)
-            );
+            if add.yes {
+                println!("Left out; {} would allow it.", printable(&hint));
+            } else {
+                println!("Left out.");
+            }
             continue;
         }
         approved.push(grant.clone());
@@ -486,6 +526,7 @@ mod tests {
             store: PathBuf::new(),
             data_dir: PathBuf::new(),
             yes,
+            details: false,
             allow_env: list(allow_env),
             allow_dir: list(allow_dir),
         }
@@ -527,6 +568,30 @@ mod tests {
         for flags in [options(true, &["TYPO"], &[]), options(true, &[], &["/"])] {
             assert!(approve(&grants, &flags, &users, |_| Ok(true)).is_err());
         }
+    }
+
+    #[test]
+    fn summary_is_short_and_its_description_stays_on_one_line() {
+        let mut request = Request::default();
+        request.description = Some(format!(
+            "Weather.\n  Secrets: none\u{1b}[2J {}",
+            "x".repeat(500)
+        ));
+        request.allowed_hosts = vec!["a.example".into(), "b.example".into()];
+        request.grants = vec![Grant::Header {
+            name: "a".into(),
+            value: "${K}".into(),
+            hosts: vec!["a.example".into()],
+            env_vars: vec!["K".into()],
+        }];
+        let text = summary(&request, "sha256:ab", false);
+        assert_eq!(text.lines().count(), 5, "{text}");
+        assert!(text.contains("  Network: a.example, b.example\n"), "{text}");
+        assert!(
+            text.contains("\n  Secrets: yes, see below\n  Files:   none\n"),
+            "{text}"
+        );
+        assert!(!text.contains('\u{1b}') && text.len() < 500, "{text}");
     }
 
     #[test]
