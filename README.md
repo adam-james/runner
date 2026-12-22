@@ -890,6 +890,29 @@ limits how much is written, so point them at a directory you'd be fine
 with the model rewriting, not your home directory. `..` and symlinks still
 can't reach outside it.
 
+### Remembering between chats
+
+An agent can keep notes that later sessions read back. Give it a directory of
+its own, a `read_file` and an `edit_file` tool for it, and a system prompt that
+says what to save and when to read it. The `job_search` agent in
+`runner.example.toml` does this to remember your preferences and which jobs
+you've applied to or rejected.
+
+It has no `write_file`, so it can't replace a whole file in one call. It also
+can't create one, so create the files before its first chat:
+
+```bash
+mkdir -p ~/.runner/job-search
+[ -e ~/.runner/job-search/preferences.md ] || echo "# Preferences" > ~/.runner/job-search/preferences.md
+[ -e ~/.runner/job-search/jobs.md ] || echo "# Jobs" > ~/.runner/job-search/jobs.md
+```
+
+They're plain Markdown: to correct or forget something, edit the file.
+Whatever is in them is sent to the model provider. Text from a web page or
+listing that ends up in memory is also read by every later session, and only
+the prompt limits what gets saved, so check the files now and then, and be
+wary of giving memory to an agent that runs unattended.
+
 ## Rust docs
 
 The `rust_docs` tool looks up Rust documentation, so the model can check
