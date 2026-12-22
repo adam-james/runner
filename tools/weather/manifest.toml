@@ -1,0 +1,3 @@
+# What this tool asks for when someone installs it with `runner tools add`.
+allowed_hosts = ["api.open-meteo.com", "geocoding-api.open-meteo.com"]
+timeout_secs = 30

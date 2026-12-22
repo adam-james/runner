@@ -1012,6 +1012,19 @@ runner tools pack forecast.wasm manifest.toml --out dist/forecast.wasm
 It's stored in a custom section named `runner:manifest`. A component without
 one can still be installed, with no hosts, headers or files.
 
+To release one of this repo's tools on GitHub, give it a
+`tools/<name>/manifest.toml`, set its version in `Cargo.toml`, and once that's
+on `main`, push a tag naming both:
+
+```bash
+git tag weather-v0.1.0 origin/main && git push origin weather-v0.1.0
+```
+
+A workflow builds it with `tools/release.sh`, which you can run yourself first
+to check that it builds, and creates the release with the install
+command and digest. A release is never replaced: to change a tool, release a
+new version.
+
 `sha256` works on any `[tools.<name>]` or `[providers.<name>]` table, not just
 installed ones, as hex with or without `sha256:` in front: if it's set, the
 daemon (and `runner tools wat`) refuses the file when its digest doesn't match,
