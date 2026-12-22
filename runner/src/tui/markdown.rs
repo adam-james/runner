@@ -53,8 +53,9 @@ struct Renderer {
     current: Vec<Span<'static>>,
     styles: Vec<Style>,
     containers: Vec<Container>,
-    /// A list item's marker, waiting to start its first line.
-    bullet: Option<String>,
+    /// A list item's marker, waiting to start its first line, and the item's
+    /// index in `containers`.
+    bullet: Option<(usize, String)>,
     /// Each open list's next number, or `None` if it's unordered.
     lists: Vec<Option<u64>>,
     links: Vec<Link>,
@@ -139,7 +140,7 @@ impl Renderer {
                 };
                 self.containers
                     .push(Container::Indent(bullet.chars().count()));
-                self.bullet = Some(bullet);
+                self.bullet = Some((self.containers.len() - 1, bullet));
             }
             Tag::Emphasis => self.styles.push(Style::new().italic()),
             Tag::Strong => self.styles.push(Style::new().bold()),
@@ -259,11 +260,14 @@ impl Renderer {
         self.current.push(Span::styled(text, style));
     }
 
+    /// A waiting list marker keeps waiting, for the block's first line.
     fn start_block(&mut self) {
-        self.flush(false);
+        if !self.current.is_empty() {
+            self.flush(false);
+        }
         if self.blank && !self.lines.is_empty() {
             let prefix = self.prefix(false);
-            self.lines.push(Line::from(prefix));
+            self.push_line(prefix);
         }
         self.blank = false;
     }
@@ -280,22 +284,31 @@ impl Renderer {
         }
         let mut spans = self.prefix(true);
         spans.append(&mut self.current);
-        self.lines.push(Line::from(spans));
+        self.push_line(spans);
+    }
+
+    /// A line of only spaces is added empty: ratatui wraps one onto two rows.
+    fn push_line(&mut self, spans: Vec<Span<'static>>) {
+        let blank = spans.iter().all(|span| span.content.trim().is_empty());
+        self.lines.push(if blank {
+            Line::default()
+        } else {
+            Line::from(spans)
+        });
     }
 
     /// What lines in the open containers start with; `bullet` takes the
     /// waiting list marker, if any.
     fn prefix(&mut self, bullet: bool) -> Vec<Span<'static>> {
         let bullet = if bullet { self.bullet.take() } else { None };
-        let last = self.containers.len().saturating_sub(1);
         let mut spans = Vec::new();
         for (index, container) in self.containers.iter().enumerate() {
-            spans.push(match container {
-                Container::Quote => Span::from("│ ").dark_gray(),
-                Container::Indent(_) if index == last && bullet.is_some() => {
-                    Span::from(bullet.clone().unwrap_or_default()).dark_gray()
+            spans.push(match (container, &bullet) {
+                (Container::Quote, _) => Span::from("│ ").dark_gray(),
+                (Container::Indent(_), Some((item, marker))) if index == *item => {
+                    Span::from(marker.clone()).dark_gray()
                 }
-                Container::Indent(width) => Span::from(" ".repeat(*width)),
+                (Container::Indent(width), _) => Span::from(" ".repeat(*width)),
             });
         }
         spans
@@ -451,11 +464,45 @@ mod tests {
     }
 
     #[test]
+    fn spaced_out_items_keep_their_markers_on_their_text() {
+        let text = "1. **Acme** Engineer\n   https://a.example\n\n\
+                    2. Globex\n\n   Hybrid\n\n3. Last";
+        let expected = [
+            "1. Acme Engineer",
+            "   https://a.example",
+            "",
+            "2. Globex",
+            "",
+            "   Hybrid",
+            "",
+            "3. Last",
+        ];
+        assert_eq!(plain(text, 80), expected);
+        // As drawn, too: a line of only spaces would take two rows.
+        let drawn = ratatui::widgets::Paragraph::new(lines(text, 80))
+            .wrap(ratatui::widgets::Wrap { trim: false });
+        let area = ratatui::layout::Rect::new(0, 0, 80, expected.len() as u16);
+        let mut buffer = ratatui::buffer::Buffer::empty(area);
+        ratatui::widgets::Widget::render(drawn, area, &mut buffer);
+        let rows: Vec<String> = (0..area.height)
+            .map(|y| (0..area.width).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect();
+        let rows: Vec<&str> = rows.iter().map(|row| row.trim_end()).collect();
+        assert_eq!(rows, expected);
+
+        assert_eq!(plain("- > said\n  > this", 80), ["• │ said", "  │ this"]);
+        assert_eq!(
+            plain("1. ```\n   a\n   b\n   ```", 80),
+            ["1.   a", "     b"]
+        );
+    }
+
+    #[test]
     fn quotes_and_code_blocks_are_marked() {
         assert_eq!(plain("> said\n> this", 80), ["│ said", "│ this"]);
         assert_eq!(
             plain("```\nfn main() {}\n\nlet x;\n```\nafter", 80),
-            ["  fn main() {}", "  ", "  let x;", "", "after"]
+            ["  fn main() {}", "", "  let x;", "", "after"]
         );
     }
 
