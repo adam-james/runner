@@ -5,6 +5,7 @@ mod filesystem;
 pub mod inspect;
 pub mod install;
 mod linking;
+pub mod review;
 pub mod trails;
 mod transcript;
 pub mod version;

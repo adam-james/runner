@@ -2524,3 +2524,86 @@ async fn a_packed_tool_installs_with_only_what_was_allowed() {
         std::fs::read(packed).unwrap()
     );
 }
+
+#[tokio::test]
+#[ignore = "requires WASM fixture build"]
+async fn an_agent_is_added_only_as_reviewed_and_the_daemon_loads_it() {
+    let fixture = Fixture::new();
+    let config = fixture.config.to_str().unwrap();
+    let original = std::fs::read_to_string(config).unwrap();
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_runner"))
+            .args(["agents", "add"])
+            .args(args)
+            .args(["--config", config])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned()
+            + &String::from_utf8_lossy(&output.stderr);
+        (output.status.success(), text)
+    };
+
+    // Refused, leaving the config as it was.
+    for (args, want) in [
+        (vec!["helper", "--provider", "fixture"], "not a terminal"),
+        (
+            vec!["helper", "--provider", "fixture", "--tool", "nope", "--yes"],
+            "no tool named 'nope'",
+        ),
+        (
+            vec![
+                "helper",
+                "--provider",
+                "fixture",
+                "--delegate",
+                "nobody",
+                "--yes",
+            ],
+            "no delegation target named 'nobody'",
+        ),
+        (
+            vec!["default", "--provider", "fixture", "--yes"],
+            "already has an agent",
+        ),
+    ] {
+        let (ok, text) = run(&args);
+        assert!(!ok && text.contains(want), "{args:?}: {text}");
+        assert_eq!(std::fs::read_to_string(config).unwrap(), original);
+    }
+
+    // What a delegate reaches is shown as the agent's too.
+    let (ok, text) = run(&[
+        "helper",
+        "--provider",
+        "fixture",
+        "--delegate",
+        "default",
+        "--system-prompt",
+        "Hand file work to default.",
+        "--yes",
+    ]);
+    assert!(ok, "{text}");
+    assert!(text.contains("It can start these agents"), "{text}");
+    assert!(
+        text.contains("fixture: no network access; reads "),
+        "{text}"
+    );
+    assert!(text.contains("In all, counting delegation:\n"), "{text}");
+    let tools_dir = fixture.dir.path().join("tools");
+    assert!(
+        text.contains(&format!("Files:   reads {}", tools_dir.display())),
+        "{text}"
+    );
+
+    let text = std::fs::read_to_string(config).unwrap();
+    assert!(text.starts_with(&original), "{text}");
+    let runtime = host::Runtime::new(config).await.unwrap();
+    let helper = runtime
+        .agents()
+        .into_iter()
+        .find(|agent| agent.name == "helper")
+        .unwrap();
+    assert_eq!(helper.delegates, ["default"]);
+    assert_eq!(helper.tools, ["delegate", "wait"]);
+}
