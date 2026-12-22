@@ -19,8 +19,9 @@ optional limits: `max_tokens` per model reply (default 16384, hidden reasoning
 included) and `max_model_calls` per turn (default unlimited, bounded only by the
 run's deadline). Both must be at least 1. The turn loop sends the system prompt
 with every model request; without one it sends "You are a helpful assistant." An
-empty `system_prompt` is rejected. The config must declare `[agents.default]`,
-which runs use when they don't name a definition. Tool names use 1–64 ASCII
+empty `system_prompt` is rejected. With `include_date = true` it also starts each
+turn's prompt with the date, in the daemon's time zone. The config must declare
+`[agents.default]`, which runs use when they don't name a definition. Tool names use 1–64 ASCII
 letters, digits, underscores, or hyphens and are used for model calls, dispatch,
 and events; `describe` supplies descriptions and input schemas, and its legacy
 name field is ignored. Duplicate table keys, invalid tool or provider names,

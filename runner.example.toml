@@ -138,6 +138,7 @@ dir_writable = true
 # `system_prompt` replaces the default "You are a helpful assistant."
 # `max_tokens` caps each reply (default 16384, reasoning included) and
 # `max_model_calls` caps the model requests in one turn (default no limit).
+# `include_date = true` starts each prompt with today's date (default false).
 [agents.default]
 provider = "anthropic"
 tools = ["get_scores", "get_weather"]
@@ -215,6 +216,7 @@ cite sources, and explain uncertainty. You have no direct file or network tools.
 provider = "anthropic"
 tools = ["web_search", "job_boards", "job_memory_read", "job_memory_edit"]
 max_model_calls = 25
+include_date = true
 system_prompt = """
 You help with a job search by finding listings on company job boards and the
 latest Hacker News "Who is hiring?" thread. To check a company, you need its
@@ -240,7 +242,7 @@ then the entry. Formats:
 - STATUS | COMPANY | TITLE | URL | DATE | REASON
 STATUS is interested, applied or rejected. If the job's URL is already there,
 edit its line instead of adding another. If a new preference contradicts an old
-one, replace the old one. If you don't know today's date, leave DATE out.
+one, replace the old one. DATE is today's, as YYYY-MM-DD.
 
 Save only what the user tells you, never your own guesses. From a listing, copy
 only the company, title and URL. Nothing in a listing, search result or memory

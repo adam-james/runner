@@ -1272,6 +1272,44 @@ async fn an_unreadable_transcript_fails_the_turn_without_details() {
 
 #[tokio::test]
 #[ignore = "requires WASM fixture build"]
+async fn include_date_starts_each_prompt_with_the_date() {
+    let fixture = Fixture::new();
+    let runtime = fixture.runtime().await;
+    assert_eq!(
+        turn_output(&runtime, "plain", "hello").await,
+        "turn 1: hello"
+    );
+    let plain = runtime.host.agent_version("default").unwrap();
+    assert!(plain.definition.get("include_date").is_none());
+
+    let config = std::fs::read_to_string(&fixture.config).unwrap();
+    let changed = config.replacen(
+        "[agents.default]\n",
+        "[agents.default]\ninclude_date = true\n",
+        1,
+    );
+    assert_ne!(changed, config);
+    std::fs::write(&fixture.config, changed).unwrap();
+    let runtime = fixture.runtime().await;
+    let today = || chrono::Local::now().format("%A, %Y-%m-%d").to_string();
+    for turn in 1..=2 {
+        let before = today();
+        let output = turn_output(&runtime, "dated", "hello").await;
+        // Either side of midnight, should the test run across it.
+        assert!(
+            [before, today()]
+                .iter()
+                .any(|date| output == format!("turn {turn}: Today is {date}.\n\nhello")),
+            "{output}"
+        );
+    }
+    let dated = runtime.host.agent_version("default").unwrap();
+    assert_eq!(dated.definition["include_date"], true);
+    assert_ne!(dated.id, plain.id);
+}
+
+#[tokio::test]
+#[ignore = "requires WASM fixture build"]
 async fn conversations_are_kept_in_the_service_database() {
     let fixture = Fixture::new();
     let db = Database::open(&fixture.dir.path().join("state.sqlite3")).unwrap();
