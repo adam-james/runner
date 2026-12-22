@@ -118,7 +118,7 @@ pub async fn add(add: Add) -> Result<()> {
 
 /// Whether to color what's printed: only for a person, and not if they've
 /// said no (https://no-color.org).
-fn color() -> bool {
+pub(crate) fn color() -> bool {
     std::io::stdout().is_terminal()
         && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
         && std::env::var_os("TERM").is_none_or(|term| term != "dumb")
@@ -126,7 +126,7 @@ fn color() -> bool {
 
 /// `text` with its warning lines in bold yellow, if `color`. For text that's
 /// already `printable`, which would escape the colors.
-fn highlight(text: &str, color: bool) -> String {
+pub(crate) fn highlight(text: &str, color: bool) -> String {
     if !color {
         return text.to_string();
     }
@@ -341,7 +341,7 @@ fn approve(
     Ok(approved)
 }
 
-fn ask(question: &str) -> Result<bool> {
+pub(crate) fn ask(question: &str) -> Result<bool> {
     print!("{question} [y/N] ");
     std::io::stdout().flush()?;
     let mut answer = String::new();
@@ -434,19 +434,34 @@ fn store(path: &Path, digest: &str, bytes: &[u8]) -> Result<()> {
 
 /// The config `text` with `[tools.<name>]` added, and the rest as it was.
 fn insert(text: &str, name: &str, table: toml_edit::Table) -> Result<String> {
+    insert_table(text, "tools", "tool", name, table)
+}
+
+/// The config `text` with `[<section>.<name>]` added, and the rest as it
+/// was; `what` names one of the section's tables in errors.
+pub(crate) fn insert_table(
+    text: &str,
+    section: &str,
+    what: &str,
+    name: &str,
+    table: toml_edit::Table,
+) -> Result<String> {
     let mut config: toml_edit::DocumentMut = text.parse().context("parsing config")?;
-    if config.get("tools").is_none() {
-        let mut tools = toml_edit::Table::new();
-        tools.set_implicit(true);
-        config.insert("tools", toml_edit::Item::Table(tools));
+    if config.get(section).is_none() {
+        let mut tables = toml_edit::Table::new();
+        tables.set_implicit(true);
+        config.insert(section, toml_edit::Item::Table(tables));
     }
-    let tools = config["tools"]
+    let tables = config[section]
         .as_table_mut()
-        .context("`tools` in the config isn't a table")?;
-    if tools.contains_key(name) {
-        bail!("it already has a tool named '{name}'");
+        .with_context(|| format!("`{section}` in the config isn't a table"))?;
+    if tables.contains_key(name) {
+        bail!(
+            "it already has a{} {what} named '{name}'",
+            if what.starts_with('a') { "n" } else { "" }
+        );
     }
-    tools.insert(name, toml_edit::Item::Table(table));
+    tables.insert(name, toml_edit::Item::Table(table));
     Ok(config.to_string())
 }
 

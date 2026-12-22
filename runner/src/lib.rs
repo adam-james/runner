@@ -1,3 +1,4 @@
+pub mod agents;
 pub mod audit;
 pub mod client;
 pub mod db;

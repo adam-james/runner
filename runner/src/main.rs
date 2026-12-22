@@ -195,6 +195,48 @@ enum Agents {
     /// What runs of an agent version were allowed: the definition it
     /// snapshots, as JSON. Runs' audit trails name their version.
     Version { id: String },
+    /// Add an agent definition to the config as `[agents.NAME]`, after
+    /// showing everything it could reach, from the config and the
+    /// components it names, and asking. No daemon needed; restart it to
+    /// load the agent.
+    Add {
+        name: String,
+        /// A `[providers.NAME]` key.
+        #[arg(long)]
+        provider: String,
+        /// Overrides the provider's model.
+        #[arg(long)]
+        model: Option<String>,
+        /// A `[tools.NAME]` key. Repeatable, or comma-separated.
+        #[arg(long = "tool", value_name = "TOOL", value_delimiter = ',')]
+        tools: Vec<String>,
+        /// An agent it may start runs of. Repeatable, or comma-separated.
+        #[arg(long = "delegate", value_name = "AGENT", value_delimiter = ',')]
+        delegates: Vec<String>,
+        /// Without one (or --system-prompt-file), the default prompt.
+        #[arg(long, conflicts_with = "system_prompt_file")]
+        system_prompt: Option<String>,
+        #[arg(long, value_name = "PATH")]
+        system_prompt_file: Option<PathBuf>,
+        /// Start each prompt with the date.
+        #[arg(long)]
+        include_date: bool,
+        #[arg(long)]
+        max_tokens: Option<u32>,
+        #[arg(long)]
+        max_model_calls: Option<u32>,
+        /// Give it the host's inspect_component tool.
+        #[arg(long)]
+        inspect_components: bool,
+        /// Give it the host's audit_trail tool.
+        #[arg(long)]
+        read_audit_trails: bool,
+        #[arg(long, default_value = "runner.toml")]
+        config: PathBuf,
+        /// Add it without asking.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -404,6 +446,50 @@ async fn main() -> Result<()> {
     {
         return runner::install::pack(component, manifest, out);
     }
+    if let Command::Agents {
+        command:
+            Agents::Add {
+                name,
+                provider,
+                model,
+                tools,
+                delegates,
+                system_prompt,
+                system_prompt_file,
+                include_date,
+                max_tokens,
+                max_model_calls,
+                inspect_components,
+                read_audit_trails,
+                config,
+                yes,
+            },
+    } = args.command
+    {
+        let system_prompt = match system_prompt_file {
+            Some(path) => Some(
+                std::fs::read_to_string(&path)
+                    .map_err(|e| anyhow::anyhow!("reading {}: {e}", path.display()))?,
+            ),
+            None => system_prompt,
+        };
+        return runner::agents::add(runner::agents::Add {
+            name,
+            provider,
+            model,
+            tools,
+            delegates,
+            system_prompt,
+            include_date,
+            max_tokens,
+            max_model_calls,
+            inspect_components,
+            read_audit_trails,
+            config,
+            yes,
+        })
+        .await;
+    }
     let client = Client::connect(&args.data_dir)?;
     // Register before printing headers. Retain this future so a signal arriving
     // during API requests or replay stays pending until the next exit point.
@@ -417,6 +503,9 @@ async fn main() -> Result<()> {
         Command::Serve { .. }
         | Command::Tools {
             command: Tools::Wat { .. } | Tools::Add { .. } | Tools::Pack { .. },
+        }
+        | Command::Agents {
+            command: Agents::Add { .. },
         } => unreachable!(),
         Command::Run {
             prompt,
@@ -508,6 +597,7 @@ async fn main() -> Result<()> {
                 "{}",
                 serde_json::to_string_pretty(&client.agent_version(&id).await?)?
             ),
+            Agents::Add { .. } => unreachable!(),
         },
         Command::Schedules { command } => schedules(&client, command).await?,
         Command::Notifications { command } => match command {

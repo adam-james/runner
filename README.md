@@ -1079,6 +1079,31 @@ installed ones, as hex with or without `sha256:` in front: if it's set, the
 daemon (and `runner tools wat`) refuses the file when its digest doesn't match,
 before compiling it.
 
+### Adding an agent
+
+`runner agents add` adds an `[agents.<name>]` table from flags, after showing
+everything the agent could reach and asking:
+
+```bash
+runner agents add notes --provider anthropic --tool read_file,web_search \
+  --delegate researcher --max-model-calls 20 --system-prompt-file notes.txt
+```
+
+What it shows comes from the config with the new agent in it and the
+components it names, never from the flags' or prompt's words: its model and
+what the provider reaches, each tool's hosts, headers (names only) and files,
+the host tools it gets, and the same for every agent it can delegate to,
+directly or through another. It ends with everything they reach together,
+since a delegate's reach is the agent's too. The config is checked as the
+daemon would check it, so an unknown tool, provider or delegate, or a component
+that doesn't match its pinned SHA-256, is refused before anything is written.
+
+It works without the daemon and keeps your comments and layout; nothing is
+saved if you say no. `--yes` skips the question, for scripts. Restart the daemon
+to load the agent. Other flags: `--model`, `--include-date`, `--max-tokens`,
+`--system-prompt TEXT`, `--inspect-components`, `--read-audit-trails` and
+`--config` (default `runner.toml`).
+
 ## Verify the sandboxing
 
 ```bash

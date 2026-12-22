@@ -63,11 +63,21 @@ impl Capabilities {
         name: &str,
         config: &ComponentConfig,
     ) -> Self {
-        let mut imports: Vec<String> = component
+        let imports = component
             .component_type()
             .imports(engine)
             .map(|(name, _)| name.to_string())
             .collect();
+        Self::from_imports(imports, kind, name, config)
+    }
+
+    /// `new`, from the names a component imports, without compiling it.
+    pub(crate) fn from_imports(
+        mut imports: Vec<String>,
+        kind: ComponentKind,
+        name: &str,
+        config: &ComponentConfig,
+    ) -> Self {
         imports.sort();
         Self {
             kind,
