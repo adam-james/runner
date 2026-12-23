@@ -157,7 +157,7 @@ pub async fn inspect(
     crate::validate_table_key("tool", name)?;
     if matches!(
         name,
-        "delegate" | "wait" | crate::wat::TOOL | crate::trails::TOOL
+        "delegate" | "wait" | crate::wat::TOOL | crate::trails::TOOL | crate::search::TOOL
     ) {
         bail!("'{name}' is the name of a host tool; pick another");
     }

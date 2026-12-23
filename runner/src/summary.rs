@@ -133,6 +133,10 @@ pub fn grants(versions: &[AgentVersion]) -> Vec<Grant> {
                 "delegate" => format!("starts runs of {}", delegates.join(", ")),
                 "wait" => "waits for the runs it delegated".into(),
                 "audit_trail" => "reads other runs' audit trails".into(),
+                "search_tools" => {
+                    "reads what every configured tool does and may reach, and the tool catalog"
+                        .into()
+                }
                 "inspect_component" => "reads every configured component's capabilities".into(),
                 _ => "provided by the host".into(),
             };

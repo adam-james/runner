@@ -6,6 +6,7 @@ pub mod inspect;
 pub mod install;
 mod linking;
 pub mod review;
+mod search;
 pub mod trails;
 mod transcript;
 pub mod version;
@@ -123,6 +124,10 @@ struct AgentConfig {
     /// sessions' audit records (never its own run's). Needs the service.
     #[serde(default)]
     read_audit_trails: bool,
+    /// Grants the host's `search_tools` tool, which finds tools in the
+    /// config and the catalog. Needs the service.
+    #[serde(default)]
+    search_tools: bool,
     /// The system prompt sent with each model request; without one,
     /// `DEFAULT_SYSTEM_PROMPT`.
     system_prompt: Option<String>,
@@ -146,6 +151,7 @@ struct AgentDefinition {
     delegates: Vec<String>,
     inspect_components: bool,
     read_audit_trails: bool,
+    search_tools: bool,
     system_prompt: Option<String>,
     include_date: bool,
     max_tokens: u32,
@@ -169,6 +175,9 @@ impl AgentDefinition {
         }
         if self.read_audit_trails {
             tools.push(trails::TOOL);
+        }
+        if self.search_tools {
+            tools.push(search::TOOL);
         }
         tools.sort();
         tools
@@ -218,7 +227,7 @@ fn resolve_agents(config: &RunnerConfig) -> Result<BTreeMap<String, AgentDefinit
         validate_table_key("tool", name)?;
         if matches!(
             name.as_str(),
-            "delegate" | "wait" | wat::TOOL | trails::TOOL
+            "delegate" | "wait" | wat::TOOL | trails::TOOL | search::TOOL
         ) {
             bail!("tool name '{name}' is reserved for a host tool");
         }
@@ -285,6 +294,7 @@ fn resolve_agents(config: &RunnerConfig) -> Result<BTreeMap<String, AgentDefinit
                 delegates: agent.delegates.clone(),
                 inspect_components: agent.inspect_components,
                 read_audit_trails: agent.read_audit_trails,
+                search_tools: agent.search_tools,
                 system_prompt: agent.system_prompt.clone(),
                 include_date: agent.include_date,
                 max_tokens: agent.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
@@ -1015,6 +1025,8 @@ struct SessionComponents {
     inspector: Option<Arc<RunnerConfig>>,
     /// Whether the definition has `read_audit_trails`.
     audit_trails: bool,
+    /// Set for definitions with `search_tools`.
+    searcher: Option<search::Loaded>,
 }
 
 fn sort_tool_definitions(definitions: &mut [ToolDefinition]) {
@@ -1175,7 +1187,13 @@ impl SessionComponents {
             .then_some(self.inspector.clone())
             .flatten();
         let audit_trails = name == trails::TOOL && self.audit_trails;
-        let host_tool = matches!(name, "delegate" | "wait") || inspector.is_some() || audit_trails;
+        let searcher = (name == search::TOOL)
+            .then(|| self.searcher.clone())
+            .flatten();
+        let host_tool = matches!(name, "delegate" | "wait")
+            || inspector.is_some()
+            || audit_trails
+            || searcher.is_some();
         let component = match self.tools.get(name) {
             Some(tool) => tool.audit.id.clone(),
             None => Arc::new(audit::ComponentId {
@@ -1191,12 +1209,16 @@ impl SessionComponents {
             };
             ticket.field("input_bytes", input.len());
             let (result, decision, outcome) = if host_tool {
-                let result = match inspector {
-                    Some(config) => wat::call(config, input).await.map(cap_tool_output),
-                    None if audit_trails => {
-                        trails::call(delegation, input).await.map(cap_tool_output)
-                    }
-                    None => delegation::call(delegation, targets, name, input).await,
+                let result = if let Some(config) = inspector {
+                    wat::call(config, input).await.map(cap_tool_output)
+                } else if audit_trails {
+                    trails::call(delegation, input).await.map(cap_tool_output)
+                } else if let Some(loaded) = searcher {
+                    search::call(delegation, &loaded, input)
+                        .await
+                        .map(cap_tool_output)
+                } else {
+                    delegation::call(delegation, targets, name, input).await
                 };
                 let outcome = if result.is_ok() { "ok" } else { "error" };
                 (result, audit::Decision::Allowed, outcome)
@@ -1724,6 +1746,16 @@ impl Runtime {
         if definition.read_audit_trails {
             definitions.extend(trails::definitions());
         }
+        // Not the whole runtime, which keeps this session.
+        let searcher = definition.search_tools.then(|| search::Loaded {
+            engine: self.engine.clone(),
+            components: self.components.clone(),
+            capabilities: self.capabilities.clone(),
+            digests: self.digests.clone(),
+        });
+        if searcher.is_some() {
+            definitions.extend(search::definitions());
+        }
         sort_tool_definitions(&mut definitions);
         Ok(SessionComponents {
             provider,
@@ -1732,6 +1764,7 @@ impl Runtime {
             audit,
             inspector,
             audit_trails: definition.read_audit_trails,
+            searcher,
         })
     }
 }
@@ -2394,7 +2427,13 @@ mod tests {
             )
             .is_err()
         );
-        for name in ["delegate", "wait", "inspect_component", "audit_trail"] {
+        for name in [
+            "delegate",
+            "wait",
+            "inspect_component",
+            "audit_trail",
+            "search_tools",
+        ] {
             assert!(agents("[agents.default]\nprovider = \"main\"", &[name, "docs"]).is_err());
         }
     }

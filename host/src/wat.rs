@@ -137,9 +137,9 @@ pub(crate) async fn describe_bytes(
 /// Fuel bounds CPU-bound guests, including component initialization; the timer
 /// also bounds guests waiting on WASI. Failures must not hide the static report.
 pub(crate) async fn purpose(bytes: &[u8]) -> Option<String> {
-    let result = async {
-        let bytes = bytes.to_vec();
-        let (pre, mut store) = tokio::task::spawn_blocking(move || -> Result<_> {
+    let bytes = bytes.to_vec();
+    describe_within_limits(async {
+        tokio::task::spawn_blocking(move || -> Result<_> {
             let mut options = wasmtime::Config::new();
             options
                 .wasm_component_model(true)
@@ -147,22 +147,57 @@ pub(crate) async fn purpose(bytes: &[u8]) -> Option<String> {
                 .consume_fuel(true);
             let engine = wasmtime::Engine::new(&options)?;
             let component = wasmtime::component::Component::new(&engine, bytes)?;
-            let config: ComponentConfig = toml::from_str("path = ''\nmax_memory_mb = 64")?;
-            let audit = crate::SandboxAudit::new(
-                "tool",
-                "inspection",
-                None,
-                &crate::audit::AuditCell::default(),
-            );
-            let mut store = crate::sandbox_store(&engine, &config, &audit)?;
+            let (pre, mut store) = bare_sandbox(&engine, &component)?;
             store.set_fuel(10_000_000)?;
-            let mut linker = wasmtime::component::Linker::new(&engine);
-            crate::linking::link(&engine, &mut linker, &component, &config)?;
-            let pre = crate::tool_guest::ToolGuestPre::new(linker.instantiate_pre(&component)?)?;
             Ok((pre, store))
         })
         .await
-        .map_err(|e| Error::msg(e.to_string()))??;
+        .map_err(|e| Error::msg(e.to_string()))?
+    })
+    .await
+}
+
+/// `purpose` for a component a runtime already compiled, on its engine. That
+/// has no fuel, but its epochs make a CPU-bound guest yield to the timer.
+pub(crate) async fn loaded_purpose(
+    engine: &wasmtime::Engine,
+    component: &wasmtime::component::Component,
+) -> Option<String> {
+    describe_within_limits(async {
+        let (pre, mut store) = bare_sandbox(engine, component)?;
+        crate::Runtime::control_store(&mut store);
+        Ok((pre, store))
+    })
+    .await
+}
+
+type Pre = crate::tool_guest::ToolGuestPre<crate::SandboxState>;
+type Store = wasmtime::Store<crate::SandboxState>;
+
+/// A sandbox with no hosts, headers or files.
+fn bare_sandbox(
+    engine: &wasmtime::Engine,
+    component: &wasmtime::component::Component,
+) -> Result<(Pre, Store)> {
+    let config: ComponentConfig = toml::from_str("path = ''\nmax_memory_mb = 64")?;
+    let audit = crate::SandboxAudit::new(
+        "tool",
+        "inspection",
+        None,
+        &crate::audit::AuditCell::default(),
+    );
+    let store = crate::sandbox_store(engine, &config, &audit)?;
+    let mut linker = wasmtime::component::Linker::new(engine);
+    crate::linking::link(engine, &mut linker, component, &config)?;
+    let pre = crate::tool_guest::ToolGuestPre::new(linker.instantiate_pre(component)?)?;
+    Ok((pre, store))
+}
+
+async fn describe_within_limits(
+    sandbox: impl Future<Output = Result<(Pre, Store)>>,
+) -> Option<String> {
+    let result = async {
+        let (pre, mut store) = sandbox.await?;
         let instance = pre.instantiate_async(&mut store).await?;
         instance
             .local_agent_tool_api()

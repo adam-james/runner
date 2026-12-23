@@ -1014,6 +1014,20 @@ into `runner`; `--catalog PATH` searches another file instead. It's only a
 hint: `tools add` checks the download against the SHA-256, reads what the tool
 asks for from the file itself, and asks you.
 
+Agents with `search_tools = true` get a host `search_tools` tool that returns
+the same results for a query, so an agent can suggest what another would need:
+
+```toml
+[agents.tool_finder]
+provider = "anthropic"
+search_tools = true
+```
+
+It searches the tools the daemon has loaded and the built-in catalog, and
+only reads: the agent can't call or install what it finds. The provider sees
+the results, which include configured tools' hosts, header names and
+directories, but never header values. It needs the daemon.
+
 ### Installing a tool from a URL
 
 `runner tools add` downloads a tool someone else built, shows what it asks to
@@ -1150,8 +1164,8 @@ that doesn't match its pinned SHA-256, is refused before anything is written.
 It works without the daemon and keeps your comments and layout; nothing is
 saved if you say no. `--yes` skips the question, for scripts. `runner config
 reload` loads the agent. Other flags: `--model`, `--include-date`, `--max-tokens`,
-`--system-prompt TEXT`, `--inspect-components`, `--read-audit-trails` and
-`--config` (default `runner.toml`).
+`--system-prompt TEXT`, `--inspect-components`, `--read-audit-trails`,
+`--search-tools` and `--config` (default `runner.toml`).
 
 ### Reloading the config
 

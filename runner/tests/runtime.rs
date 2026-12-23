@@ -80,6 +80,9 @@ max_model_calls = 1
 provider = "fixture"
 inspect_components = true
 read_audit_trails = true
+[agents.finder]
+provider = "fixture"
+search_tools = true
 "#,
                 quote(target.join("test_provider.wasm")),
                 quote(target.join("test_tool.wasm")),
@@ -383,6 +386,77 @@ async fn inspect_component_reads_configured_components_without_secrets() {
 
 #[tokio::test]
 #[ignore = "requires WASM fixture build"]
+async fn search_tools_finds_configured_and_catalog_tools_without_secrets() {
+    let fixture = Fixture::new();
+    let db = Database::open(&fixture.dir.path().join("state.sqlite3")).unwrap();
+    let stop = CancellationToken::new();
+    let runtime = fixture.runtime().await.host;
+    let task = tokio::spawn(worker(
+        db.clone(),
+        Arc::new(WasmExecutor::new(runtime)),
+        1,
+        stop.clone(),
+    ));
+    let run = async |agent: &str, input: &str| {
+        let prompt = format!("named-tool:search_tools:{input}");
+        let run = db.submit(None, agent.into(), prompt, 30).unwrap();
+        wait(&db, &run.id, "completed").await;
+        let events: Vec<_> = db.events(&run.id, 0).unwrap();
+        let finished = events
+            .iter()
+            .find(|event| event.data["kind"] == "tool_finished")
+            .unwrap()
+            .data
+            .clone();
+        let text: String = events
+            .iter()
+            .filter(|event| event.data["kind"] == "text")
+            .map(|event| event.data["text"].as_str().unwrap())
+            .collect();
+        (run.id, finished, text)
+    };
+
+    // The configured tool, with its own description and what it may reach.
+    let (id, finished, text) = run("finder", r#"{"query":"runtime fixture"}"#).await;
+    assert_eq!(finished["ok"], true, "{finished}");
+    assert!(text.starts_with("In the config:\n\nfixture\n"), "{text}");
+    assert!(
+        text.contains("\"runtime fixture\" (its own words)"),
+        "{text}"
+    );
+    let reads = format!("reads {}", fixture.dir.path().join("tools").display());
+    assert!(text.contains(&reads), "{text}");
+    let call = db
+        .audit(&id)
+        .unwrap()
+        .into_iter()
+        .find(|record| record.data["action"] == "tool.call")
+        .unwrap()
+        .data;
+    assert_eq!(call["component"]["kind"], "host");
+    assert_eq!(call["component"]["name"], "search_tools");
+
+    // The built-in catalog. Providers aren't tools, so they aren't listed.
+    let (_, _, text) = run("finder", r#"{"query":""}"#).await;
+    assert!(text.contains("\nfixture\n"), "{text}");
+    assert!(
+        text.contains("Install: runner tools add weather https://"),
+        "{text}"
+    );
+    assert!(!text.contains("fixture.invalid"), "{text}");
+    assert!(!text.contains("host-only-fixture-key"), "{text}");
+
+    // Only a query, and only for agents granted the tool.
+    let (_, finished, _) = run("finder", r#"{"query":"","catalog":"/etc/passwd"}"#).await;
+    assert_eq!(finished["error"], "invalid search_tools arguments");
+    let (_, finished, _) = run("default", r#"{"query":"weather"}"#).await;
+    assert_eq!(finished["error"], "no such tool: search_tools");
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires WASM fixture build"]
 async fn audit_trail_reads_other_runs_but_never_its_own() {
     let fixture = Fixture::new();
     let db = Database::open(&fixture.dir.path().join("state.sqlite3")).unwrap();
@@ -605,6 +679,17 @@ async fn agent_definitions_only_get_the_tools_they_name() {
                 max_model_calls: None,
                 version: version("default"),
                 tool_access: access.clone(),
+            },
+            host::AgentInfo {
+                name: "finder".into(),
+                provider: "fixture".into(),
+                model: "fixture".into(),
+                tools: vec!["search_tools".into()],
+                delegates: vec![],
+                max_tokens: host::DEFAULT_MAX_TOKENS,
+                max_model_calls: None,
+                version: version("finder"),
+                tool_access: Default::default(),
             },
             host::AgentInfo {
                 name: "limited".into(),
@@ -992,7 +1077,9 @@ async fn chat_names_its_agent_and_rejects_unknown_ones() {
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(
-        stderr.contains("unknown agent 'nope'; the daemon has: auditor, default, limited, notools"),
+        stderr.contains(
+            "unknown agent 'nope'; the daemon has: auditor, default, finder, limited, notools"
+        ),
         "{stderr}"
     );
     // Rejected before the chat started, so no session was made for it.
