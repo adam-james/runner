@@ -1,0 +1,5 @@
+# What this tool asks for when someone installs it with `runner tools add`.
+# Edits files under dir only, which it sees as `/`, and can change anything
+# there. Created if missing.
+dir = "${HOME}/.runner/files"
+dir_writable = true

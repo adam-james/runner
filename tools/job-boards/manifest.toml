@@ -1,0 +1,8 @@
+# What this tool asks for when someone installs it with `runner tools add`.
+allowed_hosts = [
+    "boards-api.greenhouse.io",
+    "api.lever.co",
+    "api.ashbyhq.com",
+    "hn.algolia.com",
+]
+timeout_secs = 60

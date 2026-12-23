@@ -1,0 +1,5 @@
+# What this tool asks for when someone installs it with `runner tools add`.
+# Writes files under dir only, which it sees as `/`, and can overwrite
+# anything there. Created if missing.
+dir = "${HOME}/.runner/files"
+dir_writable = true
