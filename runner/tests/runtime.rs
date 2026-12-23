@@ -2735,10 +2735,8 @@ async fn the_config_reloads_without_stopping_runs_and_a_bad_one_changes_nothing(
         98
     );
 
-    let reloads = client.config_reloads().await.unwrap();
-    assert_eq!(reloads.len(), 2, "the refused one isn't recorded");
-    assert_eq!(reloads[0].changes.len(), 3);
-    assert_eq!(reloads[0].paused_schedules, ["nightly"]);
-    assert_eq!(reloads[1].changes[0].agent, "helper");
+    // Nothing changed since, so nothing is reported.
+    let reload = client.reload_config().await.unwrap();
+    assert!(reload.changes.is_empty() && reload.paused_schedules.is_empty());
     client.cancel(&going.id).await.unwrap();
 }

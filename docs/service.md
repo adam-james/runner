@@ -105,7 +105,7 @@ WASM stack. Runs and events are retained until the data directory is removed.
 
 Sessions are registered in SQLite when created; a transcript is written for a
 session after its first completed turn. Each data directory has its own sessions
-and transcripts. `runner config reload` (`POST /v1/config/reloads`) loads the
+and transcripts. `runner config reload` (`POST /v1/config/reload`) loads the
 daemon's config again without a restart; queued work uses the config active
 when it starts, and a delegated run its root's.
 
@@ -122,8 +122,7 @@ directory; a descriptor left by a crash is replaced at the next startup.
 | --- | --- |
 | `GET /v1/agents` | List agent definitions, sorted by name, as `[{"name": "default", "provider": "openai", "model": "gpt-5", "tools": ["get_scores"]}, ...]` |
 | `GET /v1/agent-versions/{id}` | What runs of an agent version were allowed: `{"id", "agent", "first_seen_at", "definition"}`; 404 if no daemon using this data directory has loaded it |
-| `POST /v1/config/reloads` | Load the daemon's config again, checked as at startup, and start new runs on it: `{"id", "at", "config", "changes": [{"agent", "from", "to", "fields"}], "paused_schedules", "notes"}`, with `from` null for an added agent and `to` for a removed one; 400 with the reason, changing nothing, if it doesn't load |
-| `GET /v1/config/reloads` | Every reload, newest first |
+| `POST /v1/config/reload` | Load the daemon's config again, checked as at startup, and start new runs on it: `{"at", "config", "changes": [{"agent", "from", "to", "fields"}], "paused_schedules", "notes"}`, with `from` null for an added agent and `to` for a removed one; 400 with the reason, changing nothing, if it doesn't load |
 | `POST /v1/sessions` | `{ "id": "optional-name", "agent": "default" }`; omitted/null ID generates one; returns session, HTTP 201 |
 | `GET /v1/sessions` | List known sessions |
 | `POST /v1/runs` | `{ "prompt": "...", "session_id": null, "agent": "default", "deadline_secs": 600, "notify": null }`; `notify` overrides when it notifies (`all`, `problems` or `never`); returns queued run, HTTP 202 |

@@ -88,24 +88,6 @@ pub struct Event {
     pub data: Value,
 }
 
-/// One reload of the daemon's config: when, and which agents' versions it
-/// added, changed or removed. Recorded before any run uses the new config.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ConfigReload {
-    pub id: i64,
-    pub at: i64,
-    /// The config file, as the daemon was started with it.
-    pub config: String,
-    /// `from` is `None` for an added agent and `to` for a removed one.
-    pub changes: Vec<crate::service::VersionChange>,
-    /// The schedules it paused, as their agents changed.
-    #[serde(default)]
-    pub paused_schedules: Vec<String>,
-    /// What the reload didn't apply.
-    #[serde(default)]
-    pub notes: Vec<String>,
-}
-
 /// An agent definition's version: what runs of it were allowed. See
 /// `host::version`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -422,7 +404,7 @@ impl Database {
 
     fn from_connection(conn: Connection) -> Result<Self> {
         let version = conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?;
-        if version > 11 {
+        if version > 10 {
             bail!("service database was created by a newer runner version");
         }
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -632,15 +614,6 @@ impl Database {
                  PRAGMA user_version=10;",
             )?;
             tx.commit()?;
-        }
-        if version < 11 {
-            conn.execute_batch(
-                "BEGIN;
-                 CREATE TABLE IF NOT EXISTS config_reloads (id INTEGER PRIMARY KEY AUTOINCREMENT,
-                     at INTEGER NOT NULL, data TEXT NOT NULL);
-                 PRAGMA user_version=11;
-                 COMMIT;",
-            )?;
         }
         Ok(Self(
             Arc::new(Mutex::new(conn)),
@@ -876,52 +849,6 @@ impl Database {
         store_versions(&tx, versions)?;
         tx.commit()?;
         Ok(())
-    }
-
-    /// Records a config reload, storing the versions it loaded with it.
-    pub fn record_config_reload(
-        &self,
-        config: &str,
-        changes: Vec<crate::service::VersionChange>,
-        paused_schedules: Vec<String>,
-        notes: Vec<String>,
-        versions: &[host::version::AgentVersion],
-    ) -> Result<ConfigReload> {
-        let mut conn = self.0.lock().unwrap();
-        let tx = conn.transaction()?;
-        store_versions(&tx, versions)?;
-        let mut reload = ConfigReload {
-            id: 0,
-            at: now(),
-            config: config.to_string(),
-            changes,
-            paused_schedules,
-            notes,
-        };
-        tx.execute(
-            "INSERT INTO config_reloads (at, data) VALUES (?1, ?2)",
-            params![reload.at, serde_json::to_string(&reload)?],
-        )?;
-        reload.id = tx.last_insert_rowid();
-        tx.commit()?;
-        Ok(reload)
-    }
-
-    /// Every config reload, newest first.
-    pub fn config_reloads(&self) -> Result<Vec<ConfigReload>> {
-        let conn = self.0.lock().unwrap();
-        let mut statement = conn.prepare("SELECT id, data FROM config_reloads ORDER BY id DESC")?;
-        let rows = statement.query_map([], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        })?;
-        rows.map(|row| {
-            let (id, data) = row?;
-            Ok(ConfigReload {
-                id,
-                ..serde_json::from_str(&data)?
-            })
-        })
-        .collect()
     }
 
     /// Stores agent version `version` (if it's new) and links run `id` to it.

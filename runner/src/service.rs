@@ -379,6 +379,20 @@ fn default_notification_limit() -> usize {
     100
 }
 
+/// What a config reload changed, as `POST /v1/config/reload` reports it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigReload {
+    pub at: i64,
+    /// The config file, as the daemon was started with it.
+    pub config: String,
+    /// `from` is `None` for an added agent and `to` for a removed one.
+    pub changes: Vec<VersionChange>,
+    /// The schedules it paused, as their agents changed.
+    pub paused_schedules: Vec<String>,
+    /// What the reload didn't apply.
+    pub notes: Vec<String>,
+}
+
 /// An agent whose version changed, as `approve` and config reloads report
 /// it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -512,10 +526,7 @@ impl Service {
             .route("/v1/agents", get(list_agents))
             .route("/v1/agent-versions/{id}", get(agent_version))
             .route("/v1/components", get(list_components))
-            .route(
-                "/v1/config/reloads",
-                get(list_config_reloads).post(reload_config),
-            )
+            .route("/v1/config/reload", post(reload_config))
             .route("/v1/sessions", get(list_sessions).post(create_session))
             .route("/v1/sessions/{id}/audit", get(session_audit))
             .route("/v1/runs", get(list_runs).post(submit))
@@ -972,10 +983,9 @@ fn changed_fields(old: &Value, new: &Value) -> Option<Vec<String>> {
 
 /// Loads the config again and, if it loads as the daemon's would at
 /// startup, starts new runs on it. Runs already going keep the one they
-/// started with. Recorded, with what changed, before anything uses it.
-async fn reload_config(
-    State(s): State<Service>,
-) -> Result<Json<crate::db::ConfigReload>, ApiError> {
+/// started with. Its new agent versions are stored before anything uses
+/// them, so each run's audit trail names one that can be read.
+async fn reload_config(State(s): State<Service>) -> Result<Json<ConfigReload>, ApiError> {
     let reloader = s.reloader.clone().ok_or_else(|| {
         ApiError(
             StatusCode::NOT_FOUND,
@@ -1031,33 +1041,27 @@ async fn reload_config(
         .await
         .map_err(internal)?;
     let paused: Vec<String> = paused.into_iter().map(|schedule| schedule.id).collect();
+    // So each can be read, as at startup; runs record the one they use.
     let versions: Vec<_> = new.versions.values().cloned().collect();
-    let config = reloader.config.clone();
-    let reload = s
-        .db
-        .blocking(move |db| db.record_config_reload(&config, changes, paused, notes, &versions))
+    s.db.blocking(move |db| db.store_agent_versions(&versions))
         .await
         .map_err(internal)?;
     // The runtime first, so an agent the API accepts can always run.
     reloader.runtime.set(runtime);
     *s.catalog.write().unwrap() = Arc::new(new);
+    let reload = ConfigReload {
+        at: crate::db::now(),
+        config: reloader.config.clone(),
+        changes,
+        paused_schedules: paused,
+        notes,
+    };
     tracing::info!(
-        reload = reload.id,
-        changed = reload.changes.len(),
+        changes = ?reload.changes.iter().map(|c| &c.agent).collect::<Vec<_>>(),
+        paused = ?reload.paused_schedules,
         "config reloaded"
     );
     Ok(Json(reload))
-}
-
-/// Every config reload, newest first.
-async fn list_config_reloads(
-    State(s): State<Service>,
-) -> Result<Json<Vec<crate::db::ConfigReload>>, ApiError> {
-    Ok(Json(
-        s.db.blocking(|db| db.config_reloads())
-            .await
-            .map_err(internal)?,
-    ))
 }
 
 /// Changes when a schedule's runs notify the user.

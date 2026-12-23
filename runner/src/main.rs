@@ -88,8 +88,7 @@ enum Command {
         #[command(subcommand)]
         command: Agents,
     },
-    /// The daemon's config: load it again without a restart, and what
-    /// earlier reloads changed.
+    /// The daemon's config: load it again without a restart.
     Config {
         #[command(subcommand)]
         command: ConfigCommand,
@@ -252,11 +251,6 @@ enum ConfigCommand {
     /// runs they delegate to, finish on the one they started with. If it
     /// doesn't, nothing changes.
     Reload {
-        #[arg(long)]
-        json: bool,
-    },
-    /// Every reload, newest first, with the agents each one changed.
-    Reloads {
         #[arg(long)]
         json: bool,
     },
@@ -637,18 +631,6 @@ async fn main() -> Result<()> {
                     }
                 }
             }
-            ConfigCommand::Reloads { json } => {
-                let reloads = client.config_reloads().await?;
-                if json {
-                    print(&reloads)?
-                } else if reloads.is_empty() {
-                    eprintln!("no reloads since the database was created");
-                } else {
-                    for reload in &reloads {
-                        print!("{}", render_reload(reload));
-                    }
-                }
-            }
         },
         Command::Schedules { command } => schedules(&client, command).await?,
         Command::Notifications { command } => match command {
@@ -753,7 +735,7 @@ async fn schedules(client: &Client, command: Schedules) -> Result<()> {
 }
 
 /// A reload and the agents it changed, a line each.
-fn render_reload(reload: &runner::db::ConfigReload) -> String {
+fn render_reload(reload: &runner::service::ConfigReload) -> String {
     let at = chrono::DateTime::from_timestamp_millis(reload.at)
         .map(|at| {
             at.with_timezone(&chrono::Local)
@@ -761,7 +743,7 @@ fn render_reload(reload: &runner::db::ConfigReload) -> String {
                 .to_string()
         })
         .unwrap_or_default();
-    let mut out = format!("Reload {} at {at} of {}\n", reload.id, reload.config);
+    let mut out = format!("Reloaded {} at {at}\n", reload.config);
     if reload.changes.is_empty() {
         out += "  no agent changed\n";
     }

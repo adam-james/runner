@@ -1115,7 +1115,7 @@ again, without stopping anything:
 
 ```bash
 $ runner config reload
-Reload 3 at 2026-12-23 09:14:02 of runner.toml
+Reloaded runner.toml at 2026-12-23 09:14:02
   added    notes (5f0c1a9e2b7d)
   changed  researcher: max_model_calls, tools (91d2e0c4aa13 -> 0b7f66e1c2d9)
   paused   schedules morning-news, until `runner schedules approve`
@@ -1132,9 +1132,10 @@ New runs use it; runs already going finish on the config they started with.
   session's tool and provider instances start fresh on it, as after a restart.
 - Schedules whose agent, or an agent it delegates to, changed are paused until
   you approve them, as at startup.
-- Every reload is recorded before anything uses it, with the agents it added,
-  changed or removed, their versions and the schedules it paused: `runner config
-  reloads` lists them, and `runner agents version ID` shows any version.
+- Its new agent versions are stored before anything uses them, so every run's
+  audit trail names a version `runner agents version ID` can show, and a paused
+  schedule's `schedules show` says why. The reload itself isn't kept; the
+  daemon logs what it changed.
 - `[notifications]` changes need a restart; a reload says so.
 
 Nothing reloads by itself, so a half-saved edit never goes live: run it once
