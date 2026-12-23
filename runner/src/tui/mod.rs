@@ -141,6 +141,33 @@ async fn event_loop(
                         }
                     });
                 }
+                Action::LoadProposal(id) => {
+                    tokio::spawn(async move {
+                        let msg = match client.proposal(&id).await {
+                            Ok(detail) => Msg::Proposal(Box::new(detail)),
+                            Err(error) => Msg::Error(format!("{error:#}")),
+                        };
+                        send.send(msg).ok();
+                    });
+                }
+                Action::ApproveProposal { id, digest } => {
+                    tokio::spawn(async move {
+                        let msg = match client.approve_proposal(&id, &digest).await {
+                            Ok(approved) => approved_notice(&approved),
+                            Err(error) => Msg::Error(format!("not added: {error:#}")),
+                        };
+                        send.send(msg).ok();
+                    });
+                }
+                Action::RejectProposal(id) => {
+                    tokio::spawn(async move {
+                        let msg = match client.reject_proposal(&id).await {
+                            Ok(p) => Msg::Notice(format!("rejected agent {}", p.proposal.name)),
+                            Err(error) => Msg::Error(format!("{error:#}")),
+                        };
+                        send.send(msg).ok();
+                    });
+                }
                 Action::Post(posts) => {
                     // Between draws, so it can't land inside one; an OSC
                     // sequence doesn't move the cursor. A terminal without
@@ -184,6 +211,23 @@ async fn event_loop(
         task.abort();
     }
     outcome.map(|()| app.session)
+}
+
+/// What adding a proposed agent did, on one line.
+fn approved_notice(approved: &crate::proposals::Approved) -> Msg {
+    let name = &approved.proposal.proposal.name;
+    if let Some(error) = &approved.schedule_error {
+        return Msg::Error(format!("added agent {name}, but not its schedule: {error}"));
+    }
+    let mut text = format!("added agent {name}");
+    if let Some(schedule) = &approved.schedule {
+        text += &format!(", next run {} {}", schedule.at, schedule.tz);
+    }
+    let paused = &approved.reload.paused_schedules;
+    if !paused.is_empty() {
+        text += &format!(" · paused schedules {}", paused.join(", "));
+    }
+    Msg::Notice(text + " · ^A to use it")
 }
 
 /// Submits a turn, first creating its session if it has none yet.
@@ -242,8 +286,8 @@ async fn tick(send: mpsc::UnboundedSender<Msg>) {
     }
 }
 
-/// Lists the sessions, the notifications, the agents and the selected
-/// session's runs every `POLL`, and straight away when the selection
+/// Lists the sessions, the notifications, the agents, the agent proposals
+/// and the selected session's runs every `POLL`, and straight away when the selection
 /// changes. The agents change when the daemon reloads its config.
 async fn poll(
     client: Arc<Client>,
@@ -262,6 +306,10 @@ async fn poll(
         });
         msgs.push(match client.agents().await {
             Ok(agents) => Msg::Agents(agents),
+            Err(error) => Msg::Error(format!("{error:#}")),
+        });
+        msgs.push(match client.proposals(false).await {
+            Ok(proposals) => Msg::Proposals(proposals),
             Err(error) => Msg::Error(format!("{error:#}")),
         });
         if let Some(session) = session {

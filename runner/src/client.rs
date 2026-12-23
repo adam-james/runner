@@ -7,7 +7,8 @@ use reqwest::{Client as HttpClient, Method, Response};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use crate::db::{Event, Notification, Run, Schedule, Session};
+use crate::db::{AgentProposal, Event, Notification, Run, Schedule, Session};
+use crate::proposals::{Approved, Detail};
 use crate::service::{Approval, ConnectionInfo};
 use crate::ui::Ui;
 
@@ -106,6 +107,34 @@ impl Client {
     /// Loads the daemon's config again; new runs use it if it loads.
     pub async fn reload_config(&self) -> Result<crate::service::ConfigReload> {
         self.json(Method::POST, "/v1/config/reload", None).await
+    }
+
+    /// Agents proposed for the user to approve, oldest first; decided ones
+    /// too if `all`.
+    pub async fn proposals(&self, all: bool) -> Result<Vec<AgentProposal>> {
+        self.json(Method::GET, &format!("/v1/proposals?all={all}"), None)
+            .await
+    }
+
+    /// A proposal and what approving it would do.
+    pub async fn proposal(&self, id: &str) -> Result<Detail> {
+        self.json(Method::GET, &format!("/v1/proposals/{id}"), None)
+            .await
+    }
+
+    /// Adds a proposed agent, if `digest` is still its review's.
+    pub async fn approve_proposal(&self, id: &str, digest: &str) -> Result<Approved> {
+        self.json(
+            Method::POST,
+            &format!("/v1/proposals/{id}/approve"),
+            Some(json!({"digest":digest})),
+        )
+        .await
+    }
+
+    pub async fn reject_proposal(&self, id: &str) -> Result<AgentProposal> {
+        self.json(Method::POST, &format!("/v1/proposals/{id}/reject"), None)
+            .await
     }
 
     pub async fn sessions(&self) -> Result<Vec<Session>> {

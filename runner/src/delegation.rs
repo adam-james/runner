@@ -1,10 +1,12 @@
-//! A run's supervised delegation, audit-trail reads, tool searches and
-//! execution lease.
+//! A run's supervised delegation, audit-trail reads, tool searches, agent
+//! proposals and execution lease.
 use crate::audit;
 use crate::db::{Database, Run};
 use host::delegation::{Delegation, Reply};
+use host::propose::Proposal;
 use host::review::Installed;
 use host::trails::Trail;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 
@@ -13,6 +15,8 @@ pub struct ExecutionContext {
     run: Run,
     capacity: Arc<Semaphore>,
     lease: Mutex<Option<OwnedSemaphorePermit>>,
+    /// The config an agent this run proposes would be added to.
+    config: Option<PathBuf>,
 }
 
 impl ExecutionContext {
@@ -27,7 +31,13 @@ impl ExecutionContext {
             run,
             capacity,
             lease: Mutex::new(Some(permit)),
+            config: None,
         }
+    }
+
+    pub(crate) fn with_config(mut self, config: Option<PathBuf>) -> Self {
+        self.config = config;
+        self
     }
 
     async fn collect(&self, id: &str) -> anyhow::Result<String> {
@@ -179,6 +189,39 @@ impl Delegation for ExecutionContext {
                 tracing::warn!(%error, "could not search for tools");
                 "could not read the tool catalog".to_string()
             })
+        })
+    }
+
+    /// Checked as it would be to approve it, so the agent can fix what's
+    /// wrong; the user is shown it worked out afresh.
+    fn propose_agent(&self, mut proposal: Proposal) -> Reply<'_> {
+        Box::pin(async move {
+            let config = self
+                .config
+                .as_deref()
+                .ok_or("this service has no config to add an agent to")?;
+            if let Some(schedule) = &mut proposal.schedule
+                && schedule.tz.is_none()
+            {
+                let tz = iana_time_zone::get_timezone()
+                    .map_err(|_| "can't tell this computer's time zone; give the schedule a tz")?;
+                schedule.tz = Some(tz);
+            }
+            crate::proposals::prepare(config, &proposal)
+                .await
+                .map_err(|error| format!("{error:#}"))?;
+            let run = self.run.clone();
+            let created = self
+                .db
+                .blocking(move |db| db.create_proposal(&run, proposal))
+                .await
+                .map_err(|error| error.to_string())?;
+            tracing::info!(proposal = ?created.id, agent = ?created.proposal.name, "agent proposed");
+            Ok(format!(
+                "Proposed agent '{}'. After your reply the user is shown it, with everything it \
+                 could reach, and decides. Nothing is saved yet.",
+                created.proposal.name
+            ))
         })
     }
 }

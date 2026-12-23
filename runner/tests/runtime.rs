@@ -2875,3 +2875,238 @@ async fn the_config_reloads_without_stopping_runs_and_a_bad_one_changes_nothing(
     assert!(reload.changes.is_empty() && reload.paused_schedules.is_empty());
     client.cancel(&going.id).await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires WASM fixture build"]
+async fn a_proposed_agent_is_added_only_as_it_was_shown() {
+    let fixture = Fixture::new();
+    let config = std::fs::read_to_string(&fixture.config).unwrap();
+    let original = config.replace(
+        "[agents.default]",
+        "[agents.default]\npropose_agents = true",
+    );
+    std::fs::write(&fixture.config, &original).unwrap();
+    let read = || std::fs::read_to_string(&fixture.config).unwrap();
+    let data = fixture.dir.path().join("service");
+    let _daemon = start(&fixture, &data);
+    let client = connect(&data).await;
+    let propose = async |agent: &str, input: Value| {
+        let prompt = format!("named-tool:propose_agent:{input}");
+        let run = client
+            .submit(None, Some(agent.into()), prompt, 30)
+            .await
+            .unwrap();
+        client.watch(&run.id, 0, false).await.unwrap();
+        let events = client.events(&run.id).await.unwrap();
+        let finished = events
+            .iter()
+            .find(|event| event.data["kind"] == "tool_finished")
+            .unwrap();
+        (run, finished.data["error"].as_str().map(String::from))
+    };
+    let helper = json!({"name":"helper", "system_prompt":"Help.\nBriefly.",
+        "tools":["fixture"], "test_prompt":"hello",
+        "schedule":{"prompt":"tidy up", "cron":"0 3 * * *", "tz":"UTC"}});
+
+    // Refused, with a reason the agent can act on, and nothing kept.
+    for (agent, change, want) in [
+        ("default", json!({"tools":["nope"]}), "no tool named 'nope'"),
+        ("default", json!({"name":"limited"}), "already has an agent"),
+        ("default", json!({"name":"../x"}), "invalid agent name"),
+        ("default", json!({"provider":"nope"}), "no provider named"),
+        ("default", json!({"delegates":["auditor"]}), "unknown field"),
+        (
+            "default",
+            json!({"schedule":{"prompt":"x", "cron":"never", "tz":"UTC"}}),
+            "invalid cron",
+        ),
+        ("notools", json!({}), "no such tool: propose_agent"),
+    ] {
+        let mut input = helper.clone();
+        for (key, value) in change.as_object().unwrap() {
+            input[key] = value.clone();
+        }
+        let (_, error) = propose(agent, input).await;
+        assert!(
+            error.as_deref().is_some_and(|e| e.contains(want)),
+            "{want}: {error:?}"
+        );
+    }
+    assert!(client.proposals(true).await.unwrap().is_empty());
+
+    // Kept, but nothing is saved. A second of the same name in the session
+    // replaces the first; these are in different ones.
+    let (run, error) = propose("default", helper.clone()).await;
+    assert_eq!(error, None);
+    assert_eq!(read(), original);
+    let audit = client.audit(&run.id).await.unwrap();
+    let call = audit
+        .iter()
+        .find(|record| record.data["action"] == "tool.call")
+        .unwrap();
+    assert_eq!(call.data["component"]["kind"], "host");
+    assert_eq!(call.data["component"]["name"], "propose_agent");
+    let pending = client.proposals(false).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].run_id, run.id);
+    let id = pending[0].id.clone();
+
+    let shown = client.proposal(&id).await.unwrap().review.unwrap();
+    let tools_dir = fixture.dir.path().join("tools");
+    for want in [
+        format!("fixture: no network access; reads {}", tools_dir.display()),
+        "on cron \"0 3 * * *\" in UTC".into(),
+        "\"tidy up\"".into(),
+        "[agents.helper]".into(),
+        "max_model_calls = 20".into(),
+        "Briefly.".into(),
+    ] {
+        assert!(shown.text.contains(&want), "{want}: {}", shown.text);
+    }
+    assert!(!shown.text.contains("host-only-fixture-key"));
+
+    // The tool gets more access after it was shown: approving that is refused.
+    let writable = original.replacen("fresh_per_call", "dir_writable = true\nfresh_per_call", 1);
+    std::fs::write(&fixture.config, &writable).unwrap();
+    let error = client
+        .approve_proposal(&id, &shown.digest)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("review it again"), "{error}");
+    assert_eq!(read(), writable);
+
+    // One the daemon can't load is put back as it was, and stays pending.
+    let broken = original.replace(
+        "[agents.default]",
+        "[tools.gone]\npath = \"/nonexistent.wasm\"\n[agents.default]",
+    );
+    std::fs::write(&fixture.config, &broken).unwrap();
+    let digest = client.proposal(&id).await.unwrap().review.unwrap().digest;
+    let error = client.approve_proposal(&id, &digest).await.unwrap_err();
+    assert!(error.to_string().contains("nonexistent"), "{error}");
+    assert_eq!(read(), broken);
+    assert_eq!(client.proposals(false).await.unwrap().len(), 1);
+    std::fs::write(&fixture.config, &original).unwrap();
+
+    let cli = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_runner"))
+            .arg("--data-dir")
+            .arg(&data)
+            .arg("proposals")
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned()
+            + &String::from_utf8_lossy(&output.stderr);
+        (output.status.success(), text)
+    };
+    let (ok, text) = cli(&["approve", &id]);
+    assert!(!ok && text.contains("not a terminal"), "{text}");
+    assert_eq!(read(), original);
+    let (ok, text) = cli(&["approve", &id, "--yes"]);
+    assert!(ok, "{text}");
+    assert!(text.contains("Added agent 'helper'."), "{text}");
+    assert!(text.contains("\n  added    helper ("), "{text}");
+    assert!(text.contains("Scheduled as "), "{text}");
+    assert!(read().starts_with(&original), "{}", read());
+
+    // It's loaded, limited to what was shown, and its schedule is active.
+    let agents = client.agents().await.unwrap();
+    let added = agents.iter().find(|agent| agent.name == "helper").unwrap();
+    assert_eq!(added.tools, ["fixture"]);
+    assert_eq!(added.max_model_calls, Some(20));
+    let schedules = client.schedules().await.unwrap();
+    assert_eq!(schedules.len(), 1);
+    assert_eq!(
+        (schedules[0].agent.as_str(), schedules[0].status.as_str()),
+        ("helper", "active")
+    );
+    let run = client
+        .submit(None, Some("helper".into()), "hello".into(), 30)
+        .await
+        .unwrap();
+    client.watch(&run.id, 0, false).await.unwrap();
+
+    // An approval that has started finishes, even if its client goes away.
+    let mut leaving = helper.clone();
+    leaving["name"] = json!("leaving");
+    leaving["schedule"] = Value::Null;
+    propose("default", leaving).await;
+    let going = client.proposals(false).await.unwrap()[0].id.clone();
+    let digest = client
+        .proposal(&going)
+        .await
+        .unwrap()
+        .review
+        .unwrap()
+        .digest;
+    tokio::select! {
+        biased;
+        result = client.approve_proposal(&going, &digest) => { result.unwrap(); }
+        _ = async {
+            while !read().contains("[agents.leaving]") {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        } => {}
+    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while client.proposal(&going).await.unwrap().proposal.status != "approved" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the approval finished without its client");
+    let agents = client.agents().await.unwrap();
+    assert!(agents.iter().any(|agent| agent.name == "leaving"));
+
+    // Decided once. A rejected one adds nothing.
+    let (ok, text) = cli(&["approve", &id, "--yes"]);
+    assert!(!ok && text.contains("already approved"), "{text}");
+    let mut other = helper.clone();
+    other["name"] = json!("other");
+    propose("default", other).await;
+    let id = client.proposals(false).await.unwrap()[0].id.clone();
+    let before = read();
+    let (ok, text) = cli(&["reject", &id]);
+    assert!(ok, "{text}");
+    assert!(client.approve_proposal(&id, "x").await.is_err());
+    assert_eq!(read(), before);
+    let statuses: Vec<_> = client
+        .proposals(true)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|p| p.status)
+        .collect();
+    assert_eq!(statuses, ["approved", "approved", "rejected"]);
+}
+
+#[tokio::test]
+#[ignore = "requires WASM fixture build"]
+async fn chat_never_takes_piped_input_as_approval() {
+    let fixture = Fixture::new();
+    let config = std::fs::read_to_string(&fixture.config).unwrap();
+    let original = config.replace(
+        "[agents.default]",
+        "[agents.default]\npropose_agents = true",
+    );
+    std::fs::write(&fixture.config, &original).unwrap();
+    let data = fixture.dir.path().join("service");
+    let _daemon = start(&fixture, &data);
+    let client = connect(&data).await;
+    let input = json!({"name":"helper", "system_prompt":"Help."});
+    let output = chat(
+        &data,
+        &[],
+        &format!("named-tool:propose_agent:{input}\ny\nyes\n"),
+    );
+    assert!(
+        output.contains("Agent 'helper' is waiting for you to approve: runner proposals approve "),
+        "{output}"
+    );
+    // The lines after it are prompts, not answers.
+    assert!(output.contains("turn 2: y"), "{output}");
+    assert_eq!(std::fs::read_to_string(&fixture.config).unwrap(), original);
+    assert_eq!(client.proposals(false).await.unwrap().len(), 1);
+}

@@ -30,6 +30,7 @@ const HELP: &[(&str, &str)] = &[
         "Ctrl-G",
         "notifications: Enter opens the run, r read, R all read",
     ),
+    ("Ctrl-P", "review an agent proposed for you to approve"),
     ("↑/↓ PgUp/PgDn", "scroll the conversation"),
     ("Drag to select", "copy with your terminal’s usual shortcut"),
     ("Paste", "use your terminal’s usual shortcut in the prompt"),
@@ -109,6 +110,11 @@ pub fn draw(frame: &mut Frame, app: &mut App, now: i64) {
                 1 => spans.push("● 1 unread notification · ^G  ".yellow()),
                 n => spans.push(format!("● {n} unread notifications · ^G  ").yellow()),
             }
+            match app.proposals.len() {
+                0 => {}
+                1 => spans.push("● 1 agent to approve · ^P  ".yellow()),
+                n => spans.push(format!("● {n} agents to approve · ^P  ").yellow()),
+            }
             spans.extend([
                 details.dim(),
                 "  ·  ^N new · ^O sessions · ^A agent · ^B sidebar · ^G notifications · ? help"
@@ -119,9 +125,56 @@ pub fn draw(frame: &mut Frame, app: &mut App, now: i64) {
     };
     frame.render_widget(Paragraph::new(bar), status);
 
-    if let Some(popup) = &app.popup {
+    if let Some(Popup::Proposal { id, scroll }) = &app.popup {
+        let (id, scroll) = (id.clone(), *scroll);
+        app.proposal_max = draw_proposal(frame, app, &id, scroll);
+    } else if let Some(popup) = &app.popup {
         draw_popup(frame, app, popup, now);
     }
+}
+
+/// A proposed agent, as the runner describes it, over most of the screen.
+/// Returns how far it can scroll.
+fn draw_proposal(frame: &mut Frame, app: &App, id: &str, scroll: u16) -> u16 {
+    let detail = app.proposal.as_ref().filter(|d| d.proposal.id == id);
+    let mut keys = "n rejects · Esc decides later";
+    let lines: Vec<Line> = match detail {
+        None => vec![Line::from("Loading…".dim())],
+        Some(detail) => match (&detail.review, &detail.problem) {
+            (Some(review), _) => {
+                keys = "y adds it · n rejects · Esc decides later";
+                review.text.lines().map(Line::from).collect()
+            }
+            (None, Some(problem)) => {
+                vec![Line::from(format!("It can't be added: {problem}").red())]
+            }
+            (None, None) => vec![Line::from(format!("Already {}.", detail.proposal.status))],
+        },
+    };
+    let area = frame.area().inner(Margin {
+        vertical: 1,
+        horizontal: 2,
+    });
+    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let rows = paragraph.line_count(area.width.saturating_sub(2));
+    let max = rows
+        .saturating_sub(area.height.saturating_sub(2) as usize)
+        .min(u16::MAX as usize) as u16;
+    let scroll = scroll.min(max);
+    let mut title = format!(" Proposed agent · {keys} ");
+    if app.proposals.len() > 1 {
+        title.push_str("· Tab next ");
+    }
+    let mut border = Border::bordered()
+        .title(title)
+        .border_style(Style::new().cyan());
+    if scroll < max {
+        // So nobody approves it thinking they've seen all of it.
+        border = border.title_bottom(format!(" ↓ {} more lines ", max - scroll).yellow());
+    }
+    frame.render_widget(Clear, area);
+    frame.render_widget(paragraph.scroll((scroll, 0)).block(border), area);
+    max
 }
 
 fn pane(title: String, focused: bool) -> Border<'static> {
@@ -461,6 +514,8 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup, now: i64) {
                 lines,
             )
         }
+        // `draw_proposal`'s, which needs more room.
+        Popup::Proposal { .. } => return,
     };
     let area = frame.area();
     let width = area.width.saturating_sub(4).min(76);
@@ -834,5 +889,38 @@ mod tests {
             (vec!["ab".into(), "".into(), "cd".into()], (2, 0))
         );
         assert_eq!(wrap_input("abcd", 4, 4).1, (1, 0));
+    }
+
+    #[test]
+    fn a_proposal_says_when_there_is_more_to_read() {
+        let mut app = App::new(vec![], "default".into(), None);
+        let proposal: crate::db::AgentProposal = serde_json::from_value(json!({"id":"a",
+            "run_id":"r", "session_id":"s", "created_at":0, "status":"pending",
+            "decided_at":null, "proposal":{"name":"news", "system_prompt":"p"}}))
+        .unwrap();
+        app.update(Msg::Proposals(vec![proposal.clone()]));
+        assert!(screen(&mut app, 0).contains("● 1 agent to approve · ^P"));
+
+        let text: String = (0..40).map(|n| format!("line {n}\n")).collect();
+        app.popup = Some(Popup::Proposal {
+            id: "a".into(),
+            scroll: 0,
+        });
+        assert!(!screen(&mut app, 0).contains("y adds it"), "still loading");
+        app.update(Msg::Proposal(Box::new(crate::proposals::Detail {
+            proposal,
+            review: Some(crate::proposals::Review {
+                text,
+                digest: "d".into(),
+            }),
+            problem: None,
+        })));
+        let shown = screen(&mut app, 0);
+        assert!(shown.contains("y adds it"), "{shown}");
+        assert!(shown.contains("more lines"), "{shown}");
+        app.update(Msg::Key(crossterm::event::KeyCode::End.into()));
+        let shown = screen(&mut app, 0);
+        assert!(shown.contains("line 39"), "{shown}");
+        assert!(!shown.contains("more lines"), "{shown}");
     }
 }

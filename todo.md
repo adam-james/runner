@@ -20,10 +20,11 @@ you say yes. Every agent is still fixed and reviewed before it runs.
 - ~~`runner agents add`: create an agent from a name, prompt, provider and tools; show everything it could reach and ask before saving~~ done: what it and its delegates reach, from the config and component imports (README "Adding an agent")
 - ~~load config changes without restarting the daemon, so adding an agent doesn't interrupt running work~~ done: `runner config reload`, checked as at startup (README "Reloading the config")
 - ~~tool search: installed tools first, then a catalog file with each tool's description, permissions, URL and SHA-256~~ done: `runner tools search`, with this repo's released tools built in (README "Finding a tool")
-- a builder agent with two host tools; it can suggest a test prompt and a schedule too
+- ~~a builder agent with two host tools; it can suggest a test prompt and a schedule too~~ done
   - ~~one to search for tools~~ done: `search_tools = true` (README "Finding a tool")
-  - ~~the builder is the example configs' default agent~~ done: it gives you the commands to run
-  - one to propose an agent, so you approve it instead of running commands
+  - ~~the builder is the example configs' default agent~~ done
+  - ~~one to propose an agent, so you approve it instead of running commands~~ done: `propose_agents = true`, for tools already in the config (README "Approving a proposed agent")
+- install a catalog tool a proposed agent needs from the same approval; its secrets and directories still need approving one by one
 - ~~release the other useful bundled tools, so there's something to find~~ done: files, write-file, edit-file, search, rustdocs, hacker-news and job-boards, with weather (not python: `tools/release.sh` can't build it yet)
 
 ## 2. Use other people's tools safely

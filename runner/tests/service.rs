@@ -2165,3 +2165,38 @@ fn a_delegated_run_that_fails_under_a_completed_parent_notifies() {
     let summary = db.summary(&parent.id).unwrap().unwrap();
     assert_eq!(summary.not_completed.len(), 1);
 }
+
+#[test]
+fn proposals_replace_their_namesakes_and_are_capped_per_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.sqlite3");
+    drop(Database::open(&path).unwrap());
+    // A database from before proposals gets a place for them.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("DROP TABLE agent_proposals; PRAGMA user_version=10;")
+        .unwrap();
+    drop(conn);
+    let db = Database::open(&path).unwrap();
+    let run = |prompt: &str| {
+        db.submit(None, "default".into(), prompt.into(), 60)
+            .unwrap()
+    };
+    let named = |name: &str| -> host::propose::Proposal {
+        serde_json::from_value(json!({"name":name, "system_prompt":"p"})).unwrap()
+    };
+    let (first, second) = (run("a"), run("b"));
+    let old = db.create_proposal(&first, named("news")).unwrap();
+    let elsewhere = db.create_proposal(&second, named("news")).unwrap();
+    let new = db.create_proposal(&first, named("news")).unwrap();
+    assert_eq!(db.proposal(&old.id).unwrap().unwrap().status, "replaced");
+    let pending: Vec<_> = db.proposals(false).unwrap();
+    assert_eq!(pending, [elsewhere, new]);
+
+    for n in 1..10 {
+        db.create_proposal(&first, named(&format!("a{n}"))).unwrap();
+    }
+    assert!(db.create_proposal(&first, named("one-more")).is_err());
+    // Replacing one still works at the cap, and other sessions aren't held up.
+    db.create_proposal(&first, named("news")).unwrap();
+    db.create_proposal(&second, named("one-more")).unwrap();
+}

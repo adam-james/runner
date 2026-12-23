@@ -137,6 +137,7 @@ pub fn grants(versions: &[AgentVersion]) -> Vec<Grant> {
                     "reads what every configured tool does and may reach, and the tool catalog"
                         .into()
                 }
+                "propose_agent" => "gives you new agents to approve".into(),
                 "inspect_component" => "reads every configured component's capabilities".into(),
                 _ => "provided by the host".into(),
             };

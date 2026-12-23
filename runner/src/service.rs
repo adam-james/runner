@@ -25,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::db::{Database, Event, Run, Schedule};
 use crate::delegation::ExecutionContext;
+use crate::proposals::{Approved, Detail};
 use tokio::sync::Semaphore;
 
 pub trait Executor: Send + Sync + 'static {
@@ -54,6 +55,12 @@ pub trait Executor: Send + Sync + 'static {
     /// if they're what its schedule was approved for, so `None` refuses
     /// every one.
     fn pin(&self, _agent: &str) -> Option<host::version::Pin> {
+        None
+    }
+
+    /// The config file runs are loaded from, which an agent they propose
+    /// would be added to.
+    fn config(&self) -> Option<PathBuf> {
         None
     }
 }
@@ -179,6 +186,10 @@ impl Executor for WasmExecutor {
 
     fn pin(&self, agent: &str) -> Option<host::version::Pin> {
         self.current.get().pin(agent)
+    }
+
+    fn config(&self) -> Option<PathBuf> {
+        Some(self.current.get().config_path().to_path_buf())
     }
 }
 
@@ -423,6 +434,21 @@ struct Cursor {
     after: Option<i64>,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProposalFilter {
+    /// Decided ones too.
+    #[serde(default)]
+    all: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApproveProposal {
+    /// The `digest` of the review the user was shown.
+    digest: String,
+}
+
 struct ApiError(StatusCode, String);
 
 impl IntoResponse for ApiError {
@@ -545,6 +571,10 @@ impl Service {
             .route("/v1/schedules/{id}/resume", post(resume_schedule))
             .route("/v1/schedules/{id}/approve", post(approve_schedule))
             .route("/v1/schedules/{id}/notify", post(set_schedule_notify))
+            .route("/v1/proposals", get(list_proposals))
+            .route("/v1/proposals/{id}", get(inspect_proposal))
+            .route("/v1/proposals/{id}/approve", post(approve_proposal))
+            .route("/v1/proposals/{id}/reject", post(reject_proposal))
             .route("/v1/notifications", get(list_notifications))
             .route("/v1/notifications/read", post(read_all_notifications))
             .route("/v1/notifications/{id}/read", post(read_notification))
@@ -801,6 +831,10 @@ async fn create_schedule(
     State(s): State<Service>,
     Json(input): Json<CreateSchedule>,
 ) -> Result<impl IntoResponse, ApiError> {
+    Ok((StatusCode::CREATED, Json(add_schedule(&s, input).await?)))
+}
+
+async fn add_schedule(s: &Service, input: CreateSchedule) -> Result<Schedule, ApiError> {
     let pin = s.pin(&input.agent).ok_or_else(|| {
         ApiError(
             StatusCode::BAD_REQUEST,
@@ -844,7 +878,7 @@ async fn create_schedule(
         })
         .await
         .map_err(bad)?;
-    Ok((StatusCode::CREATED, Json(s.with_changes(schedule))))
+    Ok(s.with_changes(schedule))
 }
 
 /// The schedule, or 404.
@@ -986,13 +1020,22 @@ fn changed_fields(old: &Value, new: &Value) -> Option<Vec<String>> {
 /// started with. Its new agent versions are stored before anything uses
 /// them, so each run's audit trail names one that can be read.
 async fn reload_config(State(s): State<Service>) -> Result<Json<ConfigReload>, ApiError> {
-    let reloader = s.reloader.clone().ok_or_else(|| {
+    let reloader = reloader(&s)?;
+    let _one = reloader.lock.lock().await;
+    Ok(Json(reload(&s, &reloader).await?))
+}
+
+fn reloader(s: &Service) -> Result<Arc<Reloader>, ApiError> {
+    s.reloader.clone().ok_or_else(|| {
         ApiError(
             StatusCode::NOT_FOUND,
             "this service has no config to reload".into(),
         )
-    })?;
-    let _one = reloader.lock.lock().await;
+    })
+}
+
+/// `reload_config`, for a caller holding `reloader`'s lock.
+async fn reload(s: &Service, reloader: &Reloader) -> Result<ConfigReload, ApiError> {
     let refused = |error: anyhow::Error| {
         ApiError(
             StatusCode::BAD_REQUEST,
@@ -1061,7 +1104,159 @@ async fn reload_config(State(s): State<Service>) -> Result<Json<ConfigReload>, A
         paused = ?reload.paused_schedules,
         "config reloaded"
     );
-    Ok(Json(reload))
+    Ok(reload)
+}
+
+async fn list_proposals(
+    State(s): State<Service>,
+    Query(filter): Query<ProposalFilter>,
+) -> Result<Json<Vec<crate::db::AgentProposal>>, ApiError> {
+    Ok(Json(
+        s.db.blocking(move |db| db.proposals(filter.all))
+            .await
+            .map_err(internal)?,
+    ))
+}
+
+/// The proposal, or 404.
+async fn find_proposal(s: &Service, id: &str) -> Result<crate::db::AgentProposal, ApiError> {
+    let id = id.to_string();
+    s.db.blocking(move |db| db.proposal(&id))
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "proposal not found".into()))
+}
+
+/// The proposal if it's still to be decided, or 409.
+async fn pending_proposal(s: &Service, id: &str) -> Result<crate::db::AgentProposal, ApiError> {
+    let proposal = find_proposal(s, id).await?;
+    if proposal.status != "pending" {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            format!("the proposal was already {}", proposal.status),
+        ));
+    }
+    Ok(proposal)
+}
+
+/// A proposal and, while it's pending, what approving it would do.
+async fn inspect_proposal(
+    State(s): State<Service>,
+    ApiPath(id): ApiPath<String>,
+) -> Result<Json<Detail>, ApiError> {
+    let proposal = find_proposal(&s, &id).await?;
+    let (mut review, mut problem) = (None, None);
+    if proposal.status == "pending" {
+        let reloader = reloader(&s)?;
+        match crate::proposals::prepare(Path::new(&reloader.config), &proposal.proposal).await {
+            Ok(prepared) => review = Some(prepared.review),
+            Err(error) => problem = Some(host::install::printable(&format!("{error:#}"))),
+        }
+    }
+    Ok(Json(Detail {
+        proposal,
+        review,
+        problem,
+    }))
+}
+
+/// Adds a proposed agent to the config, loads it, and creates its schedule
+/// if it has one, provided what approving it would do is still what the user
+/// was shown. If the config doesn't load with it, the file is put back.
+async fn approve_proposal(
+    State(s): State<Service>,
+    ApiPath(id): ApiPath<String>,
+    Json(input): Json<ApproveProposal>,
+) -> Result<Json<Approved>, ApiError> {
+    // In a task of its own: a request is dropped when its client goes, which
+    // could leave the agent in the config but not loaded or decided.
+    tokio::spawn(add_proposed(s, id, input.digest))
+        .await
+        .map_err(|e| internal(e.into()))?
+        .map(Json)
+}
+
+async fn add_proposed(s: Service, id: String, digest: String) -> Result<Approved, ApiError> {
+    let reloader = reloader(&s)?;
+    // Also keeps two decisions, or a decision and a reload, apart.
+    let _one = reloader.lock.lock().await;
+    let proposal = pending_proposal(&s, &id).await?;
+    let config = Path::new(&reloader.config);
+    let prepared = crate::proposals::prepare(config, &proposal.proposal)
+        .await
+        .map_err(|e| conflict(anyhow::anyhow!("{e:#}")))?;
+    if prepared.review.digest != digest {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "what it would add or could reach has changed since it was shown; review it again"
+                .into(),
+        ));
+    }
+    let writing = |error: std::io::Error| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("writing config {}: {error}", config.display()),
+        )
+    };
+    tokio::fs::write(config, &prepared.after)
+        .await
+        .map_err(writing)?;
+    let reload = match reload(&s, &reloader).await {
+        Ok(reload) => reload,
+        Err(error) => {
+            // Unless someone has edited it since.
+            if tokio::fs::read_to_string(config).await.ok().as_ref() == Some(&prepared.after) {
+                tokio::fs::write(config, &prepared.before)
+                    .await
+                    .map_err(writing)?;
+            }
+            return Err(error);
+        }
+    };
+    let proposal =
+        s.db.blocking(move |db| db.decide_proposal(&id, "approved"))
+            .await
+            .map_err(internal)?;
+    tracing::info!(proposal = ?proposal.id, agent = ?proposal.proposal.name, "proposed agent added");
+    let (mut schedule, mut schedule_error) = (None, None);
+    if let Some(proposed) = proposal.proposal.schedule.clone() {
+        let notify = crate::proposals::notify(&proposed);
+        let input = CreateSchedule {
+            id: None,
+            agent: proposal.proposal.name.clone(),
+            prompt: proposed.prompt,
+            at: proposed.at,
+            in_secs: None,
+            cron: proposed.cron,
+            tz: proposed.tz.unwrap_or_default(),
+            deadline_secs: default_deadline(),
+            notify,
+        };
+        match add_schedule(&s, input).await {
+            Ok(created) => schedule = Some(created),
+            Err(ApiError(_, error)) => schedule_error = Some(error),
+        }
+    }
+    Ok(Approved {
+        proposal,
+        reload,
+        schedule,
+        schedule_error,
+    })
+}
+
+async fn reject_proposal(
+    State(s): State<Service>,
+    ApiPath(id): ApiPath<String>,
+) -> Result<Json<crate::db::AgentProposal>, ApiError> {
+    let reloader = reloader(&s)?;
+    let _one = reloader.lock.lock().await;
+    pending_proposal(&s, &id).await?;
+    Ok(Json(
+        s.db.blocking(move |db| db.decide_proposal(&id, "rejected"))
+            .await
+            .map_err(internal)?,
+    ))
 }
 
 /// Changes when a schedule's runs notify the user.
@@ -1442,7 +1637,7 @@ pub async fn worker(
                     };
                     let id = run.id.clone();
                     trees.insert(id.clone(), run.root_run_id.clone());
-                    let context = Arc::new(ExecutionContext::new(db.clone(), run.clone(), capacity.clone(), permit));
+                    let context = Arc::new(ExecutionContext::new(db.clone(), run.clone(), capacity.clone(), permit).with_config(executor.config()));
                     let span = tracing::info_span!("run", run = ?run.id, session = ?run.session_id, agent = ?run.agent);
                     let job = jobs.spawn(execute(db.clone(), run, executor.clone(), shutdown.clone(), context).instrument(span));
                     runs.insert(job.id(), id);
@@ -1603,7 +1798,10 @@ mod tests {
 
     /// A runtime with `agents` (each an `[agents.NAME]`) on the fixtures.
     async fn runtime(dir: &Path, agents: &[&str]) -> host::Runtime {
-        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wasm32-wasip2/debug");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let target = root
+            .join(std::env::var_os("CARGO_TARGET_DIR").unwrap_or_else(|| "target".into()))
+            .join("wasm32-wasip2/debug");
         let mut text = format!(
             "[providers.fixture]\npath = {:?}\nmodel = \"fixture\"\n",
             target.join("test_provider.wasm")
