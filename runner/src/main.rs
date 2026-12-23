@@ -9,7 +9,6 @@ use runner::{
     service,
     ui::{self, Ui},
 };
-use tokio::sync::mpsc;
 
 #[derive(Parser)]
 #[command(about = "Run sandboxed agents through a local service")]
@@ -1098,33 +1097,24 @@ async fn chat(
     if existing {
         resumed(client, session, &mut seen).await?;
     }
-    let mut lines = stdin_lines();
     // Proposals already asked about, so one left for later isn't asked again.
     let mut asked = HashSet::new();
     loop {
         if catch_up(client, session, &mut seen, interrupt, None).await? == Attachment::Detached {
             break;
         }
-        // Typed before the question was on screen, so it can't be its answer.
-        let ahead = lines.try_recv().ok();
-        let asking = ask_proposals(client, session, &mut asked, ahead.is_none(), &mut lines);
+        let asking = ask_proposals(client, session, &mut asked);
         // Ctrl-C here leaves the proposal pending.
         if !tokio::select! { biased; result = &mut *interrupt => { result?; false }, more = asking => more? }
         {
             break;
         }
         ui::prompt();
-        let line = match ahead {
-            Some(line) => Some(line),
-            None => {
-                tokio::select! { biased; result = &mut *interrupt => { result?; break; }, line = lines.recv() => line }
-            }
-        };
+        let line = tokio::select! { biased; result = &mut *interrupt => { result?; break; }, line = stdin_line() => line? };
         ui::end_input();
         let Some(line) = line else {
             break;
         };
-        let line = line?;
         let prompt = line.trim();
         if matches!(prompt, "exit" | "quit") {
             break;
@@ -1150,14 +1140,12 @@ async fn chat(
 }
 
 /// Shows each agent proposed in `session` and asks whether to add it, or
-/// only says it's waiting if nobody can answer: stdin isn't a terminal, or
-/// `may_ask` is false. Returns whether there's more input to read.
+/// only says it's waiting if nobody can answer: stdin is piped or
+/// the user has already entered another line. Returns whether there's more input to read.
 async fn ask_proposals(
     client: &Client,
     session: &str,
     asked: &mut HashSet<String>,
-    may_ask: bool,
-    lines: &mut mpsc::UnboundedReceiver<std::io::Result<String>>,
 ) -> Result<bool> {
     use std::io::{IsTerminal, Write};
     for proposal in client.proposals(false).await? {
@@ -1175,7 +1163,7 @@ async fn ask_proposals(
             // Decided elsewhere since it was listed.
             (None, None) => continue,
         };
-        if !may_ask || !std::io::stdin().is_terminal() {
+        if !std::io::stdin().is_terminal() || input_waiting(&std::io::stdin())? {
             println!(
                 "\nAgent '{name}' is waiting for you to approve: runner proposals approve {}",
                 proposal.id
@@ -1188,10 +1176,20 @@ async fn ask_proposals(
         );
         print!("Add agent '{name}'? [y = add, n = reject, Enter = decide later] ");
         std::io::stdout().flush()?;
-        let Some(answer) = lines.recv().await else {
+        // Check again after displaying each review, including subsequent
+        // proposals in the same turn. Leave complete lines for chat.
+        if input_waiting(&std::io::stdin())? {
+            println!("Left for later: runner proposals approve {}", proposal.id);
+            continue;
+        }
+        // Canonical terminals hide unfinished lines from poll. Discard
+        // any partial answer typed before the question was displayed.
+        #[cfg(unix)]
+        rustix::termios::tcflush(std::io::stdin(), rustix::termios::QueueSelector::IFlush)?;
+        let Some(answer) = stdin_line().await? else {
             return Ok(false);
         };
-        match answer?.trim().to_ascii_lowercase().as_str() {
+        match answer.trim().to_ascii_lowercase().as_str() {
             "y" | "yes" => match client.approve_proposal(&proposal.id, &review.digest).await {
                 Ok(approved) => print_approved(&approved),
                 Err(error) => ui::error(&format!("not added: {error:#}")),
@@ -1206,20 +1204,41 @@ async fn ask_proposals(
     Ok(true)
 }
 
-/// Stdin's lines, read on a thread of their own. Tokio's stdin reads on its
-/// blocking pool, which the runtime waits for on exit, so leaving with Ctrl-C
-/// while a read was pending hung until the user pressed Enter. A plain thread
-/// doesn't hold up the process's exit.
-fn stdin_lines() -> mpsc::UnboundedReceiver<std::io::Result<String>> {
-    let (send, receive) = mpsc::unbounded_channel();
+#[cfg(unix)]
+fn input_waiting(input: &impl std::os::fd::AsFd) -> std::io::Result<bool> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let mut fds = [PollFd::new(input, PollFlags::IN)];
+    Ok(poll(&mut fds, Some(&Timespec::default()))? != 0)
+}
+
+// Without a terminal queue check, leave proposals for the CLI.
+#[cfg(not(unix))]
+fn input_waiting(_: &std::io::Stdin) -> std::io::Result<bool> {
+    Ok(true)
+}
+
+// Read only on demand so no background reader can take a queued line
+// between the terminal check and the question. A plain thread lets Ctrl-C
+// exit even when the terminal is blocked waiting for Enter.
+async fn stdin_line() -> std::io::Result<Option<String>> {
+    let (send, receive) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
-        for line in std::io::stdin().lines() {
-            if send.send(line).is_err() {
-                break;
-            }
-        }
+        let _ = send.send(std::io::stdin().lines().next().transpose());
     });
-    receive
+    receive.await.map_err(std::io::Error::other)?
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn input_arriving_during_review_stays_available_for_chat() {
+    use std::io::{Read, Write};
+    let (mut reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+    assert!(!input_waiting(&reader).unwrap());
+    writer.write_all(b"yes\n").unwrap();
+    assert!(input_waiting(&reader).unwrap());
+    let mut line = [0; 4];
+    reader.read_exact(&mut line).unwrap();
+    assert_eq!(&line, b"yes\n");
 }
 
 /// Replays a picked-up session's conversation: each completed turn's prompt

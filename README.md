@@ -1205,11 +1205,15 @@ schedule.
 - Without a `max_model_calls`, a proposed agent gets 20.
 - Approving covers exactly the text you were shown. If the config has changed
   what it says since, approving is refused until you've read it again.
-- If the config doesn't load with the agent in it, the file is put back.
+- The daemon needs write access to the config's directory to replace the file
+  atomically. It checks for edits just before replacing it and again before
+  restoring the old file if the reload fails.
 - Approving reloads the whole config, so any other edits you've made to the
   file and not loaded yet go live too. It prints every agent that changed.
-- Nothing is approved by input that isn't typed at the question: `chat` only
-  asks in a terminal, and not if you'd already typed your next prompt.
+- On Unix, `chat` asks in a terminal. If you've already submitted another
+  line, it stays in chat and the proposal waits. The terminal discards any
+  unfinished line when the question appears. On other platforms or with
+  piped input, use `runner proposals approve ID`.
 - A proposal waits until you decide, or until the agent proposes the same name
   again in that session; a session can have 10 waiting. The agent isn't told
   what you decide.

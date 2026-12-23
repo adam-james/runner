@@ -1176,6 +1176,33 @@ async fn approve_proposal(
         .map(Json)
 }
 
+/// Stage a complete file on the same filesystem. Check for external edits
+/// as late as possible: the reloader lock only serializes daemon requests.
+/// Returns false if the expected contents have changed.
+async fn replace_config(config: &Path, expected: &str, replacement: &str) -> Result<bool> {
+    let path = config.to_owned();
+    let expected = expected.to_owned();
+    let replacement = replacement.to_owned();
+    tokio::task::spawn_blocking(move || -> Result<bool> {
+        // Follow a config symlink without replacing the link itself.
+        let target = path.canonicalize()?;
+        let mut staged =
+            tempfile::NamedTempFile::new_in(target.parent().context("config has no parent")?)?;
+        staged.write_all(replacement.as_bytes())?;
+        staged
+            .as_file()
+            .set_permissions(target.metadata()?.permissions())?;
+        staged.as_file().sync_all()?;
+        if path.canonicalize()? != target || std::fs::read(&target)? != expected.as_bytes() {
+            return Ok(false);
+        }
+        staged.persist(target)?;
+        Ok(true)
+    })
+    .await?
+    .with_context(|| format!("writing config {}", config.display()))
+}
+
 async fn add_proposed(s: Service, id: String, digest: String) -> Result<Approved, ApiError> {
     let reloader = reloader(&s)?;
     // Also keeps two decisions, or a decision and a reload, apart.
@@ -1192,24 +1219,21 @@ async fn add_proposed(s: Service, id: String, digest: String) -> Result<Approved
                 .into(),
         ));
     }
-    let writing = |error: std::io::Error| {
-        ApiError(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("writing config {}: {error}", config.display()),
-        )
-    };
-    tokio::fs::write(config, &prepared.after)
+    if !replace_config(config, &prepared.before, &prepared.after)
         .await
-        .map_err(writing)?;
+        .map_err(internal)?
+    {
+        return Err(conflict(anyhow::anyhow!(
+            "config changed during approval; review it again"
+        )));
+    }
     let reload = match reload(&s, &reloader).await {
         Ok(reload) => reload,
         Err(error) => {
-            // Unless someone has edited it since.
-            if tokio::fs::read_to_string(config).await.ok().as_ref() == Some(&prepared.after) {
-                tokio::fs::write(config, &prepared.before)
-                    .await
-                    .map_err(writing)?;
-            }
+            // Leave any subsequent edits alone.
+            replace_config(config, &prepared.after, &prepared.before)
+                .await
+                .map_err(internal)?;
             return Err(error);
         }
     };
@@ -1795,6 +1819,40 @@ async fn stop_signal() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn config_replacement_preserves_external_edits_in_both_directions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("runner.toml");
+        std::fs::write(&path, "edited").unwrap();
+        assert!(!replace_config(&path, "before", "after").await.unwrap());
+        assert!(!replace_config(&path, "after", "before").await.unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "edited");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn config_replacement_is_atomic_and_preserves_link_and_mode() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("config");
+        let link = dir.path().join("runner.toml");
+        std::fs::write(&target, "before").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+        symlink(&target, &link).unwrap();
+        let old = File::open(&link).unwrap();
+        assert!(replace_config(&link, "before", "after").await.unwrap());
+        assert!(link.is_symlink());
+        assert_eq!(std::io::read_to_string(old).unwrap(), "before");
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "after");
+        assert_eq!(
+            target.metadata().unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        assert!(replace_config(&link, "after", "before").await.unwrap());
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "before");
+    }
 
     /// A runtime with `agents` (each an `[agents.NAME]`) on the fixtures.
     async fn runtime(dir: &Path, agents: &[&str]) -> host::Runtime {
