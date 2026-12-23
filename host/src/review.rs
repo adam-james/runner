@@ -1,4 +1,5 @@
-//! What an agent definition could reach, for `runner agents add` to show
+//! What the config's tools are, for `runner tools search`, and what an
+//! agent definition could reach, for `runner agents add` to show
 //! before the definition is saved: its provider and tools, the host tools
 //! it gets, and every agent it can delegate to, from the config and its
 //! components' imports. Like `inspect`, for people to read, never for
@@ -110,11 +111,63 @@ pub async fn agent(text: &str, agent: &str) -> Result<String> {
     Ok(out)
 }
 
+/// A tool in the config, as `tools` found it.
+#[derive(Debug, serde::Serialize)]
+pub struct Installed {
+    pub name: String,
+    /// Its component's own words, so not to be trusted; `None` if asking it
+    /// failed.
+    pub description: Option<String>,
+    /// The component file's digest.
+    pub sha256: Option<String>,
+    pub capabilities: Option<Capabilities>,
+    /// Why the component couldn't be read or isn't the pinned one. It isn't
+    /// asked to describe itself then.
+    pub problem: Option<String>,
+}
+
+/// Every tool the config `text` declares. One whose component is missing or
+/// has changed is still listed, with the problem.
+pub async fn tools(text: &str) -> Result<Vec<Installed>> {
+    let config: RunnerConfig =
+        toml::from_str(text).map_err(|e| Error::msg(format!("parsing config: {e}")))?;
+    let mut tools = Vec::new();
+    for (name, component) in &config.tools {
+        tools.push(match read(ComponentKind::Tool, name, component).await {
+            Ok((bytes, capabilities)) => Installed {
+                name: name.clone(),
+                description: crate::wat::purpose(&bytes).await,
+                sha256: Some(crate::audit::digest(&bytes)),
+                capabilities: Some(capabilities),
+                problem: None,
+            },
+            Err(e) => Installed {
+                name: name.clone(),
+                description: None,
+                sha256: None,
+                capabilities: None,
+                problem: Some(e.to_string()),
+            },
+        });
+    }
+    Ok(tools)
+}
+
 async fn capabilities(
     kind: ComponentKind,
     name: &str,
     component: &ComponentConfig,
 ) -> Result<Capabilities> {
+    Ok(read(kind, name, component).await?.1)
+}
+
+/// The component's file, checked against its pinned SHA-256, and what it can
+/// reach.
+async fn read(
+    kind: ComponentKind,
+    name: &str,
+    component: &ComponentConfig,
+) -> Result<(Vec<u8>, Capabilities)> {
     let path = component.path.clone();
     let bytes = tokio::task::spawn_blocking(move || std::fs::read(path))
         .await
@@ -123,7 +176,8 @@ async fn capabilities(
     crate::check_sha256(component, &crate::audit::digest(&bytes))?;
     let imports = crate::wat::imports(&bytes)
         .map_err(|e| Error::msg(format!("{kind} {name} ({}): {e}", component.path)))?;
-    Ok(Capabilities::from_imports(imports, kind, name, component))
+    let capabilities = Capabilities::from_imports(imports, kind, name, component);
+    Ok((bytes, capabilities))
 }
 
 /// Components' capabilities by whether they're a tool, and name.

@@ -1,0 +1,78 @@
+# This repo's released tools, for `runner tools search`; built into runner.
+# Written by `runner tools catalog` from the released files (README
+# "Publishing one"). Only a hint: `runner tools add` reads the file itself.
+
+[edit-file]
+description = "Change part of a text file by replacing an exact piece of its text. `old_string` must match the file exactly, whitespace included, and appear in it only once, unless `replace_all` is set; include enough surrounding lines to make it unique. Paths start at /. Read the file first, and leave out the line numbers read_file adds. To create a file that doesn't exist yet, leave `old_string` empty."
+sha256 = "sha256:d43a71d5e01929e1378b3f423c0cff6e7fdaaddb91da1c5f1c0a39bd0d4fba0d"
+url = "https://github.com/adam-james/runner/releases/download/edit-file-v0.1.0/edit-file.wasm"
+
+[edit-file.manifest]
+dir = "${HOME}/.runner/files"
+dir_writable = true
+
+[files]
+description = "Read a text file, with each line numbered, or list a directory's contents. Paths start at /. Long files come back a page at a time: use `offset` to read on from where a page ends."
+sha256 = "sha256:1a911f6d9c0aa06dbd95938872edbcec8126644e769e19fc19c000cd98a28df7"
+url = "https://github.com/adam-james/runner/releases/download/files-v0.1.0/files.wasm"
+
+[files.manifest]
+dir = "${HOME}/.runner/files"
+
+[hacker-news]
+description = "Find recent Hacker News stories, most points first. Each has a title, points, comment count, date, article link and discussion link. Titles only: it doesn't read the articles or comments."
+sha256 = "sha256:d835b2502b3491da1deb48e4829f7d4b63c8fef183b6186fdfedc313aec0bd71"
+url = "https://github.com/adam-james/runner/releases/download/hacker-news-v0.1.0/hacker-news.wasm"
+
+[hacker-news.manifest]
+allowed_hosts = ["hn.algolia.com"]
+timeout_secs = 30
+
+[job-boards]
+description = 'List open jobs from company job boards on Greenhouse, Lever or Ashby, or from the latest Hacker News "Who is hiring?" thread. Each listing has a company, title, location, date posted and link, newest first.'
+sha256 = "sha256:4131e53107264fbe1a76179bdb56e03194ef6f11ddd6529dfc073a4628d7a7e7"
+url = "https://github.com/adam-james/runner/releases/download/job-boards-v0.1.0/job-boards.wasm"
+
+[job-boards.manifest]
+allowed_hosts = ["boards-api.greenhouse.io", "api.lever.co", "api.ashbyhq.com", "hn.algolia.com"]
+timeout_secs = 60
+
+[rustdocs]
+description = "Read the documentation of a Rust crate, or of one item in it, from docs.rs (or doc.rust-lang.org for std, core and alloc). Returns the item's signature, its docs, and, for a type or trait, its methods and implementations; for a crate or module, what's in it. If the path isn't found, suggests close matches. Long pages come back a page at a time: use `offset` to read on."
+sha256 = "sha256:432b035198a5dd39221a6f7beceaa5a2230a8c97fee03566eeb28435b39b5492"
+url = "https://github.com/adam-james/runner/releases/download/rustdocs-v0.1.0/rustdocs.wasm"
+
+[rustdocs.manifest]
+allowed_hosts = ["docs.rs", "doc.rust-lang.org"]
+timeout_secs = 30
+
+[search]
+description = "Search the web. Returns the top results, each with a title, URL, and a relevant snippet of the page."
+sha256 = "sha256:f2afdfeff8189d85636f41fb333836b4faafa5c76e0adc3d21f2e2ef6c8743aa"
+url = "https://github.com/adam-james/runner/releases/download/search-v0.1.0/search.wasm"
+
+[search.manifest]
+allowed_hosts = ["api.tavily.com"]
+timeout_secs = 30
+
+[search.manifest.headers.authorization]
+hosts = ["api.tavily.com"]
+value = "Bearer ${TAVILY_API_KEY}"
+
+[weather]
+description = "Get the current weather for a named location, and optionally an hourly forecast for the hours ahead, in the location's local time."
+sha256 = "sha256:47c8169434ad6e5e202c48965103a144f13a1596374a353f0aae55b0e6b2ae85"
+url = "https://github.com/adam-james/runner/releases/download/weather-v0.1.0/weather.wasm"
+
+[weather.manifest]
+allowed_hosts = ["api.open-meteo.com", "geocoding-api.open-meteo.com"]
+timeout_secs = 30
+
+[write-file]
+description = "Write a text file, replacing everything in it if it already exists. Missing parent directories are created. Paths start at /. To change part of an existing file, use edit_file instead."
+sha256 = "sha256:2325abdc2a38e1601586b7d70cc5ccec4608d8188ae334c16de162e09f0ded58"
+url = "https://github.com/adam-james/runner/releases/download/write-file-v0.1.0/write-file.wasm"
+
+[write-file.manifest]
+dir = "${HOME}/.runner/files"
+dir_writable = true

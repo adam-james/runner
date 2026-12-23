@@ -15,7 +15,7 @@ use reqwest::Url;
 
 /// The largest component accepted. Bundled tools are a few MiB; an
 /// interpreter like the python tool is far bigger.
-const MAX_COMPONENT: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_COMPONENT: u64 = 256 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
 
 pub struct Add {
@@ -144,26 +144,47 @@ pub(crate) fn highlight(text: &str, color: bool) -> String {
 
 /// What the tool is and asks for, one line each.
 fn summary(request: &Request, digest: &str, checked: bool) -> String {
-    const MAX_DESCRIPTION: usize = 200;
-    let description = match &request.description {
-        None => "unknown; it didn't answer".to_string(),
-        Some(text) => {
-            // On one line, so it can't pass for the lines below it.
-            let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            let mut short: String = words.chars().take(MAX_DESCRIPTION).collect();
-            if short.len() < words.len() {
-                short.push('…');
-            }
-            format!("{short:?} (its own words)")
-        }
+    let digest = digest.strip_prefix("sha256:").unwrap_or(digest);
+    let checked = if checked {
+        "matches --sha256"
+    } else {
+        "not checked; pinned once added"
     };
-    let hosts = if request.allowed_hosts.is_empty() {
+    let mut out = format!(
+        "  Purpose: {}\n{}  SHA-256: {digest} ({checked})\n",
+        purpose(request.description.as_deref()),
+        access(&request.allowed_hosts, &request.grants),
+    );
+    for warning in &request.warnings {
+        out += &format!("  Warning: {warning}\n");
+    }
+    printable(&out)
+}
+
+/// What a tool says it does, quoted and shortened.
+pub(crate) fn purpose(description: Option<&str>) -> String {
+    const MAX_DESCRIPTION: usize = 200;
+    let Some(text) = description else {
+        return "unknown; it didn't answer".to_string();
+    };
+    // On one line, so it can't pass for the lines below it.
+    let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut short: String = words.chars().take(MAX_DESCRIPTION).collect();
+    if short.len() < words.len() {
+        short.push('…');
+    }
+    format!("{short:?} (its own words)")
+}
+
+/// The network, secrets and files a tool asks for, a line or more each.
+pub(crate) fn access(allowed_hosts: &[String], grants: &[Grant]) -> String {
+    let hosts = if allowed_hosts.is_empty() {
         "none".to_string()
     } else {
-        request.allowed_hosts.join(", ")
+        allowed_hosts.join(", ")
     };
     let (mut secrets, mut files) = (Vec::new(), Vec::new());
-    for grant in &request.grants {
+    for grant in grants {
         match grant {
             Grant::Header {
                 hosts, env_vars, ..
@@ -186,22 +207,11 @@ fn summary(request: &Request, digest: &str, checked: bool) -> String {
             items.join("\n           ")
         }
     };
-    let digest = digest.strip_prefix("sha256:").unwrap_or(digest);
-    let checked = if checked {
-        "matches --sha256"
-    } else {
-        "not checked; pinned once added"
-    };
-    let mut out = format!(
-        "  Purpose: {description}\n  Network: {hosts}\n  Secrets: {}\n  Files:   {}\n  \
-         SHA-256: {digest} ({checked})\n",
+    format!(
+        "  Network: {hosts}\n  Secrets: {}\n  Files:   {}\n",
         list(secrets),
         list(files),
-    );
-    for warning in &request.warnings {
-        out += &format!("  Warning: {warning}\n");
-    }
-    printable(&out)
+    )
 }
 
 /// `runner tools pack`: writes `component` with `manifest` inside it.
@@ -353,7 +363,7 @@ pub(crate) fn ask(question: &str) -> Result<bool> {
 }
 
 /// HTTPS, or plain HTTP to this machine for tools served locally.
-fn parse_url(text: &str) -> Result<Url> {
+pub(crate) fn parse_url(text: &str) -> Result<Url> {
     let url = Url::parse(text).with_context(|| format!("'{text}' isn't a URL"))?;
     if url.scheme() != "https" && !is_local_http(&url) {
         bail!("{url}: only https:// URLs, or http:// to localhost, are accepted");
@@ -372,7 +382,7 @@ fn may_redirect(from: Option<&Url>, to: &Url) -> bool {
     to.scheme() == "https" || (is_local_http(to) && from.is_some_and(is_local_http))
 }
 
-fn client() -> Result<reqwest::Client> {
+pub(crate) fn client() -> Result<reqwest::Client> {
     // Follows redirects, as release downloads usually redirect to a CDN.
     let policy = reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= MAX_REDIRECTS {
@@ -390,7 +400,7 @@ fn client() -> Result<reqwest::Client> {
         .build()?)
 }
 
-async fn fetch(client: &reqwest::Client, url: &Url, max: u64) -> Result<Vec<u8>> {
+pub(crate) async fn fetch(client: &reqwest::Client, url: &Url, max: u64) -> Result<Vec<u8>> {
     let response = client
         .get(url.clone())
         .send()

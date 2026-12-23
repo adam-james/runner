@@ -2531,6 +2531,67 @@ async fn a_packed_tool_installs_with_only_what_was_allowed() {
 
 #[tokio::test]
 #[ignore = "requires WASM fixture build"]
+async fn a_catalog_written_from_a_tool_finds_it_until_it_is_installed() {
+    let fixture = Fixture::new();
+    let dir = fixture.dir.path();
+    let config = fixture.config.to_str().unwrap();
+    let parsed: toml::Table = toml::from_str(&std::fs::read_to_string(config).unwrap()).unwrap();
+    let component = parsed["tools"]["fixture"]["path"].as_str().unwrap();
+    let manifest = dir.join("manifest.toml");
+    std::fs::write(&manifest, "allowed_hosts = [\"api.example.com\"]\n").unwrap();
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_runner"))
+            .env("HOME", dir.join("home"))
+            .env_remove("RUNNER_DATA_DIR")
+            .args(["tools"])
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{args:?}: {text}{errors}");
+        text
+    };
+    let packed = dir.join("packed.wasm");
+    let packed = packed.to_str().unwrap();
+    run(&["pack", component, manifest.to_str().unwrap(), "-o", packed]);
+    let url = serve_file(std::fs::read(packed).unwrap());
+    let catalog = dir.join("catalog.toml");
+    let catalog = catalog.to_str().unwrap();
+    run(&["catalog", "published", &url, "--catalog", catalog]);
+
+    let search = |query: &str| -> serde_json::Value {
+        let args = [
+            "search",
+            query,
+            "--config",
+            config,
+            "--catalog",
+            catalog,
+            "--json",
+        ];
+        serde_json::from_str(&run(&args)).unwrap()
+    };
+    let found = search("published example.com");
+    assert_eq!(found["installed"].as_array().unwrap().len(), 0, "{found}");
+    assert_eq!(
+        found["catalog"][0]["manifest"]["allowed_hosts"][0],
+        "api.example.com"
+    );
+    assert_eq!(search("fixture")["installed"][0]["name"], "fixture");
+
+    // The command it gives installs the tool, which then isn't offered again.
+    let add = found["catalog"][0]["add"].as_str().unwrap();
+    let add: Vec<_> = add.split(' ').skip(2).collect();
+    run(&[&add[..], &["--config", config, "--yes"]].concat());
+    let found = search("published");
+    assert_eq!(found["installed"][0]["name"], "published", "{found}");
+    assert_eq!(found["catalog"].as_array().unwrap().len(), 0, "{found}");
+}
+
+#[tokio::test]
+#[ignore = "requires WASM fixture build"]
 async fn an_agent_is_added_only_as_reviewed_and_the_daemon_loads_it() {
     let fixture = Fixture::new();
     let config = fixture.config.to_str().unwrap();

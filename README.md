@@ -993,6 +993,27 @@ A new tool is a new `[tools.<name>]` table pointing at its own component, with
 its own allow-list — the host's code never changes. A new provider is a
 new component exporting `provider-api` — the host's code never changes.
 
+### Finding a tool
+
+`runner tools search` looks through the config's own tools, then a catalog of
+published ones:
+
+```bash
+runner tools search write files
+```
+
+Every word has to start a word in the tool's name, description or hosts;
+without any, it lists every tool. Each result shows what the tool says it does
+and what it may reach, and one from the catalog has the `runner tools add`
+command that installs it. A catalog tool the config already has, going by its
+SHA-256, isn't listed twice. It needs neither the daemon nor the network, and
+`--json` prints the results for a program.
+
+The catalog, `tools/catalog.toml`, has this repo's released tools and is built
+into `runner`; `--catalog PATH` searches another file instead. It's only a
+hint: `tools add` checks the download against the SHA-256, reads what the tool
+asks for from the file itself, and asks you.
+
 ### Installing a tool from a URL
 
 `runner tools add` downloads a tool someone else built, shows what it asks to
@@ -1085,6 +1106,15 @@ done
 
 If a release fails before it's published, fix it on `main`, then delete the
 tag (`git push origin --delete TAG`), tag again and push.
+
+Once it's published, add it to the catalog `runner tools search` uses, or
+update its entry, and commit that. The entry comes from the released file:
+
+```bash
+runner tools catalog weather \
+  https://github.com/adam-james/runner/releases/download/weather-v0.1.0/weather.wasm \
+  --catalog tools/catalog.toml
+```
 
 A workflow builds it with `tools/release.sh`, which you can run yourself first
 to check that it builds, and creates the release with the install
