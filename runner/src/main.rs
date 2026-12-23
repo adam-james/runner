@@ -181,6 +181,32 @@ enum Tools {
         #[arg(long, value_name = "DIR")]
         allow_dir: Vec<String>,
     },
+    /// Find a tool: the config's own first, then ones in a catalog that
+    /// `tools add` can install, with what each may do. No daemon or network
+    /// needed.
+    Search {
+        /// Words that must all be in a tool's name, description or hosts;
+        /// without any, every tool.
+        query: Vec<String>,
+        #[arg(long, default_value = "runner.toml")]
+        config: PathBuf,
+        /// Search this catalog file instead of the built-in one.
+        #[arg(long, value_name = "PATH")]
+        catalog: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add a published tool to a catalog file, or update its entry, from
+    /// the component itself: its description, manifest and SHA-256.
+    Catalog {
+        /// The tool's name in the catalog.
+        name: String,
+        /// Where the component is published.
+        url: String,
+        /// The catalog file; created if missing.
+        #[arg(long, value_name = "PATH")]
+        catalog: PathBuf,
+    },
     /// Put a manifest inside a tool component, so one SHA-256 covers both,
     /// and print it. For publishing a tool others can `tools add`.
     Pack {
@@ -463,6 +489,24 @@ async fn main() -> Result<()> {
     {
         return runner::install::pack(component, manifest, out);
     }
+    if let Command::Tools {
+        command:
+            Tools::Search {
+                query,
+                config,
+                catalog,
+                json,
+            },
+    } = &args.command
+    {
+        return runner::catalog::search(&query.join(" "), config, catalog.as_deref(), *json).await;
+    }
+    if let Command::Tools {
+        command: Tools::Catalog { name, url, catalog },
+    } = &args.command
+    {
+        return runner::catalog::update(name, url, catalog, &args.data_dir).await;
+    }
     if let Command::Agents {
         command:
             Agents::Add {
@@ -519,7 +563,12 @@ async fn main() -> Result<()> {
     match args.command {
         Command::Serve { .. }
         | Command::Tools {
-            command: Tools::Wat { .. } | Tools::Add { .. } | Tools::Pack { .. },
+            command:
+                Tools::Wat { .. }
+                | Tools::Add { .. }
+                | Tools::Search { .. }
+                | Tools::Catalog { .. }
+                | Tools::Pack { .. },
         }
         | Command::Agents {
             command: Agents::Add { .. },

@@ -226,6 +226,16 @@ pub async fn inspect(
     })
 }
 
+/// The hosts and grants that `manifest`, a catalog's copy of a tool's, lists.
+/// Checked as an embedded one is, but only a claim about the component:
+/// `inspect` reads what it really asks for.
+pub fn listed(manifest: &toml::Table) -> Result<(Vec<String>, Vec<Grant>)> {
+    let text = toml::to_string(manifest).map_err(|e| Error::msg(e.to_string()))?;
+    let (config, _) = parse(&text)?;
+    let grants = grants(&config)?;
+    Ok((config.allowed_hosts, grants))
+}
+
 /// `component` with the manifest `text` embedded, for publishing. Checks
 /// both as installing it would, short of where a `dir` is.
 pub fn pack(component: &[u8], text: &str) -> Result<Vec<u8>> {
