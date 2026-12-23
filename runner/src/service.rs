@@ -58,6 +58,25 @@ pub trait Executor: Send + Sync + 'static {
     }
 }
 
+/// The runtime new runs start on. Reloading the config replaces it; a run
+/// keeps the one it started with, and so do the runs it delegates to.
+#[derive(Clone)]
+pub struct CurrentRuntime(Arc<std::sync::RwLock<host::Runtime>>);
+
+impl CurrentRuntime {
+    pub fn new(runtime: host::Runtime) -> Self {
+        Self(Arc::new(std::sync::RwLock::new(runtime)))
+    }
+
+    pub fn get(&self) -> host::Runtime {
+        self.0.read().unwrap().clone()
+    }
+
+    fn set(&self, runtime: host::Runtime) {
+        *self.0.write().unwrap() = runtime;
+    }
+}
+
 struct ChildSession {
     runtime: host::Runtime,
     session: Option<String>,
@@ -70,7 +89,52 @@ impl Drop for ChildSession {
     }
 }
 
-pub struct WasmExecutor(pub host::Runtime);
+pub struct WasmExecutor {
+    current: CurrentRuntime,
+    /// The runtime each executing run started on, by run id, so a delegated
+    /// run uses its parent's even if the config was reloaded since.
+    running: Arc<std::sync::Mutex<HashMap<String, host::Runtime>>>,
+}
+
+impl WasmExecutor {
+    pub fn new(runtime: host::Runtime) -> Self {
+        Self::with_current(CurrentRuntime::new(runtime))
+    }
+
+    pub fn with_current(current: CurrentRuntime) -> Self {
+        Self {
+            current,
+            running: Arc::default(),
+        }
+    }
+
+    /// The runtime `run` executes on, held until the guard is dropped.
+    fn start(&self, run: &Run) -> (host::Runtime, Running) {
+        let mut running = self.running.lock().unwrap();
+        let runtime = run
+            .parent_run_id
+            .as_ref()
+            .and_then(|parent| running.get(parent).cloned())
+            .unwrap_or_else(|| self.current.get());
+        running.insert(run.id.clone(), runtime.clone());
+        let guard = Running {
+            running: self.running.clone(),
+            id: run.id.clone(),
+        };
+        (runtime, guard)
+    }
+}
+
+struct Running {
+    running: Arc<std::sync::Mutex<HashMap<String, host::Runtime>>>,
+    id: String,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.running.lock().unwrap().remove(&self.id);
+    }
+}
 
 impl Executor for WasmExecutor {
     fn execute(
@@ -80,8 +144,9 @@ impl Executor for WasmExecutor {
         events: host::EventSink,
         cancel: CancellationToken,
     ) -> BoxFuture<'static, Result<String>> {
-        let runtime = self.0.clone();
+        let (runtime, running) = self.start(&run);
         Box::pin(async move {
+            let _running = running;
             // Dropping the losing branch's future stops the guest at its next epoch yield.
             tokio::select! {
                 result = runtime.run_turn(&run.agent, &run.session_id, transcript.as_deref(), &run.prompt, events) => result.map_err(Into::into),
@@ -98,8 +163,9 @@ impl Executor for WasmExecutor {
         cancel: CancellationToken,
         context: Arc<ExecutionContext>,
     ) -> BoxFuture<'static, Result<String>> {
-        let runtime = self.0.clone();
+        let (runtime, running) = self.start(&run);
         Box::pin(async move {
+            let _running = running;
             let _session = ChildSession {
                 runtime: runtime.clone(),
                 session: run.parent_run_id.as_ref().map(|_| run.session_id.clone()),
@@ -112,7 +178,7 @@ impl Executor for WasmExecutor {
     }
 
     fn pin(&self, agent: &str) -> Option<host::version::Pin> {
-        self.0.pin(agent)
+        self.current.get().pin(agent)
     }
 }
 
@@ -120,15 +186,66 @@ impl Executor for WasmExecutor {
 pub struct Service {
     pub db: Database,
     token: Arc<String>,
-    /// The agent definitions runs may name; fixed for the daemon's lifetime.
-    agents: Arc<Vec<host::AgentInfo>>,
-    /// What each configured provider and tool can do; also fixed.
-    components: Arc<Vec<host::inspect::Capabilities>>,
-    /// Each agent definition's current version, by agent name; stored when
-    /// a schedule is approved for it.
-    versions: Arc<std::collections::BTreeMap<String, host::version::AgentVersion>>,
+    /// What the config declares; replaced as a whole when it's reloaded.
+    catalog: Arc<std::sync::RwLock<Arc<Catalog>>>,
+    /// Reloads the config, if this service was started from one.
+    reloader: Option<Arc<Reloader>>,
     /// When a client last listed notifications saying it posts them itself.
     posting: Arc<crate::notify::ClientPosting>,
+}
+
+/// The config as the API serves it, from one load of it.
+#[derive(Clone, Default)]
+struct Catalog {
+    /// The agent definitions runs may name.
+    agents: Vec<host::AgentInfo>,
+    /// What each configured provider and tool can do.
+    components: Vec<host::inspect::Capabilities>,
+    /// Each agent definition's current version, by agent name; stored when
+    /// a schedule is approved for it.
+    versions: std::collections::BTreeMap<String, host::version::AgentVersion>,
+}
+
+impl Catalog {
+    fn of(runtime: &host::Runtime) -> Self {
+        Self {
+            agents: runtime.agents(),
+            components: runtime.capabilities(),
+            versions: runtime.agent_versions(),
+        }
+    }
+}
+
+/// Loads the daemon's config again, for `POST /v1/config/reload`.
+pub struct Reloader {
+    config: String,
+    data_dir: PathBuf,
+    runtime: CurrentRuntime,
+    /// The `[notifications]` settings the daemon started with, which a
+    /// reload doesn't change.
+    notifications: (bool, Option<String>),
+    /// One reload at a time.
+    lock: tokio::sync::Mutex<()>,
+}
+
+impl Reloader {
+    pub fn new(config: &str, data_dir: &Path, runtime: CurrentRuntime) -> Self {
+        let notifications = notification_settings(&runtime.get());
+        Self {
+            config: config.to_string(),
+            data_dir: data_dir.to_path_buf(),
+            runtime,
+            notifications,
+            lock: tokio::sync::Mutex::new(()),
+        }
+    }
+}
+
+fn notification_settings(runtime: &host::Runtime) -> (bool, Option<String>) {
+    (
+        runtime.desktop_notifications(),
+        runtime.notification_sound().map(String::from),
+    )
 }
 
 #[derive(Serialize, Deserialize)]
@@ -262,8 +379,23 @@ fn default_notification_limit() -> usize {
     100
 }
 
-/// An agent whose version changed, as `approve` reports it.
-#[derive(Serialize, Deserialize)]
+/// What a config reload changed, as `POST /v1/config/reload` reports it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigReload {
+    pub at: i64,
+    /// The config file, as the daemon was started with it.
+    pub config: String,
+    /// `from` is `None` for an added agent and `to` for a removed one.
+    pub changes: Vec<VersionChange>,
+    /// The schedules it paused, as their agents changed.
+    pub paused_schedules: Vec<String>,
+    /// What the reload didn't apply.
+    pub notes: Vec<String>,
+}
+
+/// An agent whose version changed, as `approve` and config reloads report
+/// it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VersionChange {
     pub agent: String,
     pub from: Option<String>,
@@ -319,11 +451,29 @@ impl Service {
         Self {
             db,
             token: Arc::new(token),
-            agents: Arc::new(agents),
-            components: Arc::default(),
-            versions: Arc::default(),
+            catalog: Arc::new(std::sync::RwLock::new(Arc::new(Catalog {
+                agents,
+                ..Catalog::default()
+            }))),
+            reloader: None,
             posting: Arc::default(),
         }
+    }
+
+    /// The config as last loaded.
+    fn catalog(&self) -> Arc<Catalog> {
+        self.catalog.read().unwrap().clone()
+    }
+
+    fn update_catalog(&self, change: impl FnOnce(&mut Catalog)) {
+        let mut catalog = self.catalog.write().unwrap();
+        change(Arc::make_mut(&mut catalog));
+    }
+
+    /// Serve `POST /v1/config/reload` with `reloader`.
+    pub fn with_reloader(mut self, reloader: Reloader) -> Self {
+        self.reloader = Some(Arc::new(reloader));
+        self
     }
 
     /// Record clients that post notifications themselves in `posting`, for
@@ -334,29 +484,30 @@ impl Service {
     }
 
     /// Serve `components` from `/v1/components`.
-    pub fn with_components(mut self, components: Vec<host::inspect::Capabilities>) -> Self {
-        self.components = Arc::new(components);
+    pub fn with_components(self, components: Vec<host::inspect::Capabilities>) -> Self {
+        self.update_catalog(|catalog| catalog.components = components);
         self
     }
 
     /// The definitions behind `agents`' versions, to store when a schedule
     /// is approved.
     pub fn with_versions(
-        mut self,
+        self,
         versions: std::collections::BTreeMap<String, host::version::AgentVersion>,
     ) -> Self {
-        self.versions = Arc::new(versions);
+        self.update_catalog(|catalog| catalog.versions = versions);
         self
     }
 
     fn pin(&self, agent: &str) -> Option<host::version::Pin> {
-        host::version::pin(&self.agents, agent)
+        host::version::pin(&self.catalog().agents, agent)
     }
 
     /// The definitions of `pin`'s versions that this daemon has.
     fn definitions(&self, pin: &host::version::Pin) -> Vec<host::version::AgentVersion> {
+        let catalog = self.catalog();
         pin.iter()
-            .filter_map(|(agent, id)| self.versions.get(agent).filter(|v| &v.id == id))
+            .filter_map(|(agent, id)| catalog.versions.get(agent).filter(|v| &v.id == id))
             .cloned()
             .collect()
     }
@@ -375,6 +526,7 @@ impl Service {
             .route("/v1/agents", get(list_agents))
             .route("/v1/agent-versions/{id}", get(agent_version))
             .route("/v1/components", get(list_components))
+            .route("/v1/config/reload", post(reload_config))
             .route("/v1/sessions", get(list_sessions).post(create_session))
             .route("/v1/sessions/{id}/audit", get(session_audit))
             .route("/v1/runs", get(list_runs).post(submit))
@@ -444,7 +596,7 @@ async fn authenticate(
 }
 
 async fn list_agents(State(s): State<Service>) -> Json<Vec<host::AgentInfo>> {
-    Json(s.agents.to_vec())
+    Json(s.catalog().agents.clone())
 }
 
 /// What runs of an agent version were allowed, under the same token as
@@ -461,7 +613,7 @@ async fn agent_version(
 }
 
 async fn list_components(State(s): State<Service>) -> Json<Vec<host::inspect::Capabilities>> {
-    Json(s.components.to_vec())
+    Json(s.catalog().components.clone())
 }
 
 async fn list_sessions(
@@ -476,7 +628,12 @@ async fn create_session(
     State(s): State<Service>,
     Json(input): Json<CreateSession>,
 ) -> Result<impl IntoResponse, ApiError> {
-    if !s.agents.iter().any(|known| known.name == input.agent) {
+    if !s
+        .catalog()
+        .agents
+        .iter()
+        .any(|known| known.name == input.agent)
+    {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
             format!("unknown agent '{}'", input.agent),
@@ -522,7 +679,7 @@ async fn submit(
         .agent
         .or(owner)
         .unwrap_or_else(|| host::DEFAULT_AGENT.to_string());
-    if !s.agents.iter().any(|known| known.name == agent) {
+    if !s.catalog().agents.iter().any(|known| known.name == agent) {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
             format!("unknown agent '{agent}'"),
@@ -791,17 +948,7 @@ async fn approve_schedule(
             .await
             .map_err(internal)?;
         let fields = match (&definitions[0], &definitions[1]) {
-            (Some(Value::Object(old)), Some(Value::Object(new))) => {
-                let mut fields: Vec<String> = old
-                    .keys()
-                    .chain(new.keys())
-                    .filter(|key| old.get(*key) != new.get(*key))
-                    .cloned()
-                    .collect();
-                fields.sort();
-                fields.dedup();
-                Some(fields)
-            }
+            (Some(old), Some(new)) => changed_fields(old, new),
             _ => None,
         };
         changes.push(VersionChange {
@@ -815,6 +962,106 @@ async fn approve_schedule(
         schedule: s.with_changes(schedule),
         changes,
     }))
+}
+
+/// The top-level fields that differ between two agent definitions'
+/// snapshots, sorted; `None` unless both are objects.
+fn changed_fields(old: &Value, new: &Value) -> Option<Vec<String>> {
+    let (Value::Object(old), Value::Object(new)) = (old, new) else {
+        return None;
+    };
+    let mut fields: Vec<String> = old
+        .keys()
+        .chain(new.keys())
+        .filter(|key| old.get(*key) != new.get(*key))
+        .cloned()
+        .collect();
+    fields.sort();
+    fields.dedup();
+    Some(fields)
+}
+
+/// Loads the config again and, if it loads as the daemon's would at
+/// startup, starts new runs on it. Runs already going keep the one they
+/// started with. Its new agent versions are stored before anything uses
+/// them, so each run's audit trail names one that can be read.
+async fn reload_config(State(s): State<Service>) -> Result<Json<ConfigReload>, ApiError> {
+    let reloader = s.reloader.clone().ok_or_else(|| {
+        ApiError(
+            StatusCode::NOT_FOUND,
+            "this service has no config to reload".into(),
+        )
+    })?;
+    let _one = reloader.lock.lock().await;
+    let refused = |error: anyhow::Error| {
+        ApiError(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "{}: {error:#}; still running the config as it was",
+                reloader.config
+            ),
+        )
+    };
+    let runtime = host::Runtime::new(&reloader.config)
+        .await
+        .map_err(|e| refused(e.into()))?;
+    runtime
+        .check_dirs_exclude(&reloader.data_dir)
+        .map_err(|e| refused(e.into()))?;
+
+    let old = s.catalog();
+    let new = Catalog::of(&runtime);
+    let mut changes = Vec::new();
+    let names: std::collections::BTreeSet<_> =
+        old.versions.keys().chain(new.versions.keys()).collect();
+    for agent in names {
+        let (from, to) = (old.versions.get(agent), new.versions.get(agent));
+        if from.map(|v| &v.id) == to.map(|v| &v.id) {
+            continue;
+        }
+        changes.push(VersionChange {
+            agent: agent.clone(),
+            from: from.map(|v| v.id.clone()),
+            to: to.map(|v| v.id.clone()),
+            fields: match (from, to) {
+                (Some(from), Some(to)) => changed_fields(&from.definition, &to.definition),
+                _ => None,
+            },
+        });
+    }
+    let mut notes = Vec::new();
+    if notification_settings(&runtime) != reloader.notifications {
+        notes.push("[notifications] changed; restart the daemon to apply that".to_string());
+    }
+    // As at startup, so `schedules list` shows them before they're due.
+    let agents = new.agents.clone();
+    let paused = s
+        .db
+        .blocking(move |db| db.pause_changed_schedules(&|agent| host::version::pin(&agents, agent)))
+        .await
+        .map_err(internal)?;
+    let paused: Vec<String> = paused.into_iter().map(|schedule| schedule.id).collect();
+    // So each can be read, as at startup; runs record the one they use.
+    let versions: Vec<_> = new.versions.values().cloned().collect();
+    s.db.blocking(move |db| db.store_agent_versions(&versions))
+        .await
+        .map_err(internal)?;
+    // The runtime first, so an agent the API accepts can always run.
+    reloader.runtime.set(runtime);
+    *s.catalog.write().unwrap() = Arc::new(new);
+    let reload = ConfigReload {
+        at: crate::db::now(),
+        config: reloader.config.clone(),
+        changes,
+        paused_schedules: paused,
+        notes,
+    };
+    tracing::info!(
+        changes = ?reload.changes.iter().map(|c| &c.agent).collect::<Vec<_>>(),
+        paused = ?reload.paused_schedules,
+        "config reloaded"
+    );
+    Ok(Json(reload))
 }
 
 /// Changes when a schedule's runs notify the user.
@@ -1298,15 +1545,17 @@ pub async fn serve(config: &str, data_dir: &Path, concurrency: usize) -> Result<
     };
     instance.publish(&info)?;
     let posting = Arc::new(crate::notify::ClientPosting::default());
+    let current = CurrentRuntime::new(runtime.clone());
     let service = Service::new(db.clone(), token, runtime.agents())
         .with_components(runtime.capabilities())
         .with_versions(runtime.agent_versions())
+        .with_reloader(Reloader::new(config, data_dir, current.clone()))
         .with_posting(posting.clone());
     let shutdown = CancellationToken::new();
     let worker_stop = shutdown.clone();
     let http_stop = shutdown.clone();
     let desktop = desktop(&runtime);
-    let executor: Arc<dyn Executor> = Arc::new(WasmExecutor(runtime));
+    let executor: Arc<dyn Executor> = Arc::new(WasmExecutor::with_current(current));
     let scheduler = tokio::spawn(crate::schedule::scheduler(
         db.clone(),
         executor.clone(),
@@ -1346,4 +1595,58 @@ async fn stop_signal() -> Result<()> {
     #[cfg(not(unix))]
     tokio::signal::ctrl_c().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A runtime with `agents` (each an `[agents.NAME]`) on the fixtures.
+    async fn runtime(dir: &Path, agents: &[&str]) -> host::Runtime {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wasm32-wasip2/debug");
+        let mut text = format!(
+            "[providers.fixture]\npath = {:?}\nmodel = \"fixture\"\n",
+            target.join("test_provider.wasm")
+        );
+        for agent in agents {
+            text += &format!("[agents.{agent}]\nprovider = \"fixture\"\n");
+        }
+        let config = dir.join(format!("{}.toml", agents.join("-")));
+        std::fs::write(&config, text).unwrap();
+        host::Runtime::new(config.to_str().unwrap()).await.unwrap()
+    }
+
+    fn run(id: &str, parent: Option<&str>) -> Run {
+        serde_json::from_value(json!({
+            "id": id, "session_id": "s", "agent": "default", "prompt": "",
+            "status": "running", "created_at": 0, "deadline_secs": 1,
+            "cancel_requested": false, "error": null, "parent_run_id": parent,
+        }))
+        .unwrap()
+    }
+
+    fn names(runtime: &host::Runtime) -> Vec<String> {
+        runtime.agents().into_iter().map(|a| a.name).collect()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires WASM fixture build"]
+    async fn delegated_runs_keep_their_parents_runtime_across_a_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let executor = WasmExecutor::new(runtime(dir.path(), &["default", "old"]).await);
+        let (_, parent) = executor.start(&run("parent", None));
+        executor
+            .current
+            .set(runtime(dir.path(), &["default", "new"]).await);
+
+        let (child, _child) = executor.start(&run("child", Some("parent")));
+        assert_eq!(names(&child), ["default", "old"]);
+        let (other, _other) = executor.start(&run("other", None));
+        assert_eq!(names(&other), ["default", "new"]);
+        assert_eq!(executor.pin("old"), None);
+
+        // Once the parent ends, nothing holds on to the old runtime for it.
+        drop(parent);
+        assert!(!executor.running.lock().unwrap().contains_key("parent"));
+    }
 }

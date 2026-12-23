@@ -242,8 +242,9 @@ async fn tick(send: mpsc::UnboundedSender<Msg>) {
     }
 }
 
-/// Lists the sessions, the notifications and the selected session's runs
-/// every `POLL`, and straight away when the selection changes.
+/// Lists the sessions, the notifications, the agents and the selected
+/// session's runs every `POLL`, and straight away when the selection
+/// changes. The agents change when the daemon reloads its config.
 async fn poll(
     client: Arc<Client>,
     mut selection: watch::Receiver<Option<String>>,
@@ -257,6 +258,10 @@ async fn poll(
         };
         msgs.push(match client.notifications(false, true).await {
             Ok(notifications) => Msg::Notifications(notifications),
+            Err(error) => Msg::Error(format!("{error:#}")),
+        });
+        msgs.push(match client.agents().await {
+            Ok(agents) => Msg::Agents(agents),
             Err(error) => Msg::Error(format!("{error:#}")),
         });
         if let Some(session) = session {

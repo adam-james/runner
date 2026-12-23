@@ -50,6 +50,9 @@ pub enum Msg {
     },
     /// The newest notifications, read or not.
     Notifications(Vec<Notification>),
+    /// The agent definitions the daemon has now, which a config reload
+    /// changes.
+    Agents(Vec<host::AgentInfo>),
     /// The run an opened notification is about.
     Opened(Run),
     Notice(String),
@@ -356,6 +359,7 @@ impl App {
                 self.status = Some((true, error));
             }
             Msg::Notifications(notifications) => return self.notifications(notifications),
+            Msg::Agents(agents) => self.agents_listed(agents),
             Msg::Opened(run) => return self.open_run(run),
             Msg::Notice(text) => self.status = Some((false, text)),
             Msg::Error(text) => self.status = Some((true, text)),
@@ -588,6 +592,19 @@ impl App {
         if !highlighted {
             self.session_cursor = self.sessions.first().map(|s| s.id.clone());
         }
+    }
+
+    /// Takes the daemon's agents as they are now, keeping the picker on the
+    /// agent it highlighted, if that's still there.
+    fn agents_listed(&mut self, agents: Vec<host::AgentInfo>) {
+        if let Some(Popup::Agents(index)) = &mut self.popup {
+            let highlighted = self.agents.get(*index).map(|agent| &agent.name);
+            *index = agents
+                .iter()
+                .position(|agent| Some(&agent.name) == highlighted)
+                .unwrap_or_else(|| (*index).min(agents.len().saturating_sub(1)));
+        }
+        self.agents = agents;
     }
 
     fn open_agents(&mut self) {
@@ -1326,5 +1343,28 @@ mod tests {
         assert_eq!(app.focus, Focus::Conversation);
         app.update(press(KeyCode::Char('b')));
         assert!(app.sidebar);
+    }
+
+    #[test]
+    fn a_reload_updates_the_agent_picker_and_keeps_its_highlight() {
+        let mut app = App::new(
+            vec![agent("default"), agent("b"), agent("c")],
+            "default".into(),
+            None,
+        );
+        assert!(!app.agents.iter().any(|a| a.name == "added"));
+        app.update(Msg::Agents(vec![
+            agent("added"),
+            agent("b"),
+            agent("c"),
+            agent("default"),
+        ]));
+        assert_eq!(app.agents.len(), 4);
+        app.popup = Some(Popup::Agents(3));
+        app.update(Msg::Agents(vec![agent("default"), agent("b"), agent("c")]));
+        assert_eq!(app.popup, Some(Popup::Agents(0)), "still on default");
+        app.popup = Some(Popup::Agents(2));
+        app.update(Msg::Agents(vec![agent("added"), agent("default")]));
+        assert_eq!(app.popup, Some(Popup::Agents(1)), "c is gone");
     }
 }

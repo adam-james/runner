@@ -103,6 +103,11 @@ impl Client {
         self.json(Method::GET, "/v1/components", None).await
     }
 
+    /// Loads the daemon's config again; new runs use it if it loads.
+    pub async fn reload_config(&self) -> Result<crate::service::ConfigReload> {
+        self.json(Method::POST, "/v1/config/reload", None).await
+    }
+
     pub async fn sessions(&self) -> Result<Vec<Session>> {
         self.json(Method::GET, "/v1/sessions", None).await
     }

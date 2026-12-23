@@ -88,6 +88,11 @@ enum Command {
         #[command(subcommand)]
         command: Agents,
     },
+    /// The daemon's config: load it again without a restart.
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
+    },
     /// Prompts that run later, each pinned to the agent versions it was
     /// approved for. A schedule whose agent changes pauses until approved.
     Schedules {
@@ -145,8 +150,8 @@ enum Tools {
     },
     /// Download a tool component, show what the manifest inside it asks to
     /// be allowed, and add it to the config as `[tools.NAME]` with what you
-    /// approve, pinned by its SHA-256. No daemon needed; restart it to load
-    /// the tool, and add it to an agent's `tools` to use it.
+    /// approve, pinned by its SHA-256. No daemon needed; add it to an agent's
+    /// `tools` to use it, and `config reload` loads it.
     Add {
         /// The tool's name in the config, and what the model calls it.
         name: String,
@@ -197,8 +202,8 @@ enum Agents {
     Version { id: String },
     /// Add an agent definition to the config as `[agents.NAME]`, after
     /// showing everything it could reach, from the config and the
-    /// components it names, and asking. No daemon needed; restart it to
-    /// load the agent.
+    /// components it names, and asking. No daemon needed; `config reload`
+    /// loads the agent.
     Add {
         name: String,
         /// A `[providers.NAME]` key.
@@ -236,6 +241,18 @@ enum Agents {
         /// Add it without asking.
         #[arg(long)]
         yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ConfigCommand {
+    /// Load the config the daemon started with again, checked as at
+    /// startup. If it loads, new runs use it; runs already going, and the
+    /// runs they delegate to, finish on the one they started with. If it
+    /// doesn't, nothing changes.
+    Reload {
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -599,6 +616,22 @@ async fn main() -> Result<()> {
             ),
             Agents::Add { .. } => unreachable!(),
         },
+        Command::Config { command } => match command {
+            ConfigCommand::Reload { json } => {
+                let reload = client.reload_config().await?;
+                if json {
+                    print(&reload)?
+                } else {
+                    print!("{}", render_reload(&reload));
+                    if !reload.changes.is_empty() {
+                        println!(
+                            "New runs use it; runs already going finish on the config they \
+                             started with."
+                        );
+                    }
+                }
+            }
+        },
         Command::Schedules { command } => schedules(&client, command).await?,
         Command::Notifications { command } => match command {
             Notifications::List { all, json } => {
@@ -699,6 +732,52 @@ async fn schedules(client: &Client, command: Schedules) -> Result<()> {
         Schedules::Notify { id, level } => print(&client.set_schedule_notify(&id, &level).await?)?,
     }
     Ok(())
+}
+
+/// A reload and the agents it changed, a line each.
+fn render_reload(reload: &runner::service::ConfigReload) -> String {
+    let at = chrono::DateTime::from_timestamp_millis(reload.at)
+        .map(|at| {
+            at.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_default();
+    let mut out = format!("Reloaded {} at {at}\n", reload.config);
+    if reload.changes.is_empty() {
+        out += "  no agent changed\n";
+    }
+    let short = |id: &str| {
+        let hex = id.strip_prefix("sha256:").unwrap_or(id);
+        hex[..hex.len().min(12)].to_string()
+    };
+    for change in &reload.changes {
+        out += &match (&change.from, &change.to) {
+            (None, Some(to)) => format!("  added    {} ({})\n", change.agent, short(to)),
+            (Some(from), None) => format!("  removed  {} ({})\n", change.agent, short(from)),
+            (Some(from), Some(to)) => format!(
+                "  changed  {}: {} ({} -> {})\n",
+                change.agent,
+                change
+                    .fields
+                    .as_ref()
+                    .map_or("definition".into(), |f| f.join(", ")),
+                short(from),
+                short(to),
+            ),
+            (None, None) => continue,
+        };
+    }
+    if !reload.paused_schedules.is_empty() {
+        out += &format!(
+            "  paused   schedules {}, until `runner schedules approve`\n",
+            reload.paused_schedules.join(", ")
+        );
+    }
+    for note in &reload.notes {
+        out += &format!("  note: {note}\n");
+    }
+    out
 }
 
 fn print(value: &impl serde::Serialize) -> Result<()> {

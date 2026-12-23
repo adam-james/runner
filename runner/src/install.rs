@@ -1,7 +1,7 @@
 //! `runner tools add`: download a tool component, show what the manifest
 //! inside it asks for, and add it to the config with what was approved.
 //! `runner tools pack` puts the manifest there. Both work without the
-//! daemon, which loads the tool when it restarts.
+//! daemon, which loads the tool on `runner config reload`.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, IsTerminal, Write};
@@ -104,8 +104,8 @@ pub async fn add(add: Add) -> Result<()> {
     store(&path, &digest, &bytes)?;
     std::fs::write(&add.config, text).with_context(|| format!("writing config {config}"))?;
     println!(
-        "Added [tools.{}] to {config}. Add it to an agent's `tools` to use it, then restart the \
-         daemon.",
+        "Added [tools.{}] to {config}. Add it to an agent's `tools` to use it, then load it with \
+         `runner config reload`.",
         add.name,
     );
     let env: std::collections::BTreeSet<_> = approved.iter().flat_map(env_of).collect();

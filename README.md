@@ -75,7 +75,7 @@ ollama pull qwen3:8b
 `runner.toml` includes a `local` agent; after starting the runner daemon, use
 `runner chat --agent local`. Choose a model that supports tools when enabling
 tools on that agent. Change `providers.ollama.model` to use another downloaded
-model, then restart the daemon.
+model, then run `runner config reload`.
 
 For a minimal configuration without cloud credentials:
 
@@ -286,8 +286,9 @@ its agent's, and those of every agent it can reach by delegating, since a
 version names delegates only. If `runner.toml` or a component changes any of
 them, the schedule pauses instead of running, so an edit made for chat can't
 quietly widen what an unattended run can do. The check happens when the
-daemon starts, when the schedule falls due, and again just before its run
-starts, so a run queued before a restart can't start under the new config.
+daemon starts or [reloads its config](#reloading-the-config), when the schedule
+falls due, and again just before its run starts, so a run queued before a
+restart or reload can't start under the new config.
 `list` and `show` name the changed agents. `runner agents list` shows each
 agent's current version, and `runner agents version ID` shows what any version
 allows, old or current, so you can compare the two before approving:
@@ -721,8 +722,10 @@ In another terminal, from the same repository, start an interactive client:
 cargo run --release -p runner -- chat
 ```
 
-To use another provider or enable more tools, edit `runner.toml` and restart
-the server. Set any credentials that config references in the server's terminal.
+To use another provider or enable more tools, edit `runner.toml` and run
+`runner config reload`. Set any credentials that config references in the
+server's terminal; a new one needs a restart, since the server's environment is
+fixed when it starts.
 Add enabled tools to `[agents.default].tools` to make them available in chat.
 
 Type `exit` or `quit`, or send EOF (Ctrl-D), to end the client session.
@@ -773,7 +776,8 @@ an error with a hint to create a new session. Omitting `--agent` resumes the
 session's agent. TUI Ctrl-A starts a fresh session with the selected agent.
 This prevents one agent from inheriting another agent's tool results or sending
 its history to another provider. The lock binds the configured agent name;
-changes to that definition still take effect after a daemon restart.
+changes to that definition still take effect after a config reload or daemon
+restart.
 
 On upgrade, existing sessions lock to their most recent run's agent (submission
 order breaks timestamp ties). Older queued turns naming another agent fail
@@ -1016,7 +1020,7 @@ runner tools add forecast https://example.com/releases/v1/forecast.wasm
    (`--store DIR` to change that). Nothing is saved if you say no.
 
 The tool isn't added to any agent: put it in an agent's `tools` to use it, then
-restart the daemon.
+run `runner config reload`.
 
 The config pins the SHA-256 of the file you approved, so it can't change later
 without the daemon refusing it. That doesn't vouch for the first download: if
@@ -1099,10 +1103,45 @@ daemon would check it, so an unknown tool, provider or delegate, or a component
 that doesn't match its pinned SHA-256, is refused before anything is written.
 
 It works without the daemon and keeps your comments and layout; nothing is
-saved if you say no. `--yes` skips the question, for scripts. Restart the daemon
-to load the agent. Other flags: `--model`, `--include-date`, `--max-tokens`,
+saved if you say no. `--yes` skips the question, for scripts. `runner config
+reload` loads the agent. Other flags: `--model`, `--include-date`, `--max-tokens`,
 `--system-prompt TEXT`, `--inspect-components`, `--read-audit-trails` and
 `--config` (default `runner.toml`).
+
+### Reloading the config
+
+`runner config reload` has the daemon load the config it was started with
+again, without stopping anything:
+
+```bash
+$ runner config reload
+Reloaded runner.toml at 2026-12-23 09:14:02
+  added    notes (5f0c1a9e2b7d)
+  changed  researcher: max_model_calls, tools (91d2e0c4aa13 -> 0b7f66e1c2d9)
+  paused   schedules morning-news, until `runner schedules approve`
+New runs use it; runs already going finish on the config they started with.
+```
+
+- It's checked as at startup: every component is read, checked against its
+  pinned SHA-256 and compiled, env vars are resolved and directories checked.
+  If anything fails, the reload is refused with the reason and the daemon keeps
+  the config it had. Env vars come from the daemon's environment, which is fixed
+  when it starts, so a config that needs a new one needs a restart.
+- Runs already going, and every run they delegate to, finish on the config
+  they started with. New runs, and sessions' next turns, use the new one. A
+  session's tool and provider instances start fresh on it, as after a restart.
+- Schedules whose agent, or an agent it delegates to, changed are paused until
+  you approve them, as at startup.
+- Its new agent versions are stored before anything uses them, so every run's
+  audit trail names a version `runner agents version ID` can show, and a paused
+  schedule's `schedules show` says why. The reload itself isn't kept; the
+  daemon logs what it changed.
+- An open `runner tui` picks up the new agents within a second, in its Ctrl-A
+  picker too; no need to reopen it.
+- `[notifications]` changes need a restart; a reload says so.
+
+Nothing reloads by itself, so a half-saved edit never goes live: run it once
+the config is how you want it.
 
 ## Verify the sandboxing
 
