@@ -1,0 +1,4 @@
+# What this tool asks for when someone installs it with `runner tools add`.
+# Reads files and lists directories under dir only, which it sees as `/`.
+# Read-only, so the directory must exist: mkdir -p ~/.runner/files
+dir = "${HOME}/.runner/files"

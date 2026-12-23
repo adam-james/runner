@@ -1,0 +1,8 @@
+# What this tool asks for when someone installs it with `runner tools add`.
+allowed_hosts = ["api.tavily.com"]
+timeout_secs = 30
+
+# Tavily's API key, from https://tavily.com; the tool never sees it.
+[headers.authorization]
+value = "Bearer ${TAVILY_API_KEY}"
+hosts = ["api.tavily.com"]
