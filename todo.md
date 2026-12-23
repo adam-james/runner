@@ -21,7 +21,7 @@ you say yes. Every agent is still fixed and reviewed before it runs.
 - ~~load config changes without restarting the daemon, so adding an agent doesn't interrupt running work~~ done: `runner config reload`, checked as at startup (README "Reloading the config")
 - tool search: installed tools first, then a catalog file with each tool's description, permissions, URL and SHA-256
 - a builder agent with two host tools, one to search for tools and one to propose an agent; it can suggest a test prompt and a schedule too
-- release the other useful bundled tools, so there's something to find
+- ~~release the other useful bundled tools, so there's something to find~~ done: files, write-file, edit-file, search, rustdocs, hacker-news and job-boards, with weather (not python: `tools/release.sh` can't build it yet)
 
 ## 2. Use other people's tools safely
 

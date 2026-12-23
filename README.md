@@ -1068,8 +1068,23 @@ To release one of this repo's tools on GitHub, give it a
 on `main`, push a tag naming both:
 
 ```bash
+git fetch origin
 git tag weather-v0.1.0 origin/main && git push origin weather-v0.1.0
 ```
+
+Fetch first: `origin/main` is only as new as your last fetch, and a tag on an
+older commit can miss the manifest. Push tags one at a time, even when
+releasing several: GitHub starts no workflow for a push of more than three
+tags.
+
+```bash
+for t in files search; do
+  git tag "$t-v0.1.0" origin/main && git push origin "$t-v0.1.0"
+done
+```
+
+If a release fails before it's published, fix it on `main`, then delete the
+tag (`git push origin --delete TAG`), tag again and push.
 
 A workflow builds it with `tools/release.sh`, which you can run yourself first
 to check that it builds, and creates the release with the install
