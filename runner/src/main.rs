@@ -920,6 +920,10 @@ async fn components(
                             "'{name}' is a host tool that reads other runs' audit trails; \
                              it runs no component"
                         ),
+                        "search_tools" => bail!(
+                            "'{name}' is a host tool that finds tools in the config and the \
+                             catalog; it runs no component"
+                        ),
                         _ => {}
                     }
                 }

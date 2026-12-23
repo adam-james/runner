@@ -159,15 +159,26 @@ pub async fn search(query: &str, config: &Path, catalog: Option<&Path>, json: bo
         }
         Err(e) => return Err(e).with_context(|| format!("reading config {}", config.display())),
     };
-    let taken: Vec<String> = installed.iter().map(|tool| tool.name.clone()).collect();
-    let (installed, entries) = find(query, installed, entries);
     if json {
+        let (installed, entries) = find(query, installed, entries);
         let found = serde_json::json!({ "installed": installed, "catalog": entries });
         println!("{}", serde_json::to_string_pretty(&found)?);
     } else {
-        print!("{}", report(&installed, &entries, &taken));
+        print!("{}", results(query, installed, entries));
     }
     Ok(())
+}
+
+/// What `search` prints, for the default agent's `search_tools` tool:
+/// from `installed` and the built-in catalog.
+pub(crate) fn answer(query: &str, installed: Vec<Installed>) -> Result<String> {
+    Ok(results(query, installed, parse(BUILT_IN)?))
+}
+
+fn results(query: &str, installed: Vec<Installed>, entries: Vec<Entry>) -> String {
+    let taken: Vec<String> = installed.iter().map(|tool| tool.name.clone()).collect();
+    let (installed, entries) = find(query, installed, entries);
+    report(&installed, &entries, &taken)
 }
 
 /// What matches `query`, without catalog entries for a component the config

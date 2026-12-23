@@ -12,6 +12,12 @@ pub trait Delegation: Send + Sync {
         let _ = trail;
         Box::pin(async { Err("audit trails aren't available here".into()) })
     }
+    /// The tools matching `query`, as text: among `installed`, the config's
+    /// own, then in the catalog.
+    fn search_tools(&self, query: String, installed: Vec<crate::review::Installed>) -> Reply<'_> {
+        let _ = (query, installed);
+        Box::pin(async { Err("searching for tools isn't available here".into()) })
+    }
 }
 
 #[derive(serde::Deserialize)]

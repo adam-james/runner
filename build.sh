@@ -20,8 +20,8 @@ printf '\nBuild complete. Run these commands from the repository root:\n\n'
 printf '  cd %q\n' "$PWD"
 cat <<'INSTRUCTIONS'
 
-Terminal 1 — start the server (runner.toml uses OpenAI by default):
-  export OPENAI_API_KEY='your-api-key'
+Terminal 1 — start the server (runner.example.toml uses Anthropic):
+  export ANTHROPIC_API_KEY='your-api-key'
   cargo run --locked --release -p runner -- serve --config runner.toml
 
 Terminal 2 — start chat from the same repository:
@@ -30,8 +30,9 @@ Terminal 2 — start chat from the same repository:
 Type exit or press Ctrl-D to leave chat. Press Ctrl-C in Terminal 1 to stop
 the server. Restart the server after changing runner.toml.
 
-All components are built, including Python. Enable additional tools and add
-their names to [agents.default].tools in runner.toml to use them.
+In chat, describe an agent you want and the default agent helps you build it.
+All components are built, including Python. runner.full.example.toml has example
+tools and agents to copy into runner.toml.
 INSTRUCTIONS
 
 if [[ -n "${CARGO_TARGET_DIR:-}" && "$CARGO_TARGET_DIR" != target ]]; then

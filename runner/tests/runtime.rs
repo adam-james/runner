@@ -383,6 +383,80 @@ async fn inspect_component_reads_configured_components_without_secrets() {
 
 #[tokio::test]
 #[ignore = "requires WASM fixture build"]
+async fn search_tools_finds_configured_and_catalog_tools_without_secrets() {
+    let fixture = Fixture::new();
+    let config = std::fs::read_to_string(&fixture.config).unwrap();
+    let config = config.replace("[agents.default]", "[agents.default]\nsearch_tools = true");
+    std::fs::write(&fixture.config, config).unwrap();
+    let db = Database::open(&fixture.dir.path().join("state.sqlite3")).unwrap();
+    let stop = CancellationToken::new();
+    let runtime = fixture.runtime().await.host;
+    let task = tokio::spawn(worker(
+        db.clone(),
+        Arc::new(WasmExecutor::new(runtime)),
+        1,
+        stop.clone(),
+    ));
+    let run = async |agent: &str, input: &str| {
+        let prompt = format!("named-tool:search_tools:{input}");
+        let run = db.submit(None, agent.into(), prompt, 30).unwrap();
+        wait(&db, &run.id, "completed").await;
+        let events: Vec<_> = db.events(&run.id, 0).unwrap();
+        let finished = events
+            .iter()
+            .find(|event| event.data["kind"] == "tool_finished")
+            .unwrap()
+            .data
+            .clone();
+        let text: String = events
+            .iter()
+            .filter(|event| event.data["kind"] == "text")
+            .map(|event| event.data["text"].as_str().unwrap())
+            .collect();
+        (run.id, finished, text)
+    };
+
+    // The configured tool, with its own description and what it may reach.
+    let (id, finished, text) = run("default", r#"{"query":"runtime fixture"}"#).await;
+    assert_eq!(finished["ok"], true, "{finished}");
+    assert!(text.starts_with("In the config:\n\nfixture\n"), "{text}");
+    assert!(
+        text.contains("\"runtime fixture\" (its own words)"),
+        "{text}"
+    );
+    let reads = format!("reads {}", fixture.dir.path().join("tools").display());
+    assert!(text.contains(&reads), "{text}");
+    let call = db
+        .audit(&id)
+        .unwrap()
+        .into_iter()
+        .find(|record| record.data["action"] == "tool.call")
+        .unwrap()
+        .data;
+    assert_eq!(call["component"]["kind"], "host");
+    assert_eq!(call["component"]["name"], "search_tools");
+
+    // The built-in catalog. Providers aren't tools, so they aren't listed.
+    let (_, _, text) = run("default", r#"{"query":""}"#).await;
+    assert!(text.contains("\nfixture\n"), "{text}");
+    assert!(
+        text.contains("Install: runner tools add weather https://"),
+        "{text}"
+    );
+    assert!(!text.contains("fixture.invalid"), "{text}");
+    assert!(!text.contains("host-only-fixture-key"), "{text}");
+
+    // Only a query, and only for agents granted the tool.
+    let (_, finished, _) = run("default", r#"{"query":"","catalog":"/etc/passwd"}"#).await;
+    assert_eq!(finished["error"], "invalid search_tools arguments");
+    let (_, finished, _) = run("notools", r#"{"query":"weather"}"#).await;
+    assert_eq!(finished["error"], "no such tool: search_tools");
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires WASM fixture build"]
 async fn audit_trail_reads_other_runs_but_never_its_own() {
     let fixture = Fixture::new();
     let db = Database::open(&fixture.dir.path().join("state.sqlite3")).unwrap();

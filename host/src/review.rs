@@ -104,7 +104,8 @@ pub async fn agent(text: &str, agent: &str) -> Result<String> {
     );
     if reached
         .iter()
-        .any(|name| agents[name].inspect_components || agents[name].read_audit_trails)
+        .map(|name| &agents[name])
+        .any(|agent| agent.inspect_components || agent.read_audit_trails || agent.search_tools)
     {
         out += "  Host:    reads data the host keeps; see host tools above\n";
     }
@@ -225,6 +226,12 @@ fn describe(name: &str, definition: &AgentDefinition, components: &Components) -
         host.push(format!(
             "{}: reads other runs' and sessions' audit records",
             crate::trails::TOOL
+        ));
+    }
+    if definition.search_tools {
+        host.push(format!(
+            "{}: reads what every configured tool does and may reach, and the tool catalog",
+            crate::search::TOOL
         ));
     }
     let host = if host.is_empty() {

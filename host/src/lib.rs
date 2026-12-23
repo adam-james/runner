@@ -6,6 +6,7 @@ pub mod inspect;
 pub mod install;
 mod linking;
 pub mod review;
+mod search;
 pub mod trails;
 mod transcript;
 pub mod version;
@@ -123,6 +124,11 @@ struct AgentConfig {
     /// sessions' audit records (never its own run's). Needs the service.
     #[serde(default)]
     read_audit_trails: bool,
+    /// Grants the host's `search_tools` tool, which finds tools in the
+    /// config and the catalog. Only the default agent, which helps build
+    /// others, may have it. Needs the service.
+    #[serde(default)]
+    search_tools: bool,
     /// The system prompt sent with each model request; without one,
     /// `DEFAULT_SYSTEM_PROMPT`.
     system_prompt: Option<String>,
@@ -146,6 +152,7 @@ struct AgentDefinition {
     delegates: Vec<String>,
     inspect_components: bool,
     read_audit_trails: bool,
+    search_tools: bool,
     system_prompt: Option<String>,
     include_date: bool,
     max_tokens: u32,
@@ -169,6 +176,9 @@ impl AgentDefinition {
         }
         if self.read_audit_trails {
             tools.push(trails::TOOL);
+        }
+        if self.search_tools {
+            tools.push(search::TOOL);
         }
         tools.sort();
         tools
@@ -218,7 +228,7 @@ fn resolve_agents(config: &RunnerConfig) -> Result<BTreeMap<String, AgentDefinit
         validate_table_key("tool", name)?;
         if matches!(
             name.as_str(),
-            "delegate" | "wait" | wat::TOOL | trails::TOOL
+            "delegate" | "wait" | wat::TOOL | trails::TOOL | search::TOOL
         ) {
             bail!("tool name '{name}' is reserved for a host tool");
         }
@@ -236,6 +246,9 @@ fn resolve_agents(config: &RunnerConfig) -> Result<BTreeMap<String, AgentDefinit
             if !config.agents.contains_key(target) {
                 bail!("agent '{name}': no delegation target named '{target}'");
             }
+        }
+        if agent.search_tools && name != DEFAULT_AGENT {
+            bail!("agent '{name}': only [agents.{DEFAULT_AGENT}] can have `search_tools`");
         }
         if agent.max_tokens == Some(0) || agent.max_model_calls == Some(0) {
             bail!("agent '{name}': `max_tokens` and `max_model_calls` must be at least 1");
@@ -285,6 +298,7 @@ fn resolve_agents(config: &RunnerConfig) -> Result<BTreeMap<String, AgentDefinit
                 delegates: agent.delegates.clone(),
                 inspect_components: agent.inspect_components,
                 read_audit_trails: agent.read_audit_trails,
+                search_tools: agent.search_tools,
                 system_prompt: agent.system_prompt.clone(),
                 include_date: agent.include_date,
                 max_tokens: agent.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
@@ -1015,6 +1029,8 @@ struct SessionComponents {
     inspector: Option<Arc<RunnerConfig>>,
     /// Whether the definition has `read_audit_trails`.
     audit_trails: bool,
+    /// Set for definitions with `search_tools`.
+    searcher: Option<search::Loaded>,
 }
 
 fn sort_tool_definitions(definitions: &mut [ToolDefinition]) {
@@ -1175,7 +1191,13 @@ impl SessionComponents {
             .then_some(self.inspector.clone())
             .flatten();
         let audit_trails = name == trails::TOOL && self.audit_trails;
-        let host_tool = matches!(name, "delegate" | "wait") || inspector.is_some() || audit_trails;
+        let searcher = (name == search::TOOL)
+            .then(|| self.searcher.clone())
+            .flatten();
+        let host_tool = matches!(name, "delegate" | "wait")
+            || inspector.is_some()
+            || audit_trails
+            || searcher.is_some();
         let component = match self.tools.get(name) {
             Some(tool) => tool.audit.id.clone(),
             None => Arc::new(audit::ComponentId {
@@ -1191,12 +1213,16 @@ impl SessionComponents {
             };
             ticket.field("input_bytes", input.len());
             let (result, decision, outcome) = if host_tool {
-                let result = match inspector {
-                    Some(config) => wat::call(config, input).await.map(cap_tool_output),
-                    None if audit_trails => {
-                        trails::call(delegation, input).await.map(cap_tool_output)
-                    }
-                    None => delegation::call(delegation, targets, name, input).await,
+                let result = if let Some(config) = inspector {
+                    wat::call(config, input).await.map(cap_tool_output)
+                } else if audit_trails {
+                    trails::call(delegation, input).await.map(cap_tool_output)
+                } else if let Some(loaded) = searcher {
+                    search::call(delegation, &loaded, input)
+                        .await
+                        .map(cap_tool_output)
+                } else {
+                    delegation::call(delegation, targets, name, input).await
                 };
                 let outcome = if result.is_ok() { "ok" } else { "error" };
                 (result, audit::Decision::Allowed, outcome)
@@ -1724,6 +1750,16 @@ impl Runtime {
         if definition.read_audit_trails {
             definitions.extend(trails::definitions());
         }
+        // Not the whole runtime, which keeps this session.
+        let searcher = definition.search_tools.then(|| search::Loaded {
+            engine: self.engine.clone(),
+            components: self.components.clone(),
+            capabilities: self.capabilities.clone(),
+            digests: self.digests.clone(),
+        });
+        if searcher.is_some() {
+            definitions.extend(search::definitions());
+        }
         sort_tool_definitions(&mut definitions);
         Ok(SessionComponents {
             provider,
@@ -1732,6 +1768,7 @@ impl Runtime {
             audit,
             inspector,
             audit_trails: definition.read_audit_trails,
+            searcher,
         })
     }
 }
@@ -2394,9 +2431,28 @@ mod tests {
             )
             .is_err()
         );
-        for name in ["delegate", "wait", "inspect_component", "audit_trail"] {
+        for name in [
+            "delegate",
+            "wait",
+            "inspect_component",
+            "audit_trail",
+            "search_tools",
+        ] {
             assert!(agents("[agents.default]\nprovider = \"main\"", &[name, "docs"]).is_err());
         }
+    }
+
+    #[test]
+    fn only_the_default_agent_can_search_for_tools() {
+        let default = "[agents.default]\nprovider = \"main\"\nsearch_tools = true\n";
+        let definitions = agents(default, &["files", "docs"]).unwrap();
+        assert_eq!(definitions["default"].host_tools(), ["search_tools"]);
+        let other = format!("{default}[agents.other]\nprovider = \"main\"\nsearch_tools = true");
+        let error = agents(&other, &["files", "docs"]).err().unwrap();
+        assert!(
+            error.to_string().contains("only [agents.default]"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -2570,9 +2626,9 @@ mod tests {
     }
 
     #[test]
-    fn example_config_has_valid_named_tools_and_agents() {
+    fn full_example_config_has_valid_named_tools_and_agents() {
         let config: RunnerConfig =
-            toml::from_str(include_str!("../../runner.example.toml")).unwrap();
+            toml::from_str(include_str!("../../runner.full.example.toml")).unwrap();
         let agents = resolve_agents(&config).unwrap();
         assert_eq!(agents["researcher"].provider_name, "openai");
         assert_eq!(agents["researcher"].model(), "gpt-5-mini");
@@ -2601,6 +2657,7 @@ mod tests {
         assert!(agents["security_auditor"].inspect_components);
         assert!(agents["security_auditor"].tools.is_empty());
         assert!(!agents["default"].inspect_components);
+        assert_eq!(agents["default"].host_tools(), ["search_tools"]);
         assert!(agents["run_auditor"].read_audit_trails);
         assert!(agents["run_auditor"].inspect_components);
         assert!(agents["run_auditor"].tools.is_empty());
@@ -2626,6 +2683,22 @@ mod tests {
                 .as_deref()
                 .is_some_and(|prompt| prompt.starts_with("You are a research assistant."))
         );
+    }
+
+    #[test]
+    fn base_example_config_has_only_the_builder() {
+        let base: RunnerConfig = toml::from_str(include_str!("../../runner.example.toml")).unwrap();
+        let full: RunnerConfig =
+            toml::from_str(include_str!("../../runner.full.example.toml")).unwrap();
+        assert_eq!(base.providers.keys().collect::<Vec<_>>(), ["anthropic"]);
+        assert!(base.tools.is_empty());
+        assert_eq!(base.agents.keys().collect::<Vec<_>>(), ["default"]);
+        let agents = resolve_agents(&base).unwrap();
+        assert_eq!(agents["default"].host_tools(), ["search_tools"]);
+        // The same builder in both.
+        let prompt = &base.agents["default"].system_prompt;
+        assert!(prompt.is_some());
+        assert_eq!(prompt, &full.agents["default"].system_prompt);
     }
 
     #[test]

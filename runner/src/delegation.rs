@@ -1,7 +1,9 @@
-//! A run's supervised delegation, audit-trail reads and execution lease.
+//! A run's supervised delegation, audit-trail reads, tool searches and
+//! execution lease.
 use crate::audit;
 use crate::db::{Database, Run};
 use host::delegation::{Delegation, Reply};
+use host::review::Installed;
 use host::trails::Trail;
 use std::sync::Arc;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
@@ -167,6 +169,16 @@ impl Delegation for ExecutionContext {
                 })??;
             tracing::info!("read an audit trail for review");
             Ok(review)
+        })
+    }
+
+    /// Always the built-in catalog, never a file the agent names.
+    fn search_tools(&self, query: String, installed: Vec<Installed>) -> Reply<'_> {
+        Box::pin(async move {
+            crate::catalog::answer(&query, installed).map_err(|error| {
+                tracing::warn!(%error, "could not search for tools");
+                "could not read the tool catalog".to_string()
+            })
         })
     }
 }

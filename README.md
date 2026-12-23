@@ -71,8 +71,9 @@ ollama serve
 ollama pull qwen3:8b
 ```
 
-`./build.sh` builds the Ollama component with the other providers. The sample
-`runner.toml` includes a `local` agent; after starting the runner daemon, use
+`./build.sh` builds the Ollama component with the other providers.
+`runner.full.example.toml` includes a `local` agent; with it as your
+`runner.toml` and the runner daemon started, use
 `runner chat --agent local`. Choose a model that supports tools when enabling
 tools on that agent. Change `providers.ollama.model` to use another downloaded
 model, then run `runner config reload`.
@@ -613,6 +614,17 @@ doesn't exist, or copy it yourself:
 cp runner.example.toml runner.toml
 ```
 
+There are two examples:
+
+- `runner.example.toml` is the base: only the default agent, which helps you
+  build others, and the Anthropic provider it runs on. It needs
+  `ANTHROPIC_API_KEY`.
+- `runner.full.example.toml` has worked examples of every provider, most bundled
+  tools and many agents, to copy from or use whole. It needs `OPENAI_API_KEY`,
+  `ANTHROPIC_API_KEY` and `TAVILY_API_KEY`, and says which directories to make.
+
+Tables look like this:
+
 ```toml
 [providers.anthropic]
 path = "target/wasm32-wasip2/release/anthropic.wasm"
@@ -665,8 +677,8 @@ in its own time zone, and saves it with the turn, so a session resumed days
 later shows the model when each turn was. It's part of the agent's version, so
 turning it on pauses schedules pinned to that agent until you approve them.
 
-The example config also defines two agents you can try after restarting the
-server:
+`runner.full.example.toml` also defines agents you can copy into `runner.toml`,
+with the tools they use, such as these two:
 
 ```bash
 runner chat --agent reader       # read_file only, using the default model
@@ -709,10 +721,11 @@ The script prints the server and chat commands when the build finishes. It
 builds everything without running tests or starting the server. Install the
 `wasm32-wasip2` target first (see [Setup](#setup)).
 
-In one terminal, start the server using the default OpenAI config:
+In one terminal, start the server using the base config, which needs only an
+Anthropic key:
 
 ```bash
-export OPENAI_API_KEY='your-api-key'
+export ANTHROPIC_API_KEY='your-api-key'
 cargo run --release -p runner -- serve --config runner.toml
 ```
 
@@ -913,7 +926,7 @@ outside it.
 An agent can keep notes that later sessions read back. Give it a directory of
 its own, a `read_file` and an `edit_file` tool for it, and a system prompt that
 says what to save and when to read it. The `job_search` agent in
-`runner.example.toml` does this to remember your preferences and which jobs
+`runner.full.example.toml` does this to remember your preferences and which jobs
 you've applied to or rejected.
 
 It has no `write_file`, so it can't replace a whole file in one call. It
@@ -927,7 +940,7 @@ wary of giving memory to an agent that runs unattended.
 
 ## AI news
 
-The `ai_news` agent in `runner.example.toml` writes a summary of the day's AI
+The `ai_news` agent in `runner.full.example.toml` writes a summary of the day's AI
 news, on developer tools and on business and policy, with a link for every
 story:
 
@@ -1013,6 +1026,18 @@ The catalog, `tools/catalog.toml`, has this repo's released tools and is built
 into `runner`; `--catalog PATH` searches another file instead. It's only a
 hint: `tools add` checks the download against the SHA-256, reads what the tool
 asks for from the file itself, and asks you.
+
+With `search_tools = true`, the default agent gets a host `search_tools` tool
+that returns the same results for a query, so it can suggest what a new agent
+would need. No other agent can have it: the daemon refuses a config that says so.
+The example configs' default agent uses it to help you build agents: describe
+one in `runner chat`, and it picks the tools, writes the prompt and gives you
+the `runner tools add` and `runner agents add` commands to review and run.
+
+It searches the tools the daemon has loaded and the built-in catalog, and
+only reads: the agent can't call or install what it finds. The provider sees
+the results, which include configured tools' hosts, header names and
+directories, but never header values. It needs the daemon.
 
 ### Installing a tool from a URL
 
