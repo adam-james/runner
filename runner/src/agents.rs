@@ -1,8 +1,8 @@
 //! `runner agents add`: add an agent definition to the config, after
 //! showing everything it could reach and asking. What it reaches comes
 //! from the config and the components it names, checked by the host as the
-//! daemon would, never from what was asked for. Works without the daemon,
-//! which loads the agent when it restarts.
+//! daemon would, never from what was asked for. Works without the daemon;
+//! `runner config reload` loads the agent.
 
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -62,8 +62,8 @@ pub async fn add(add: Add) -> Result<()> {
         .map_err(|e| anyhow::anyhow!("{config} changed, and with this agent: {e}"))?;
     std::fs::write(&add.config, text).with_context(|| format!("writing config {config}"))?;
     println!(
-        "Added [agents.{}] to {config}. Restart the daemon to load it, then try `runner chat \
-         --agent {}`.",
+        "Added [agents.{}] to {config}. Load it with `runner config reload`, then try `runner \
+         chat --agent {}`.",
         add.name, add.name,
     );
     Ok(())

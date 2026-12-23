@@ -391,7 +391,7 @@ async fn audit_trail_reads_other_runs_but_never_its_own() {
     let version = runtime.agent_version("default").unwrap().id;
     let task = tokio::spawn(worker(
         db.clone(),
-        Arc::new(WasmExecutor(runtime)),
+        Arc::new(WasmExecutor::new(runtime)),
         1,
         stop.clone(),
     ));
@@ -511,7 +511,7 @@ async fn agent_versions_record_what_each_run_was_allowed() {
         let stop = CancellationToken::new();
         let task = tokio::spawn(worker(
             db.clone(),
-            Arc::new(WasmExecutor(runtime)),
+            Arc::new(WasmExecutor::new(runtime)),
             1,
             stop.clone(),
         ));
@@ -689,7 +689,7 @@ async fn real_provider_and_tools_are_interruptible_and_do_not_block_other_runs()
     let stop = CancellationToken::new();
     let task = tokio::spawn(worker(
         db.clone(),
-        Arc::new(WasmExecutor(runtime.host)),
+        Arc::new(WasmExecutor::new(runtime.host)),
         2,
         stop.clone(),
     ));
@@ -743,6 +743,10 @@ impl Drop for Daemon {
 }
 
 fn start(fixture: &Fixture, data: &std::path::Path) -> Daemon {
+    start_with(fixture, data, 1)
+}
+
+fn start_with(fixture: &Fixture, data: &std::path::Path, concurrency: usize) -> Daemon {
     Daemon(
         Command::new(env!("CARGO_BIN_EXE_runner"))
             .arg("--data-dir")
@@ -751,7 +755,7 @@ fn start(fixture: &Fixture, data: &std::path::Path) -> Daemon {
             .arg("--config")
             .arg(&fixture.config)
             .arg("--concurrency")
-            .arg("1")
+            .arg(concurrency.to_string())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
             .spawn()
@@ -1188,7 +1192,7 @@ async fn failed_turns_explain_why_without_leaking_credentials() {
     let stop = CancellationToken::new();
     let task = tokio::spawn(worker(
         db.clone(),
-        Arc::new(WasmExecutor(fixture.runtime().await.host)),
+        Arc::new(WasmExecutor::new(fixture.runtime().await.host)),
         1,
         stop.clone(),
     ));
@@ -1224,7 +1228,7 @@ async fn run_deadline_preempts_a_longer_cpu_bound_tool_timeout() {
     let stop = CancellationToken::new();
     let task = tokio::spawn(worker(
         db.clone(),
-        Arc::new(WasmExecutor(fixture.runtime().await.host)),
+        Arc::new(WasmExecutor::new(fixture.runtime().await.host)),
         1,
         stop.clone(),
     ));
@@ -1330,7 +1334,7 @@ async fn conversations_are_kept_in_the_service_database() {
         let stop = CancellationToken::new();
         let task = tokio::spawn(worker(
             db.clone(),
-            Arc::new(WasmExecutor(fixture.runtime().await.host)),
+            Arc::new(WasmExecutor::new(fixture.runtime().await.host)),
             1,
             stop.clone(),
         ));
@@ -1914,7 +1918,7 @@ async fn configured_specialists_delegate_in_parallel_and_nested_at_concurrency_o
     let stop = CancellationToken::new();
     let task = tokio::spawn(worker(
         db.clone(),
-        Arc::new(WasmExecutor(runtime.host.clone())),
+        Arc::new(WasmExecutor::new(runtime.host.clone())),
         1,
         stop.clone(),
     ));
@@ -1985,7 +1989,7 @@ async fn guest_requested_delegation_cannot_bypass_host_permissions_or_service_co
     let stop = CancellationToken::new();
     let task = tokio::spawn(worker(
         db.clone(),
-        Arc::new(WasmExecutor(runtime.host.clone())),
+        Arc::new(WasmExecutor::new(runtime.host.clone())),
         1,
         stop.clone(),
     ));
@@ -2068,7 +2072,7 @@ async fn real_delegation_supervises_unawaited_and_cancelled_child_runs() {
     let stop = CancellationToken::new();
     let task = tokio::spawn(worker(
         db.clone(),
-        Arc::new(WasmExecutor(runtime.host.clone())),
+        Arc::new(WasmExecutor::new(runtime.host.clone())),
         1,
         stop.clone(),
     ));
@@ -2350,7 +2354,7 @@ async fn a_schedule_pin_covers_delegates_and_a_scheduled_run_executes_when_it_ho
     let stop = CancellationToken::new();
     let task = tokio::spawn(worker(
         db.clone(),
-        Arc::new(WasmExecutor(edited)),
+        Arc::new(WasmExecutor::new(edited)),
         2,
         stop.clone(),
     ));
@@ -2606,4 +2610,135 @@ async fn an_agent_is_added_only_as_reviewed_and_the_daemon_loads_it() {
         .unwrap();
     assert_eq!(helper.delegates, ["default"]);
     assert_eq!(helper.tools, ["delegate", "wait"]);
+}
+
+#[tokio::test]
+#[ignore = "requires WASM fixture build"]
+async fn the_config_reloads_without_stopping_runs_and_a_bad_one_changes_nothing() {
+    let fixture = Fixture::new();
+    let data = fixture.dir.path().join("service");
+    // Room for a run while another is going.
+    let _daemon = start_with(&fixture, &data, 2);
+    let client = connect(&data).await;
+    let cli = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_runner"))
+            .arg("--data-dir")
+            .arg(&data)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned()
+            + &String::from_utf8_lossy(&output.stderr);
+        (output.status.success(), text)
+    };
+    let config = fixture.config.to_str().unwrap();
+    let names = |agents: Vec<host::AgentInfo>| -> Vec<String> {
+        agents.into_iter().map(|agent| agent.name).collect()
+    };
+
+    let going = client.submit(None, None, "wait".into(), 60).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while client.run(&going.id).await.unwrap().status != "running" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let (ok, text) = cli(&[
+        "agents",
+        "add",
+        "helper",
+        "--provider",
+        "fixture",
+        "--config",
+        config,
+        "--yes",
+    ]);
+    assert!(ok && text.contains("runner config reload"), "{text}");
+    assert!(!names(client.agents().await.unwrap()).contains(&"helper".into()));
+    let (ok, text) = cli(&["config", "reload"]);
+    assert!(ok, "{text}");
+    assert!(text.contains("\n  added    helper ("), "{text}");
+    assert!(names(client.agents().await.unwrap()).contains(&"helper".into()));
+    let run = client
+        .submit(None, Some("helper".into()), "hello".into(), 30)
+        .await
+        .unwrap();
+    client.watch(&run.id, 0, false).await.unwrap();
+    assert_eq!(client.run(&run.id).await.unwrap().status, "completed");
+    // The run that was going when it reloaded still is.
+    assert_eq!(client.run(&going.id).await.unwrap().status, "running");
+
+    // One that wouldn't start the daemon is refused, and nothing changes.
+    let good = std::fs::read_to_string(config).unwrap();
+    std::fs::write(
+        config,
+        good.replace("tools = [\"fixture\"]", "tools = [\"gone\"]"),
+    )
+    .unwrap();
+    let (ok, text) = cli(&["config", "reload"]);
+    assert!(!ok && text.contains("no tool named 'gone'"), "{text}");
+    assert!(
+        text.contains("still running the config as it was"),
+        "{text}"
+    );
+    assert!(names(client.agents().await.unwrap()).contains(&"helper".into()));
+
+    // A schedule of an agent that changes pauses with the reload.
+    client
+        .create_schedule(
+            Some("nightly".into()),
+            "limited".into(),
+            "hello".into(),
+            None,
+            None,
+            Some("0 3 * * *".into()),
+            "UTC".into(),
+            30,
+            "never".into(),
+        )
+        .await
+        .unwrap();
+    std::fs::write(
+        config,
+        good.replace("max_tokens = 99", "max_tokens = 98")
+            .replace("[agents.auditor]", "[agents.removed]"),
+    )
+    .unwrap();
+    let (ok, text) = cli(&["config", "reload"]);
+    assert!(ok, "{text}");
+    assert!(
+        text.contains("\n  changed  limited: max_tokens ("),
+        "{text}"
+    );
+    assert!(text.contains("\n  added    removed ("), "{text}");
+    assert!(text.contains("\n  removed  auditor ("), "{text}");
+    assert!(text.contains("\n  paused   schedules nightly,"), "{text}");
+    assert_eq!(client.schedule("nightly").await.unwrap().status, "paused");
+    let limited = client
+        .agents()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|agent| agent.name == "limited")
+        .unwrap();
+    assert_eq!(limited.max_tokens, 98);
+    // Its new version is stored, so it can be reviewed.
+    assert_eq!(
+        client
+            .agent_version(&limited.version)
+            .await
+            .unwrap()
+            .definition["max_tokens"],
+        98
+    );
+
+    let reloads = client.config_reloads().await.unwrap();
+    assert_eq!(reloads.len(), 2, "the refused one isn't recorded");
+    assert_eq!(reloads[0].changes.len(), 3);
+    assert_eq!(reloads[0].paused_schedules, ["nightly"]);
+    assert_eq!(reloads[1].changes[0].agent, "helper");
+    client.cancel(&going.id).await.unwrap();
 }

@@ -41,7 +41,8 @@ that names a different definition than the session's previous turn starts with
 new instances for its own definition, and later turns keep those.
 
 Instances remain in memory until the runtime stops. They are not restored after
-a daemon restart; saved conversation history is. A cancelled turn discards that
+a daemon restart, or carried over to a reloaded config; saved conversation
+history is. A cancelled turn discards that
 session's instances, since interrupted component calls cannot safely resume.
 Tool timeouts and traps recreate that tool before its next call; provider traps
 similarly recreate the provider. Normal application errors, including an
@@ -104,8 +105,9 @@ WASM stack. Runs and events are retained until the data directory is removed.
 
 Sessions are registered in SQLite when created; a transcript is written for a
 session after its first completed turn. Each data directory has its own sessions
-and transcripts. Changing a daemon's config requires restarting it; queued work
-uses the config active when it starts.
+and transcripts. `runner config reload` (`POST /v1/config/reloads`) loads the
+daemon's config again without a restart; queued work uses the config active
+when it starts, and a delegated run its root's.
 
 ## Local API v1
 
@@ -120,6 +122,8 @@ directory; a descriptor left by a crash is replaced at the next startup.
 | --- | --- |
 | `GET /v1/agents` | List agent definitions, sorted by name, as `[{"name": "default", "provider": "openai", "model": "gpt-5", "tools": ["get_scores"]}, ...]` |
 | `GET /v1/agent-versions/{id}` | What runs of an agent version were allowed: `{"id", "agent", "first_seen_at", "definition"}`; 404 if no daemon using this data directory has loaded it |
+| `POST /v1/config/reloads` | Load the daemon's config again, checked as at startup, and start new runs on it: `{"id", "at", "config", "changes": [{"agent", "from", "to", "fields"}], "paused_schedules", "notes"}`, with `from` null for an added agent and `to` for a removed one; 400 with the reason, changing nothing, if it doesn't load |
+| `GET /v1/config/reloads` | Every reload, newest first |
 | `POST /v1/sessions` | `{ "id": "optional-name", "agent": "default" }`; omitted/null ID generates one; returns session, HTTP 201 |
 | `GET /v1/sessions` | List known sessions |
 | `POST /v1/runs` | `{ "prompt": "...", "session_id": null, "agent": "default", "deadline_secs": 600, "notify": null }`; `notify` overrides when it notifies (`all`, `problems` or `never`); returns queued run, HTTP 202 |
@@ -253,20 +257,21 @@ it can reach by delegating, transitively, since a version names delegates
 only by name (`host::version::pin`). The daemon stores every agent's current
 version when it starts, so both what a schedule was approved for and what it
 would run with now can be read with `runner agents version`, even after the
-config changes. Because the config only changes when the daemon restarts, the
-pin is checked:
+config changes. Because the config only changes when the daemon starts or
+reloads it, the pin is checked:
 
-- **at startup**, which pauses every active schedule whose pin no longer
-  matches, so `schedules list` shows it before it's due;
+- **at startup and on each reload**, which pauses every active schedule whose
+  pin no longer matches, so `schedules list` shows it before it's due;
 - **when it falls due**, which pauses it instead of enqueuing a run;
-- **when its run starts**, since a run queued before a restart would
+- **when its run starts**, since a run queued before a restart or reload would
   otherwise start under the new config. The run fails with the agents that
   changed and its schedule pauses. A one-off's occurrence is given back: a
   refused run never executed, so approving the schedule makes it fire again.
   A recurring schedule keeps its next occurrence instead.
 
 Delegated child runs aren't checked separately: their root was checked when
-it started, and no version can change while it runs.
+it started, and a child runs on its parent's config even if it was reloaded
+since, so no version can change while it runs.
 
 A paused schedule resumes only if its pin still matches; otherwise it has to
 be approved, which re-pins it and reports which agents and which snapshot
