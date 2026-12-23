@@ -1136,6 +1136,8 @@ New runs use it; runs already going finish on the config they started with.
   audit trail names a version `runner agents version ID` can show, and a paused
   schedule's `schedules show` says why. The reload itself isn't kept; the
   daemon logs what it changed.
+- An open `runner tui` picks up the new agents within a second, in its Ctrl-A
+  picker too; no need to reopen it.
 - `[notifications]` changes need a restart; a reload says so.
 
 Nothing reloads by itself, so a half-saved edit never goes live: run it once
