@@ -24,7 +24,6 @@ pub struct Add {
     pub max_model_calls: Option<u32>,
     pub inspect_components: bool,
     pub read_audit_trails: bool,
-    pub search_tools: bool,
     pub config: PathBuf,
     pub yes: bool,
 }
@@ -99,7 +98,6 @@ fn agent_table(add: &Add) -> Result<toml_edit::Table> {
     for (key, set) in [
         ("inspect_components", add.inspect_components),
         ("read_audit_trails", add.read_audit_trails),
-        ("search_tools", add.search_tools),
         ("include_date", add.include_date),
     ] {
         if set {
@@ -139,7 +137,6 @@ mod tests {
             max_model_calls: None,
             inspect_components: false,
             read_audit_trails: false,
-            search_tools: false,
             config: PathBuf::new(),
             yes: false,
         }
@@ -165,7 +162,6 @@ mod tests {
             max_tokens: Some(100),
             max_model_calls: Some(5),
             read_audit_trails: true,
-            search_tools: true,
             ..options()
         };
         let config = "# mine\n[agents.default]\nprovider = \"p\" # keep\n";
@@ -182,7 +178,6 @@ mod tests {
         );
         assert_eq!(notes["include_date"].as_bool(), Some(true));
         assert_eq!(notes["read_audit_trails"].as_bool(), Some(true));
-        assert_eq!(notes["search_tools"].as_bool(), Some(true));
         assert!(notes.get("inspect_components").is_none());
         assert_eq!(notes["max_model_calls"].as_integer(), Some(5));
         assert!(insert(&text, "notes", agent_table(&add).unwrap()).is_err());

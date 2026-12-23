@@ -262,9 +262,6 @@ enum Agents {
         /// Give it the host's audit_trail tool.
         #[arg(long)]
         read_audit_trails: bool,
-        /// Give it the host's search_tools tool.
-        #[arg(long)]
-        search_tools: bool,
         #[arg(long, default_value = "runner.toml")]
         config: PathBuf,
         /// Add it without asking.
@@ -525,7 +522,6 @@ async fn main() -> Result<()> {
                 max_model_calls,
                 inspect_components,
                 read_audit_trails,
-                search_tools,
                 config,
                 yes,
             },
@@ -550,7 +546,6 @@ async fn main() -> Result<()> {
             max_model_calls,
             inspect_components,
             read_audit_trails,
-            search_tools,
             config,
             yes,
         })

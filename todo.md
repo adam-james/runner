@@ -22,7 +22,8 @@ you say yes. Every agent is still fixed and reviewed before it runs.
 - ~~tool search: installed tools first, then a catalog file with each tool's description, permissions, URL and SHA-256~~ done: `runner tools search`, with this repo's released tools built in (README "Finding a tool")
 - a builder agent with two host tools; it can suggest a test prompt and a schedule too
   - ~~one to search for tools~~ done: `search_tools = true` (README "Finding a tool")
-  - one to propose an agent
+  - ~~the builder is the example configs' default agent~~ done: it gives you the commands to run
+  - one to propose an agent, so you approve it instead of running commands
 - ~~release the other useful bundled tools, so there's something to find~~ done: files, write-file, edit-file, search, rustdocs, hacker-news and job-boards, with weather (not python: `tools/release.sh` can't build it yet)
 
 ## 2. Use other people's tools safely

@@ -15,7 +15,7 @@ use crate::delegation::Delegation;
 use crate::inspect::{Capabilities, ComponentKind};
 use crate::review::Installed;
 
-/// The host tool agents with `search_tools` get.
+/// The host tool the default agent gets with `search_tools`.
 pub(crate) const TOOL: &str = "search_tools";
 
 /// The most of a query matched, in bytes.

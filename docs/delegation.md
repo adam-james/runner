@@ -13,8 +13,8 @@ need, then write one combined answer.
 """
 ```
 
-The complete definitions are enabled in `runner.toml`. The default agent still
-has only its sports/weather tools. Start the daemon normally, then try:
+The complete definitions are in `runner.full.example.toml`. The default agent still
+has only its sports/weather tools and tool search. Start the daemon normally, then try:
 
 ```sh
 runner chat --agent coordinator
@@ -32,7 +32,7 @@ can delegate further to `researcher`, which has web search and uses `gpt-5-mini`
 This demonstrates a delegation chain with different roles, models, and tools.
 
 Prepare a `notes.txt` in the directory configured by `[tools.read_file].dir`
-(the example config currently uses `.`, the daemon working directory).
+(`~/.runner/files` in that example).
 Then try:
 
 ```sh
