@@ -9,7 +9,6 @@ use runner::{
     service,
     ui::{self, Ui},
 };
-use tokio::sync::mpsc;
 
 #[derive(Parser)]
 #[command(about = "Run sandboxed agents through a local service")]
@@ -87,6 +86,12 @@ enum Command {
     Agents {
         #[command(subcommand)]
         command: Agents,
+    },
+    /// Agents the default agent proposed. Nothing is added until you
+    /// approve it, here or in `chat` or `tui`.
+    Proposals {
+        #[command(subcommand)]
+        command: Proposals,
     },
     /// The daemon's config: load it again without a restart.
     Config {
@@ -267,6 +272,34 @@ enum Agents {
         /// Add it without asking.
         #[arg(long)]
         yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum Proposals {
+    /// Oldest first: pending ones, or every one with --all.
+    List {
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// What a proposal would add and everything the agent could reach.
+    Show {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show a proposal, ask, then add the agent to the daemon's config and
+    /// load it.
+    Approve {
+        id: String,
+        /// Add it without asking.
+        #[arg(long)]
+        yes: bool,
+    },
+    Reject {
+        id: String,
     },
 }
 
@@ -665,6 +698,7 @@ async fn main() -> Result<()> {
             ),
             Agents::Add { .. } => unreachable!(),
         },
+        Command::Proposals { command } => proposals(&client, command).await?,
         Command::Config { command } => match command {
             ConfigCommand::Reload { json } => {
                 let reload = client.reload_config().await?;
@@ -717,6 +751,68 @@ async fn main() -> Result<()> {
         },
     }
     Ok(())
+}
+
+async fn proposals(client: &Client, command: Proposals) -> Result<()> {
+    use std::io::IsTerminal;
+    match command {
+        Proposals::List { all, json } => {
+            let proposals = client.proposals(all).await?;
+            if json {
+                print(&proposals)?
+            } else if proposals.is_empty() {
+                eprintln!("no {}proposals", if all { "" } else { "pending " });
+            } else {
+                print!("{}", runner::proposals::render(&proposals));
+            }
+        }
+        Proposals::Show { id, json } => {
+            let detail = client.proposal(&id).await?;
+            if json {
+                print(&detail)?
+            } else if let Some(review) = &detail.review {
+                print!("{}", review.text);
+            } else if let Some(problem) = &detail.problem {
+                println!("It can't be added: {problem}");
+            } else {
+                println!("Already {}.", detail.proposal.status);
+            }
+        }
+        Proposals::Approve { id, yes } => {
+            let detail = client.proposal(&id).await?;
+            let Some(review) = detail.review else {
+                match detail.problem {
+                    Some(problem) => bail!("it can't be added: {problem}"),
+                    None => bail!("the proposal was already {}", detail.proposal.status),
+                }
+            };
+            println!("{}", review.text);
+            if !yes {
+                if !std::io::stdin().is_terminal() {
+                    bail!("not a terminal, so nobody to ask; pass --yes to add it anyway");
+                }
+                let question = format!("Add agent '{}'?", detail.proposal.proposal.name);
+                if !runner::install::ask(&question)? {
+                    println!("Not added. It's still pending; `runner proposals reject` drops it.");
+                    return Ok(());
+                }
+            }
+            let approved = client.approve_proposal(&id, &review.digest).await?;
+            print_approved(&approved);
+        }
+        Proposals::Reject { id } => {
+            let rejected = client.reject_proposal(&id).await?;
+            println!("Rejected agent '{}'.", rejected.proposal.name);
+        }
+    }
+    Ok(())
+}
+
+fn print_approved(approved: &runner::proposals::Approved) {
+    print!(
+        "{}",
+        runner::proposals::render_approved(approved, &render_reload(&approved.reload))
+    );
 }
 
 async fn schedules(client: &Client, command: Schedules) -> Result<()> {
@@ -924,6 +1020,10 @@ async fn components(
                             "'{name}' is a host tool that finds tools in the config and the \
                              catalog; it runs no component"
                         ),
+                        "propose_agent" => bail!(
+                            "'{name}' is a host tool that gives you new agents to approve; \
+                             it runs no component"
+                        ),
                         _ => {}
                     }
                 }
@@ -997,18 +1097,24 @@ async fn chat(
     if existing {
         resumed(client, session, &mut seen).await?;
     }
-    let mut lines = stdin_lines();
+    // Proposals already asked about, so one left for later isn't asked again.
+    let mut asked = HashSet::new();
     loop {
         if catch_up(client, session, &mut seen, interrupt, None).await? == Attachment::Detached {
             break;
         }
+        let asking = ask_proposals(client, session, &mut asked);
+        // Ctrl-C here leaves the proposal pending.
+        if !tokio::select! { biased; result = &mut *interrupt => { result?; false }, more = asking => more? }
+        {
+            break;
+        }
         ui::prompt();
-        let line = tokio::select! { biased; result = &mut *interrupt => { result?; break; }, line = lines.recv() => line };
+        let line = tokio::select! { biased; result = &mut *interrupt => { result?; break; }, line = stdin_line() => line? };
         ui::end_input();
         let Some(line) = line else {
             break;
         };
-        let line = line?;
         let prompt = line.trim();
         if matches!(prompt, "exit" | "quit") {
             break;
@@ -1033,20 +1139,106 @@ async fn chat(
     Ok(())
 }
 
-/// Stdin's lines, read on a thread of their own. Tokio's stdin reads on its
-/// blocking pool, which the runtime waits for on exit, so leaving with Ctrl-C
-/// while a read was pending hung until the user pressed Enter. A plain thread
-/// doesn't hold up the process's exit.
-fn stdin_lines() -> mpsc::UnboundedReceiver<std::io::Result<String>> {
-    let (send, receive) = mpsc::unbounded_channel();
-    std::thread::spawn(move || {
-        for line in std::io::stdin().lines() {
-            if send.send(line).is_err() {
-                break;
-            }
+/// Shows each agent proposed in `session` and asks whether to add it, or
+/// only says it's waiting if nobody can answer: stdin is piped or
+/// the user has already entered another line. Returns whether there's more input to read.
+async fn ask_proposals(
+    client: &Client,
+    session: &str,
+    asked: &mut HashSet<String>,
+) -> Result<bool> {
+    use std::io::{IsTerminal, Write};
+    for proposal in client.proposals(false).await? {
+        if proposal.session_id != session || !asked.insert(proposal.id.clone()) {
+            continue;
         }
+        let name = &proposal.proposal.name;
+        let detail = client.proposal(&proposal.id).await?;
+        let review = match (detail.review, detail.problem) {
+            (Some(review), _) => review,
+            (None, Some(problem)) => {
+                println!("\nThe proposed agent '{name}' can't be added: {problem}");
+                continue;
+            }
+            // Decided elsewhere since it was listed.
+            (None, None) => continue,
+        };
+        if !std::io::stdin().is_terminal() || input_waiting(&std::io::stdin())? {
+            println!(
+                "\nAgent '{name}' is waiting for you to approve: runner proposals approve {}",
+                proposal.id
+            );
+            continue;
+        }
+        println!(
+            "\nProposed, from the runner rather than the agent:\n\n{}",
+            review.text
+        );
+        print!("Add agent '{name}'? [y = add, n = reject, Enter = decide later] ");
+        std::io::stdout().flush()?;
+        // Check again after displaying each review, including subsequent
+        // proposals in the same turn. Leave complete lines for chat.
+        if input_waiting(&std::io::stdin())? {
+            println!("Left for later: runner proposals approve {}", proposal.id);
+            continue;
+        }
+        // Canonical terminals hide unfinished lines from poll. Discard
+        // any partial answer typed before the question was displayed.
+        #[cfg(unix)]
+        rustix::termios::tcflush(std::io::stdin(), rustix::termios::QueueSelector::IFlush)?;
+        let Some(answer) = stdin_line().await? else {
+            return Ok(false);
+        };
+        match answer.trim().to_ascii_lowercase().as_str() {
+            "y" | "yes" => match client.approve_proposal(&proposal.id, &review.digest).await {
+                Ok(approved) => print_approved(&approved),
+                Err(error) => ui::error(&format!("not added: {error:#}")),
+            },
+            "n" | "no" => {
+                client.reject_proposal(&proposal.id).await?;
+                println!("Rejected.");
+            }
+            _ => println!("Left for later: runner proposals approve {}", proposal.id),
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(unix)]
+fn input_waiting(input: &impl std::os::fd::AsFd) -> std::io::Result<bool> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let mut fds = [PollFd::new(input, PollFlags::IN)];
+    Ok(poll(&mut fds, Some(&Timespec::default()))? != 0)
+}
+
+// Without a terminal queue check, leave proposals for the CLI.
+#[cfg(not(unix))]
+fn input_waiting(_: &std::io::Stdin) -> std::io::Result<bool> {
+    Ok(true)
+}
+
+// Read only on demand so no background reader can take a queued line
+// between the terminal check and the question. A plain thread lets Ctrl-C
+// exit even when the terminal is blocked waiting for Enter.
+async fn stdin_line() -> std::io::Result<Option<String>> {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = send.send(std::io::stdin().lines().next().transpose());
     });
-    receive
+    receive.await.map_err(std::io::Error::other)?
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn input_arriving_during_review_stays_available_for_chat() {
+    use std::io::{Read, Write};
+    let (mut reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+    assert!(!input_waiting(&reader).unwrap());
+    writer.write_all(b"yes\n").unwrap();
+    assert!(input_waiting(&reader).unwrap());
+    let mut line = [0; 4];
+    reader.read_exact(&mut line).unwrap();
+    assert_eq!(&line, b"yes\n");
 }
 
 /// Replays a picked-up session's conversation: each completed turn's prompt

@@ -5,6 +5,7 @@ mod filesystem;
 pub mod inspect;
 pub mod install;
 mod linking;
+pub mod propose;
 pub mod review;
 mod search;
 pub mod trails;
@@ -129,6 +130,11 @@ struct AgentConfig {
     /// others, may have it. Needs the service.
     #[serde(default)]
     search_tools: bool,
+    /// Grants the host's `propose_agent` tool, which gives the user a new
+    /// agent to approve. Only the default agent may have it. Needs the
+    /// service.
+    #[serde(default)]
+    propose_agents: bool,
     /// The system prompt sent with each model request; without one,
     /// `DEFAULT_SYSTEM_PROMPT`.
     system_prompt: Option<String>,
@@ -153,6 +159,7 @@ struct AgentDefinition {
     inspect_components: bool,
     read_audit_trails: bool,
     search_tools: bool,
+    propose_agents: bool,
     system_prompt: Option<String>,
     include_date: bool,
     max_tokens: u32,
@@ -179,6 +186,9 @@ impl AgentDefinition {
         }
         if self.search_tools {
             tools.push(search::TOOL);
+        }
+        if self.propose_agents {
+            tools.push(propose::TOOL);
         }
         tools.sort();
         tools
@@ -228,7 +238,7 @@ fn resolve_agents(config: &RunnerConfig) -> Result<BTreeMap<String, AgentDefinit
         validate_table_key("tool", name)?;
         if matches!(
             name.as_str(),
-            "delegate" | "wait" | wat::TOOL | trails::TOOL | search::TOOL
+            "delegate" | "wait" | wat::TOOL | trails::TOOL | search::TOOL | propose::TOOL
         ) {
             bail!("tool name '{name}' is reserved for a host tool");
         }
@@ -249,6 +259,9 @@ fn resolve_agents(config: &RunnerConfig) -> Result<BTreeMap<String, AgentDefinit
         }
         if agent.search_tools && name != DEFAULT_AGENT {
             bail!("agent '{name}': only [agents.{DEFAULT_AGENT}] can have `search_tools`");
+        }
+        if agent.propose_agents && name != DEFAULT_AGENT {
+            bail!("agent '{name}': only [agents.{DEFAULT_AGENT}] can have `propose_agents`");
         }
         if agent.max_tokens == Some(0) || agent.max_model_calls == Some(0) {
             bail!("agent '{name}': `max_tokens` and `max_model_calls` must be at least 1");
@@ -299,6 +312,7 @@ fn resolve_agents(config: &RunnerConfig) -> Result<BTreeMap<String, AgentDefinit
                 inspect_components: agent.inspect_components,
                 read_audit_trails: agent.read_audit_trails,
                 search_tools: agent.search_tools,
+                propose_agents: agent.propose_agents,
                 system_prompt: agent.system_prompt.clone(),
                 include_date: agent.include_date,
                 max_tokens: agent.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
@@ -1031,6 +1045,9 @@ struct SessionComponents {
     audit_trails: bool,
     /// Set for definitions with `search_tools`.
     searcher: Option<search::Loaded>,
+    /// Set for definitions with `propose_agents`: their own provider, which
+    /// a proposal gets unless it names another.
+    proposer: Option<String>,
 }
 
 fn sort_tool_definitions(definitions: &mut [ToolDefinition]) {
@@ -1194,10 +1211,14 @@ impl SessionComponents {
         let searcher = (name == search::TOOL)
             .then(|| self.searcher.clone())
             .flatten();
+        let proposer = (name == propose::TOOL)
+            .then(|| self.proposer.clone())
+            .flatten();
         let host_tool = matches!(name, "delegate" | "wait")
             || inspector.is_some()
             || audit_trails
-            || searcher.is_some();
+            || searcher.is_some()
+            || proposer.is_some();
         let component = match self.tools.get(name) {
             Some(tool) => tool.audit.id.clone(),
             None => Arc::new(audit::ComponentId {
@@ -1219,6 +1240,10 @@ impl SessionComponents {
                     trails::call(delegation, input).await.map(cap_tool_output)
                 } else if let Some(loaded) = searcher {
                     search::call(delegation, &loaded, input)
+                        .await
+                        .map(cap_tool_output)
+                } else if let Some(provider) = proposer {
+                    propose::call(delegation, &provider, input)
                         .await
                         .map(cap_tool_output)
                 } else {
@@ -1431,6 +1456,8 @@ impl<T: Lift + Send + Sync + 'static, D> FutureConsumer<D> for OneshotConsumer<T
 #[derive(Clone)]
 pub struct Runtime {
     engine: Engine,
+    /// The file it was loaded from.
+    path: Arc<std::path::PathBuf>,
     config: Arc<RunnerConfig>,
     agents: Arc<BTreeMap<String, AgentDefinition>>,
     components: Arc<HashMap<String, Component>>,
@@ -1461,10 +1488,10 @@ impl Runtime {
     /// Loads every component and resolves named tools directly from the
     /// config.
     pub async fn new(path: &str) -> Result<Self> {
-        Self::from_config(load_config(path)?).await
+        Self::from_config(path, load_config(path)?).await
     }
 
-    async fn from_config(config: RunnerConfig) -> Result<Self> {
+    async fn from_config(path: &str, config: RunnerConfig) -> Result<Self> {
         let agents = resolve_agents(&config)?;
         for component in sandboxed_components(&config) {
             SandboxHooks::new(component)?;
@@ -1522,6 +1549,7 @@ impl Runtime {
         });
         let runtime = Self {
             engine,
+            path: Arc::new(path.into()),
             config: Arc::new(config),
             agents: Arc::new(agents),
             components: Arc::new(components),
@@ -1532,6 +1560,11 @@ impl Runtime {
             sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
         };
         Ok(runtime)
+    }
+
+    /// The config file it was loaded from, as it was given.
+    pub fn config_path(&self) -> &std::path::Path {
+        &self.path
     }
 
     /// The agent definitions runs can use, sorted by name.
@@ -1760,6 +1793,13 @@ impl Runtime {
         if searcher.is_some() {
             definitions.extend(search::definitions());
         }
+        let proposer = definition
+            .propose_agents
+            .then(|| definition.provider_name.clone());
+        if proposer.is_some() {
+            let providers: Vec<_> = self.config.providers.keys().collect();
+            definitions.extend(propose::definitions(&providers));
+        }
         sort_tool_definitions(&mut definitions);
         Ok(SessionComponents {
             provider,
@@ -1769,6 +1809,7 @@ impl Runtime {
             inspector,
             audit_trails: definition.read_audit_trails,
             searcher,
+            proposer,
         })
     }
 }
@@ -2278,7 +2319,13 @@ mod tests {
                  [agents.default]\nprovider = \"p\""
             ))
             .unwrap();
-            format!("{:#}", Runtime::from_config(config).await.err().unwrap())
+            format!(
+                "{:#}",
+                Runtime::from_config("runner.toml", config)
+                    .await
+                    .err()
+                    .unwrap()
+            )
         };
 
         let missing = env::temp_dir().join(format!("runner-missing-{}.wasm", std::process::id()));
@@ -2437,22 +2484,28 @@ mod tests {
             "inspect_component",
             "audit_trail",
             "search_tools",
+            "propose_agent",
         ] {
             assert!(agents("[agents.default]\nprovider = \"main\"", &[name, "docs"]).is_err());
         }
     }
 
     #[test]
-    fn only_the_default_agent_can_search_for_tools() {
-        let default = "[agents.default]\nprovider = \"main\"\nsearch_tools = true\n";
-        let definitions = agents(default, &["files", "docs"]).unwrap();
-        assert_eq!(definitions["default"].host_tools(), ["search_tools"]);
-        let other = format!("{default}[agents.other]\nprovider = \"main\"\nsearch_tools = true");
-        let error = agents(&other, &["files", "docs"]).err().unwrap();
-        assert!(
-            error.to_string().contains("only [agents.default]"),
-            "{error}"
-        );
+    fn only_the_default_agent_can_search_for_tools_and_propose_agents() {
+        for (grant, tool) in [
+            ("search_tools", "search_tools"),
+            ("propose_agents", "propose_agent"),
+        ] {
+            let default = format!("[agents.default]\nprovider = \"main\"\n{grant} = true\n");
+            let definitions = agents(&default, &["files", "docs"]).unwrap();
+            assert_eq!(definitions["default"].host_tools(), [tool]);
+            let other = format!("{default}[agents.other]\nprovider = \"main\"\n{grant} = true");
+            let error = agents(&other, &["files", "docs"]).err().unwrap();
+            assert!(
+                error.to_string().contains("only [agents.default]"),
+                "{error}"
+            );
+        }
     }
 
     #[test]
@@ -2657,7 +2710,10 @@ mod tests {
         assert!(agents["security_auditor"].inspect_components);
         assert!(agents["security_auditor"].tools.is_empty());
         assert!(!agents["default"].inspect_components);
-        assert_eq!(agents["default"].host_tools(), ["search_tools"]);
+        assert_eq!(
+            agents["default"].host_tools(),
+            ["propose_agent", "search_tools"]
+        );
         assert!(agents["run_auditor"].read_audit_trails);
         assert!(agents["run_auditor"].inspect_components);
         assert!(agents["run_auditor"].tools.is_empty());
@@ -2694,7 +2750,10 @@ mod tests {
         assert!(base.tools.is_empty());
         assert_eq!(base.agents.keys().collect::<Vec<_>>(), ["default"]);
         let agents = resolve_agents(&base).unwrap();
-        assert_eq!(agents["default"].host_tools(), ["search_tools"]);
+        assert_eq!(
+            agents["default"].host_tools(),
+            ["propose_agent", "search_tools"]
+        );
         // The same builder in both.
         let prompt = &base.agents["default"].system_prompt;
         assert!(prompt.is_some());

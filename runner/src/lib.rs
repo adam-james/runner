@@ -6,6 +6,7 @@ pub mod db;
 pub mod delegation;
 pub mod install;
 pub mod notify;
+pub mod proposals;
 pub mod schedule;
 pub mod service;
 pub mod summary;

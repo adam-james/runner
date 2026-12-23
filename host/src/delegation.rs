@@ -18,6 +18,11 @@ pub trait Delegation: Send + Sync {
         let _ = (query, installed);
         Box::pin(async { Err("searching for tools isn't available here".into()) })
     }
+    /// Keeps `proposal`, whose provider is set, for the user to decide on.
+    fn propose_agent(&self, proposal: crate::propose::Proposal) -> Reply<'_> {
+        let _ = proposal;
+        Box::pin(async { Err("proposing agents isn't available here".into()) })
+    }
 }
 
 #[derive(serde::Deserialize)]

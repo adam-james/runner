@@ -234,6 +234,12 @@ fn describe(name: &str, definition: &AgentDefinition, components: &Components) -
             crate::search::TOOL
         ));
     }
+    if definition.propose_agents {
+        host.push(format!(
+            "{}: gives you new agents to approve; saves nothing itself",
+            crate::propose::TOOL
+        ));
+    }
     let host = if host.is_empty() {
         "none".to_string()
     } else {

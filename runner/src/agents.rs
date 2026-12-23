@@ -69,13 +69,13 @@ pub async fn add(add: Add) -> Result<()> {
     Ok(())
 }
 
-fn insert(text: &str, name: &str, table: toml_edit::Table) -> Result<String> {
+pub(crate) fn insert(text: &str, name: &str, table: toml_edit::Table) -> Result<String> {
     insert_table(text, "agents", "agent", name, table)
 }
 
 /// The `[agents.<name>]` table: only what was given, so the rest keeps its
 /// defaults, and the prompt last since it's usually long.
-fn agent_table(add: &Add) -> Result<toml_edit::Table> {
+pub(crate) fn agent_table(add: &Add) -> Result<toml_edit::Table> {
     let mut table = toml_edit::Table::new();
     table.insert("provider", toml_edit::value(&add.provider));
     if let Some(model) = &add.model {

@@ -1031,8 +1031,9 @@ With `search_tools = true`, the default agent gets a host `search_tools` tool
 that returns the same results for a query, so it can suggest what a new agent
 would need. No other agent can have it: the daemon refuses a config that says so.
 The example configs' default agent uses it to help you build agents: describe
-one in `runner chat`, and it picks the tools, writes the prompt and gives you
-the `runner tools add` and `runner agents add` commands to review and run.
+one in `runner chat`, and it picks the tools, writes the prompt and [proposes
+it](#approving-a-proposed-agent), after giving you the `runner tools add`
+command for any catalog tool it needs.
 
 It searches the tools the daemon has loaded and the built-in catalog, and
 only reads: the agent can't call or install what it finds. The provider sees
@@ -1177,6 +1178,47 @@ saved if you say no. `--yes` skips the question, for scripts. `runner config
 reload` loads the agent. Other flags: `--model`, `--include-date`, `--max-tokens`,
 `--system-prompt TEXT`, `--inspect-components`, `--read-audit-trails` and
 `--config` (default `runner.toml`).
+
+### Approving a proposed agent
+
+With `propose_agents = true`, the default agent gets a host `propose_agent`
+tool that hands you a finished agent to approve, as the example configs' does.
+No other agent can have it. After the reply, `runner chat` shows the agent and
+asks; in `runner tui`, press Ctrl-P; or use the commands:
+
+```bash
+runner proposals list
+runner proposals show ID
+runner proposals approve ID
+runner proposals reject ID
+```
+
+What you're shown is what `runner agents add` shows, worked out by the runner
+from the config, plus the schedule it would run on, if any, and the exact
+`[agents.<name>]` table. If you approve, the daemon adds that to the config it
+was started with, keeping your comments and layout, reloads it, and creates the
+schedule.
+
+- A proposal can only use tools and providers already in the config. It can't
+  ask for host tools or delegates, or change an agent that exists; use `runner
+  agents add` or edit the config for those.
+- Without a `max_model_calls`, a proposed agent gets 20.
+- Approving covers exactly the text you were shown. If the config has changed
+  what it says since, approving is refused until you've read it again.
+- The daemon needs write access to the config's directory to replace the file
+  atomically. It checks for edits just before replacing it and again before
+  restoring the old file if the reload fails.
+- Approving reloads the whole config, so any other edits you've made to the
+  file and not loaded yet go live too. It prints every agent that changed.
+- On Unix, `chat` asks in a terminal. If you've already submitted another
+  line, it stays in chat and the proposal waits. The terminal discards any
+  unfinished line when the question appears. On other platforms or with
+  piped input, use `runner proposals approve ID`.
+- A proposal waits until you decide, or until the agent proposes the same name
+  again in that session; a session can have 10 waiting. The agent isn't told
+  what you decide.
+- The call is in the run's audit trail. Your decision isn't, as the run is
+  over by then; `runner proposals list --all` keeps it with the run's ID.
 
 ### Reloading the config
 

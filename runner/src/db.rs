@@ -146,6 +146,26 @@ pub struct Notification {
     pub note: crate::notify::Note,
 }
 
+/// An agent the default agent proposed, for the user to approve; see
+/// `crate::proposals`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentProposal {
+    pub id: String,
+    /// The run that proposed it, whose audit trail has the call.
+    pub run_id: String,
+    pub session_id: String,
+    pub created_at: i64,
+    /// `pending`, `approved`, `rejected`, or `replaced` by a later proposal
+    /// of the same name in its session.
+    pub status: String,
+    pub decided_at: Option<i64>,
+    pub proposal: host::propose::Proposal,
+}
+
+/// The most proposals a session may have waiting, so a looping agent can't
+/// bury the user in them.
+const MAX_PENDING_PROPOSALS: u64 = 10;
+
 /// Why a scheduled occurrence was refused or its schedule paused, shown to
 /// clients. Names only agents, which come from the config.
 pub fn version_change_reason(changed: &[String]) -> String {
@@ -254,6 +274,20 @@ fn read_schedule(row: &rusqlite::Row<'_>) -> rusqlite::Result<Schedule> {
         changed_agents: Vec::new(),
     })
 }
+
+fn read_proposal(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentProposal> {
+    Ok(AgentProposal {
+        id: row.get(0)?,
+        run_id: row.get(1)?,
+        session_id: row.get(2)?,
+        created_at: row.get(3)?,
+        status: row.get(4)?,
+        decided_at: row.get(5)?,
+        proposal: from_json(6, &row.get::<_, String>(6)?)?,
+    })
+}
+
+const PROPOSAL_COLUMNS: &str = "id, run_id, session_id, created_at, status, decided_at, data";
 
 const SCHEDULE_COLUMNS: &str = "id, agent, prompt, at, tz, next_fire_at, deadline_secs, status, pinned_versions, paused_reason, created_at, cron, notify";
 
@@ -404,7 +438,7 @@ impl Database {
 
     fn from_connection(conn: Connection) -> Result<Self> {
         let version = conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?;
-        if version > 10 {
+        if version > 11 {
             bail!("service database was created by a newer runner version");
         }
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -612,6 +646,21 @@ impl Database {
                 "CREATE INDEX IF NOT EXISTS undelivered_notifications ON notifications(id)
                      WHERE delivered_at IS NULL;
                  PRAGMA user_version=10;",
+            )?;
+            tx.commit()?;
+        }
+        if version < 11 {
+            let tx = conn.unchecked_transaction()?;
+            // Agents proposed for the user to approve, and what they decided.
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS agent_proposals (id TEXT PRIMARY KEY,
+                     run_id TEXT NOT NULL REFERENCES runs(id),
+                     session_id TEXT NOT NULL REFERENCES sessions(id),
+                     created_at INTEGER NOT NULL, status TEXT NOT NULL,
+                     decided_at INTEGER, data TEXT NOT NULL);
+                 CREATE INDEX IF NOT EXISTS agent_proposals_by_status
+                     ON agent_proposals(status, session_id);
+                 PRAGMA user_version=11;",
             )?;
             tx.commit()?;
         }
@@ -1329,6 +1378,92 @@ impl Database {
 
     pub fn save_transcript(&self, session_id: &str, messages: &str) -> Result<()> {
         upsert_transcript(&self.0.lock().unwrap(), session_id, messages)
+    }
+
+    /// Keeps `proposal`, made by `run`, for the user to decide on. It
+    /// replaces one of the same name still pending in the run's session.
+    pub fn create_proposal(
+        &self,
+        run: &Run,
+        proposal: host::propose::Proposal,
+    ) -> Result<AgentProposal> {
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction()?;
+        let now = now();
+        tx.execute(
+            "UPDATE agent_proposals SET status='replaced', decided_at=?3
+             WHERE status='pending' AND session_id=?1 AND json_extract(data, '$.name')=?2",
+            params![run.session_id, proposal.name, now],
+        )?;
+        let pending: u64 = tx.query_row(
+            "SELECT COUNT(*) FROM agent_proposals WHERE status='pending' AND session_id=?1",
+            [&run.session_id],
+            |row| row.get(0),
+        )?;
+        if pending >= MAX_PENDING_PROPOSALS {
+            bail!("{pending} proposals are already waiting; the user has to decide on some first");
+        }
+        let created = AgentProposal {
+            id: new_id(),
+            run_id: run.id.clone(),
+            session_id: run.session_id.clone(),
+            created_at: now,
+            status: "pending".into(),
+            decided_at: None,
+            proposal,
+        };
+        tx.execute(
+            &format!(
+                "INSERT INTO agent_proposals ({PROPOSAL_COLUMNS}) VALUES (?1,?2,?3,?4,?5,?6,?7)"
+            ),
+            params![
+                created.id,
+                created.run_id,
+                created.session_id,
+                created.created_at,
+                created.status,
+                created.decided_at,
+                serde_json::to_string(&created.proposal)?,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(created)
+    }
+
+    /// Proposals, oldest first: pending ones, or every one if `all`.
+    pub fn proposals(&self, all: bool) -> Result<Vec<AgentProposal>> {
+        let conn = self.0.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {PROPOSAL_COLUMNS} FROM agent_proposals WHERE ?1 OR status='pending'
+             ORDER BY created_at, rowid"
+        ))?;
+        Ok(stmt
+            .query_map([all], read_proposal)?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn proposal(&self, id: &str) -> Result<Option<AgentProposal>> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .query_row(
+                &format!("SELECT {PROPOSAL_COLUMNS} FROM agent_proposals WHERE id=?1"),
+                [id],
+                read_proposal,
+            )
+            .optional()?)
+    }
+
+    /// Records what the user decided, `approved` or `rejected`. The caller
+    /// has checked it's pending, and decides one at a time; it may still have
+    /// been replaced since, and what the user decided stands.
+    pub fn decide_proposal(&self, id: &str, status: &str) -> Result<AgentProposal> {
+        self.0.lock().unwrap().execute(
+            "UPDATE agent_proposals SET status=?2, decided_at=?3 WHERE id=?1",
+            params![id, status, now()],
+        )?;
+        self.proposal(id)?.context("proposal not found")
     }
 
     /// Creates an active schedule that fires at `next_fire_at`, and then on

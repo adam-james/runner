@@ -5,8 +5,9 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::Value;
 
-use crate::db::{Event, Notification, Run, Session};
+use crate::db::{AgentProposal, Event, Notification, Run, Session};
 use crate::notify;
+use crate::proposals::Detail;
 use crate::ui::{ARGS_LIMIT, delegation_label, name, token_usage_line, tool_call, truncate};
 
 /// How far PgUp/PgDn scroll the conversation.
@@ -53,6 +54,10 @@ pub enum Msg {
     /// The agent definitions the daemon has now, which a config reload
     /// changes.
     Agents(Vec<host::AgentInfo>),
+    /// The agent proposals still to be decided, oldest first.
+    Proposals(Vec<AgentProposal>),
+    /// A proposal and what approving it would do.
+    Proposal(Box<Detail>),
     /// The run an opened notification is about.
     Opened(Run),
     Notice(String),
@@ -77,6 +82,14 @@ pub enum Action {
     },
     /// Mark notification `id`, or every unread one, read.
     ReadNotifications(Option<i64>),
+    /// Look up what approving a proposal would do.
+    LoadProposal(String),
+    /// Add a proposed agent, as in the review with this digest.
+    ApproveProposal {
+        id: String,
+        digest: String,
+    },
+    RejectProposal(String),
     /// Post these (title, body) pairs through the terminal.
     Post(Vec<(String, String)>),
     /// Stop following the old session's runs and poll this one's, if any.
@@ -120,6 +133,11 @@ pub enum Popup {
     ConfirmCancel(String),
     /// The notifications, with the highlighted one's index.
     Notifications(usize),
+    /// A proposed agent to approve, scrolled down this many lines.
+    Proposal {
+        id: String,
+        scroll: u16,
+    },
 }
 
 #[derive(Debug, PartialEq)]
@@ -242,6 +260,12 @@ pub struct App {
     pub status: Option<(bool, String)>,
     /// The newest notifications, newest first, as last listed.
     pub notifications: Vec<Notification>,
+    /// Agent proposals still to be decided, oldest first, as last listed.
+    pub proposals: Vec<AgentProposal>,
+    /// The proposal the popup shows, once it's loaded.
+    pub proposal: Option<Box<Detail>>,
+    /// How far the proposal popup can scroll, when last drawn.
+    pub proposal_max: u16,
     /// A run to scroll the conversation to, from an opened notification,
     /// until the user scrolls. It stays set so the view holds it in place
     /// while earlier runs' events load.
@@ -275,6 +299,9 @@ impl App {
             popup: None,
             status: None,
             notifications: Vec::new(),
+            proposals: Vec::new(),
+            proposal: None,
+            proposal_max: 0,
             reveal: None,
             newest_notification: None,
             creating: false,
@@ -360,6 +387,8 @@ impl App {
             }
             Msg::Notifications(notifications) => return self.notifications(notifications),
             Msg::Agents(agents) => self.agents_listed(agents),
+            Msg::Proposals(proposals) => self.proposals = proposals,
+            Msg::Proposal(detail) => self.proposal = Some(detail),
             Msg::Opened(run) => return self.open_run(run),
             Msg::Notice(text) => self.status = Some((false, text)),
             Msg::Error(text) => self.status = Some((true, text)),
@@ -537,6 +566,7 @@ impl App {
         match key.code {
             KeyCode::Char('n') if ctrl => return vec![self.select(None)],
             KeyCode::Char('g') if ctrl => self.popup = Some(Popup::Notifications(0)),
+            KeyCode::Char('p') if ctrl => return self.open_proposal(None),
             KeyCode::Char('a') if ctrl => self.open_agents(),
             KeyCode::Char('o') if ctrl => self.focus_sessions(),
             KeyCode::Char('b') if ctrl => self.toggle_sidebar(),
@@ -759,7 +789,60 @@ impl App {
                 }
             }
             Popup::Notifications(index) => return self.notifications_key(index, key),
+            Popup::Proposal { id, scroll } => return self.proposal_key(id, scroll, key),
         }
+        Vec::new()
+    }
+
+    /// Opens the proposal after `after`, or the first, going round.
+    fn open_proposal(&mut self, after: Option<&str>) -> Vec<Action> {
+        let next = after
+            .and_then(|id| self.proposals.iter().position(|p| p.id == id))
+            .map_or(0, |index| (index + 1) % self.proposals.len());
+        let Some(id) = self.proposals.get(next).map(|p| p.id.clone()) else {
+            self.status = Some((false, "no proposed agents to approve".into()));
+            return Vec::new();
+        };
+        self.proposal = None;
+        self.popup = Some(Popup::Proposal {
+            id: id.clone(),
+            scroll: 0,
+        });
+        vec![Action::LoadProposal(id)]
+    }
+
+    fn proposal_key(&mut self, id: String, scroll: u16, key: KeyEvent) -> Vec<Action> {
+        let max = self.proposal_max;
+        let to = match key.code {
+            KeyCode::Up => scroll.saturating_sub(1),
+            KeyCode::Down => scroll.saturating_add(1).min(max),
+            KeyCode::PageUp => scroll.saturating_sub(PAGE),
+            KeyCode::PageDown => scroll.saturating_add(PAGE).min(max),
+            KeyCode::Home => 0,
+            KeyCode::End => max,
+            KeyCode::Tab => return self.open_proposal(Some(&id)),
+            KeyCode::Esc | KeyCode::Char('q') => return Vec::new(),
+            KeyCode::Char('n' | 'N') => {
+                self.proposals.retain(|p| p.id != id);
+                return vec![Action::RejectProposal(id)];
+            }
+            KeyCode::Char('y' | 'Y') => {
+                // Only what's on screen: nothing until its review has loaded.
+                let review = self
+                    .proposal
+                    .as_ref()
+                    .filter(|detail| detail.proposal.id == id)
+                    .and_then(|detail| detail.review.as_ref());
+                if let Some(review) = review {
+                    let digest = review.digest.clone();
+                    self.status = Some((false, "adding the agent…".into()));
+                    return vec![Action::ApproveProposal { id, digest }];
+                }
+                scroll
+            }
+            _ => scroll,
+        };
+        self.popup = Some(Popup::Proposal { id, scroll: to });
         Vec::new()
     }
 
@@ -933,6 +1016,64 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(app.status, None);
+    }
+
+    fn proposal(id: &str) -> AgentProposal {
+        serde_json::from_value(json!({"id":id, "run_id":"r", "session_id":"s",
+            "created_at":0, "status":"pending", "decided_at":null,
+            "proposal":{"name":id, "system_prompt":"p"}}))
+        .unwrap()
+    }
+
+    fn detail(id: &str, digest: Option<&str>) -> Msg {
+        Msg::Proposal(Box::new(Detail {
+            proposal: proposal(id),
+            review: digest.map(|digest| crate::proposals::Review {
+                text: "reach".into(),
+                digest: digest.into(),
+            }),
+            problem: None,
+        }))
+    }
+
+    #[test]
+    fn a_proposal_is_approved_only_as_shown() {
+        let mut app = app(Some("s"));
+        assert!(app.update(ctrl('p')).is_empty());
+        assert!(app.popup.is_none(), "nothing to approve");
+
+        app.update(Msg::Proposals(vec![proposal("a"), proposal("b")]));
+        assert!(app.popup.is_none(), "it never opens by itself");
+        assert_eq!(
+            app.update(ctrl('p')),
+            vec![Action::LoadProposal("a".into())]
+        );
+        let y = || press(KeyCode::Char('y'));
+        assert!(app.update(y()).is_empty(), "its review hasn't loaded");
+        app.update(detail("b", Some("other")));
+        assert!(app.update(y()).is_empty(), "that's another's review");
+        app.update(detail("a", None));
+        assert!(app.update(y()).is_empty(), "it can't be added");
+        app.update(detail("a", Some("shown")));
+        assert_eq!(
+            app.update(y()),
+            vec![Action::ApproveProposal {
+                id: "a".into(),
+                digest: "shown".into()
+            }]
+        );
+        assert!(app.popup.is_none());
+
+        app.update(ctrl('p'));
+        assert_eq!(
+            app.update(press(KeyCode::Tab)),
+            vec![Action::LoadProposal("b".into())]
+        );
+        assert_eq!(
+            app.update(press(KeyCode::Char('n'))),
+            vec![Action::RejectProposal("b".into())]
+        );
+        assert_eq!(app.proposals.len(), 1);
     }
 
     #[test]

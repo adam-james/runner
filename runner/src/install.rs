@@ -351,7 +351,7 @@ fn approve(
     Ok(approved)
 }
 
-pub(crate) fn ask(question: &str) -> Result<bool> {
+pub fn ask(question: &str) -> Result<bool> {
     print!("{question} [y/N] ");
     std::io::stdout().flush()?;
     let mut answer = String::new();

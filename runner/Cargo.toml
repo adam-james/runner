@@ -32,8 +32,12 @@ croner = "4"
 iana-time-zone = "0.1"
 pulldown-cmark = { version = "0.13", default-features = false }
 
-[dev-dependencies]
 tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["event", "termios"] }
+
+[dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 
 # Desktop notifications, posted in-process to Notification Center.
