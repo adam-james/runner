@@ -1,6 +1,8 @@
 # This repo's released tools, for `runner tools search`; built into runner.
 # Written by `runner tools catalog` from the released files (README
-# "Publishing one"). Only a hint: `runner tools add` reads the file itself.
+# "Publishing one"). Each `manifest` is a copy of the one inside the wasm, so
+# search can show what a tool asks for without downloading it. It grants
+# nothing: `runner tools add` reads the one in the file itself.
 
 [edit-file]
 description = "Change part of a text file by replacing an exact piece of its text. `old_string` must match the file exactly, whitespace included, and appear in it only once, unless `replace_all` is set; include enough surrounding lines to make it unique. Paths start at /. Read the file first, and leave out the line numbers read_file adds. To create a file that doesn't exist yet, leave `old_string` empty."
