@@ -46,7 +46,7 @@ pub(crate) struct Snapshot<'a> {
     pub provider: ComponentSnapshot<'a>,
     /// By name.
     pub tools: Vec<ComponentSnapshot<'a>>,
-    /// Tools the host provides itself, e.g. `audit_trail`, sorted.
+    /// Tools the host provides itself, e.g. `search_tools`, sorted.
     pub host_tools: Vec<&'a str>,
     /// Always empty. Agents could once start runs of others; dropping the
     /// field would make every version new and pause every schedule.

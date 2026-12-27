@@ -73,7 +73,7 @@ pub async fn agent(text: &str, agent: &str) -> Result<String> {
         list(headers.into_iter().collect()),
         list(files.into_iter().collect()),
     );
-    if definition.inspect_components || definition.read_audit_trails || definition.search_tools {
+    if definition.inspect_components || definition.search_tools {
         out += "  Host:    reads data the host keeps; see host tools above\n";
     }
     Ok(out)
@@ -181,12 +181,6 @@ fn describe(name: &str, definition: &AgentDefinition, components: &Components) -
         host.push(format!(
             "{}: reads every configured component's imports, exports and config",
             crate::wat::TOOL
-        ));
-    }
-    if definition.read_audit_trails {
-        host.push(format!(
-            "{}: reads other runs' and sessions' audit records",
-            crate::trails::TOOL
         ));
     }
     if definition.search_tools {

@@ -256,9 +256,6 @@ enum Agents {
         /// Give it the host's inspect_component tool.
         #[arg(long)]
         inspect_components: bool,
-        /// Give it the host's audit_trail tool.
-        #[arg(long)]
-        read_audit_trails: bool,
         #[arg(long, default_value = "runner.toml")]
         config: PathBuf,
         /// Add it without asking.
@@ -515,7 +512,6 @@ async fn main() -> Result<()> {
                 max_tokens,
                 max_model_calls,
                 inspect_components,
-                read_audit_trails,
                 config,
                 yes,
             },
@@ -538,7 +534,6 @@ async fn main() -> Result<()> {
             max_tokens,
             max_model_calls,
             inspect_components,
-            read_audit_trails,
             config,
             yes,
         })
@@ -904,10 +899,6 @@ async fn components(
                     match name.as_str() {
                         "inspect_component" => bail!(
                             "'{name}' is a host tool that reads configured components; \
-                             it runs no component"
-                        ),
-                        "audit_trail" => bail!(
-                            "'{name}' is a host tool that reads other runs' audit trails; \
                              it runs no component"
                         ),
                         "search_tools" => bail!(

@@ -398,9 +398,7 @@ that leads outside it (`..`, or a symlink pointing out) or a write under a
 read-only one is refused with `not-permitted` and recorded as
 `filesystem.denied`, saying why (`outside_dir` or `read_only`) and what kind
 of operation it was (`read`, `write` or `metadata`), but not the path. Other
-errors, like a missing file, are ordinary failures and aren't recorded. An
-agent reviewing a trail through `audit_trail` gets a host-written line on what
-each kind of denial in it means.
+errors, like a missing file, are ordinary failures and aren't recorded.
 
 Records are metadata only. They never include prompts, tool input or
 output, request paths or bodies, header values, or error text; credentials
@@ -484,24 +482,6 @@ Limits and failures:
 - Records are kept as long as their run. They're readable with the same local
   API token as the rest of the API (`GET /v1/runs/{id}/audit`, or
   `GET /v1/sessions/{id}/audit` for every run in a session).
-
-Agents with `read_audit_trails = true` get a host `audit_trail` tool that
-reads a run's or session's trail, so an agent can review what runs did (the
-`security_auditor` above reviews what components could do). The example
-`run_auditor` agent flags denied requests, limits, traps, timeouts, gaps in the
-trail and tools reaching hosts or directories their purpose doesn't need:
-
-```bash
-runner run --agent run_auditor "Audit session SESSION_ID."
-```
-
-The tool leads with problems in the trail, each component's hosts and
-directories, and the notable records, then lists every record as JSON as far
-as 60 KiB allows. It never reads its own run's or session's trail,
-since that run's tools could otherwise plant text for it.
-Strings in records can still be chosen by a guest (a tool name the model asked
-for, a request's host), so they stay JSON-quoted and the agent is told to
-treat them as data. It needs the daemon.
 
 ### Verify the service
 
@@ -1169,7 +1149,7 @@ that doesn't match its pinned SHA-256, is refused before anything is written.
 It works without the daemon and keeps your comments and layout; nothing is
 saved if you say no. `--yes` skips the question, for scripts. `runner config
 reload` loads the agent. Other flags: `--model`, `--include-date`, `--max-tokens`,
-`--system-prompt TEXT`, `--inspect-components`, `--read-audit-trails` and
+`--system-prompt TEXT`, `--inspect-components` and
 `--config` (default `runner.toml`).
 
 ### Reloading the config
