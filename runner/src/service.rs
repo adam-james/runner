@@ -1380,7 +1380,7 @@ pub async fn worker(
                         }
                     };
                     let id = run.id.clone();
-                    let context = Arc::new(ExecutionContext::new(db.clone(), run.clone()));
+                    let context = Arc::new(ExecutionContext);
                     let span = tracing::info_span!("run", run = ?run.id, session = ?run.session_id, agent = ?run.agent);
                     let execution = execute(db.clone(), run, executor.clone(), shutdown.clone(), context);
                     let job = jobs.spawn(async move {

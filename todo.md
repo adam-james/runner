@@ -12,12 +12,11 @@ system; for narrower access, define a narrower agent.
 
 ## Next: an agent can use only the tools in its list
 
-Three config keys give an agent tools built into the host, outside its `tools`
+Two config keys give an agent tools built into the host, outside its `tools`
 list and the sandbox, that see beyond the agent itself. Remove them, so every
 tool an agent has is listed and sandboxed. The CLI already does the same for
 you. One PR each, in this order:
 
-- `read_audit_trails`, with the `run_auditor` example: use `runner runs audit` and `runner runs summary`
 - `inspect_components`, with the `security_auditor` example: use `runner tools inspect`
 - `search_tools`, with the default agent's builder prompt: use `runner tools search`. The default agent becomes a plain assistant
 
