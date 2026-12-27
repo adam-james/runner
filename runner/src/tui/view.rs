@@ -12,6 +12,7 @@ use ratatui::widgets::{
 
 use super::app::{App, Block, Focus, Outcome, Popup, Turn};
 use super::markdown;
+use crate::copy;
 use crate::db::{Notification, Run, Session};
 use crate::notify;
 use crate::ui::{agent_details, size};
@@ -30,13 +31,14 @@ const HELP: &[(&str, &str)] = &[
         "Ctrl-G",
         "notifications: Enter opens the run, r read, R all read",
     ),
+    ("Ctrl-Y", "copy a command or code block from the reply"),
     ("↑/↓ PgUp/PgDn", "scroll the conversation"),
     ("Drag to select", "copy with your terminal’s usual shortcut"),
     ("Paste", "use your terminal’s usual shortcut in the prompt"),
     ("Home / End", "top of the conversation / follow new output"),
     ("Tab / Shift-Tab", "move between panes"),
     ("Esc", "leave the prompt box, for one-letter keys:"),
-    ("  n a b q", "new session · agent · sidebar · quit"),
+    ("  n a b y q", "new session · agent · sidebar · copy · quit"),
     ("  c", "cancel the highlighted run (Runs pane)"),
     ("Ctrl-C", "quit; runs keep going in the daemon"),
 ];
@@ -111,8 +113,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, now: i64) {
             }
             spans.extend([
                 details.dim(),
-                "  ·  ^N new · ^O sessions · ^A agent · ^B sidebar · ^G notifications · ? help"
-                    .dim(),
+                "  ·  ^N new · ^O sessions · ^A agent · ^G notifications · ^Y copy · ? help".dim(),
             ]);
             Line::from(spans)
         }
@@ -459,6 +460,28 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup, now: i64) {
                 lines,
             )
         }
+        Popup::Copy(blocks, selected) => {
+            let mut lines = Vec::new();
+            for (index, block) in blocks.iter().enumerate() {
+                if index == *selected {
+                    // All of it, so what's copied has been shown.
+                    let text = copy::shown(block);
+                    let item = text.split('\n').enumerate().map(|(row, line)| {
+                        let marker = if row == 0 { "▸ " } else { "  " };
+                        Line::from(vec![marker.into(), line.to_string().yellow()])
+                    });
+                    let start = lines.len();
+                    lines.extend(item);
+                    highlighted = (start, lines.len() - start);
+                } else {
+                    lines.push(Line::from(format!("  {}", copy::label(block)).dim()));
+                }
+            }
+            (
+                " Copy · Enter copies, then paste it in a shell · Esc ",
+                lines,
+            )
+        }
     };
     let area = frame.area();
     let width = area.width.saturating_sub(4).min(76);
@@ -793,6 +816,19 @@ mod tests {
         let bottom = screen(&mut app, 0);
         assert!(bottom.contains("> prompt 39") && !top_row(&bottom).contains("prompt 39"));
         assert_eq!(app.scroll, 0);
+    }
+
+    #[test]
+    fn the_copy_popup_shows_the_highlighted_block_whole_and_others_in_a_line() {
+        let mut app = App::new(vec![], "default".into(), None);
+        app.popup = Some(Popup::Copy(
+            vec!["first \\\n  --flag\u{202e}".into(), "cat > a\nb".into()],
+            0,
+        ));
+        let shown = screen(&mut app, 0);
+        for text in ["▸ first \\", "    --flag\\u{202e}", "  cat > a …"] {
+            assert!(shown.contains(text), "{text}: {shown}");
+        }
     }
 
     #[test]

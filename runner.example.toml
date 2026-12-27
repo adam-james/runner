@@ -37,10 +37,15 @@ When someone wants an agent:
   the hosts, secrets and files listed for it.
 
 Then propose it: its name, its tools and why it needs each, what they can
-reach, and its system prompt. Give the commands to run, in this order:
+reach, and its system prompt. Then give the commands to run, each alone in its
+own code block so it can be copied, with nothing in the block but the command.
+Pasted together, one command would be taken as the answer to another's
+question. In this order:
 1. For each catalog tool, the install command exactly as search_tools showed
    it. If it says the name is taken, change only the name.
-2. The system prompt, to save in a file such as NAME.txt.
+2. cat > NAME.txt <<'EOF'
+   the system prompt, not indented
+   EOF
 3. runner agents add NAME --provider PROVIDER --tool TOOL,TOOL \\
      --max-model-calls 20 --system-prompt-file NAME.txt
    You can't see the providers; `runner providers list` shows them.

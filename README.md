@@ -170,6 +170,7 @@ table too wide for the pane is shown as one "Header: value" record per row.
 | Ctrl-A | start a new session with another agent |
 | Ctrl-B, or b outside the prompt | hide or show the Sessions and Runs panes, for a wider conversation; Ctrl-O still shows them while picking |
 | Ctrl-G | [notifications](#notifications): Enter opens the run's session at that run and marks it read; r marks one read, R all |
+| Ctrl-Y, or y outside the prompt | [copy a command](#copying-commands) or other code block from the latest reply that has one |
 | ↑/↓, PgUp/PgDn | scroll the conversation (End follows new output) |
 | Tab / Shift-Tab | move between the prompt, Sessions, Runs and Conversation |
 | Esc, then c | cancel the highlighted run in the Runs pane, after a confirmation |
@@ -181,6 +182,29 @@ Cmd-C on macOS or Ctrl-Shift-C on Linux). Paste into the prompt with your
 terminal’s paste shortcut. Multiline pastes stay in the prompt until you press
 Enter to send. The TUI leaves mouse selection to the terminal; use ↑/↓ or
 PgUp/PgDn to scroll the conversation.
+
+#### Copying commands
+
+The agent can suggest commands, but only you can run them. To copy one without
+selecting it by hand:
+
+- In `runner tui`, press Ctrl-Y. It lists the code blocks in the latest reply
+  that has any and shows the highlighted one whole, or its start if it
+  doesn't fit. Enter copies it and moves
+  to the next.
+- In `runner chat`, type `/copy 1`, `/copy 2` and so on, as listed after the
+  reply. Piped input is always sent as prompts.
+
+The line break at the end isn't copied, so a pasted command normally waits for
+you to press Enter. Paste one at a time: `tools add` and `agents add` ask
+questions, and would read the next command as the answer. Read a command before
+you run it, since the model wrote it. A block with control or invisible
+characters is refused, because it isn't what it looks like.
+
+On macOS this uses the system clipboard. Elsewhere, and over SSH, it asks your
+terminal to copy (OSC 52), which some terminals ignore or have turned off; in
+tmux, it needs `set -s set-clipboard on`. If nothing pastes, select the text
+instead.
 
 Queue additional turns while detached with
 `runner run --session SESSION "next prompt" --detach`. A watcher shows
@@ -1027,7 +1051,8 @@ that returns the same results for a query, so it can suggest what a new agent
 would need. No other agent can have it: the daemon refuses a config that says so.
 The example configs' default agent uses it to help you build agents: describe
 one in `runner chat`, and it picks the tools, writes the prompt and gives you
-the `runner tools add` and `runner agents add` commands to review and run.
+the `runner tools add` and `runner agents add` commands to
+[copy](#copying-commands), review and run.
 
 It searches the tools the daemon has loaded and the built-in catalog, and
 only reads: the agent can't call or install what it finds. The provider sees

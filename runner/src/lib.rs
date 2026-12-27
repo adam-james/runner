@@ -3,6 +3,7 @@ pub mod audit;
 pub mod catalog;
 pub mod client;
 pub mod context;
+pub mod copy;
 pub mod db;
 pub mod install;
 pub mod notify;

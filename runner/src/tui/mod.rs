@@ -141,6 +141,14 @@ async fn event_loop(
                         }
                     });
                 }
+                Action::Copy(block) => {
+                    // Between draws, like `Post`.
+                    let msg = match crate::copy::copy(&block) {
+                        Ok(how) => Msg::Notice(how.into()),
+                        Err(error) => Msg::Error(format!("{error:#}")),
+                    };
+                    send.send(msg).ok();
+                }
                 Action::Post(posts) => {
                     // Between draws, so it can't land inside one; an OSC
                     // sequence doesn't move the cursor. A terminal without
