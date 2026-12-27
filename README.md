@@ -429,7 +429,7 @@ no `turn.finished` because the daemon stopped mid-run.
 agent was allowed when the run started, kept after `runner.toml` changes. It
 holds the provider and model, each tool's allowed hosts, header names and the
 hosts they go to (never values), directory, limits and component digest, plus
-host tools, limits and a hash of the system prompt. Its id is the
+limits and a hash of the system prompt. Its id is the
 snapshot's SHA-256, so any change to the config or a component's bytes makes a
 new version. `agents list` shows each agent's current one, and
 [schedules](#schedules) are pinned to them.
@@ -970,18 +970,6 @@ into `runner`; `--catalog PATH` searches another file instead. It's only a
 hint: `tools add` checks the download against the SHA-256, reads what the tool
 asks for from the file itself, and asks you.
 
-With `search_tools = true`, the default agent gets a host `search_tools` tool
-that returns the same results for a query, so it can suggest what a new agent
-would need. No other agent can have it: the daemon refuses a config that says so.
-The example configs' default agent uses it to help you build agents: describe
-one in `runner chat`, and it picks the tools, writes the prompt and gives you
-the `runner tools add` and `runner agents add` commands to review and run.
-
-It searches the tools the daemon has loaded and the built-in catalog, and
-only reads: the agent can't call or install what it finds. The provider sees
-the results, which include configured tools' hosts, header names and
-directories, but never header values. It needs the daemon.
-
 ### Installing a tool from a URL
 
 `runner tools add` downloads a tool someone else built, shows what it asks to
@@ -1105,13 +1093,12 @@ runner agents add notes --provider anthropic --tool read_file,web_search \
   --max-model-calls 20 --system-prompt-file notes.txt
 ```
 
-What it shows comes from the config with the new agent in it and the
-components it names, never from the flags' or prompt's words: its model and
-what the provider reaches, each tool's hosts, headers (names only) and files,
-and the host tools it gets. It ends with everything they reach together. The
-config is checked as the
-daemon would check it, so an unknown tool or provider, or a component
-that doesn't match its pinned SHA-256, is refused before anything is written.
+What it shows comes from the config with the new agent in it and the components
+it names, never from the flags' or prompt's words: its model and what the
+provider reaches, each tool's hosts, headers (names only) and files. It ends
+with everything they reach together. The config is checked as the daemon would
+check it, so an unknown tool or provider, or a component that doesn't match its
+pinned SHA-256, is refused before anything is written.
 
 It works without the daemon and keeps your comments and layout; nothing is
 saved if you say no. `--yes` skips the question, for scripts. `runner config

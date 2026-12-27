@@ -23,7 +23,6 @@ use serde_json::{Value, json};
 use tokio::{net::TcpListener, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
-use crate::context::ExecutionContext;
 use crate::db::{Database, Event, Run, Schedule};
 use tokio::sync::Semaphore;
 
@@ -37,17 +36,6 @@ pub trait Executor: Send + Sync + 'static {
         events: host::EventSink,
         cancel: CancellationToken,
     ) -> BoxFuture<'static, Result<String>>;
-
-    fn execute_with_context(
-        &self,
-        run: Run,
-        transcript: Option<String>,
-        events: host::EventSink,
-        cancel: CancellationToken,
-        _context: Arc<ExecutionContext>,
-    ) -> BoxFuture<'static, Result<String>> {
-        self.execute(run, transcript, events, cancel)
-    }
 
     /// The agent version a run of `agent` would use; see `host::version::pin`. A scheduled run starts only
     /// if they're what its schedule was approved for, so `None` refuses
@@ -103,23 +91,6 @@ impl Executor for WasmExecutor {
             // Dropping the losing branch's future stops the guest at its next epoch yield.
             tokio::select! {
                 result = runtime.run_turn(&run.agent, &run.session_id, transcript.as_deref(), &run.prompt, events) => result.map_err(Into::into),
-                _ = cancel.cancelled() => bail!("run cancelled"),
-            }
-        })
-    }
-
-    fn execute_with_context(
-        &self,
-        run: Run,
-        transcript: Option<String>,
-        events: host::EventSink,
-        cancel: CancellationToken,
-        context: Arc<ExecutionContext>,
-    ) -> BoxFuture<'static, Result<String>> {
-        let runtime = self.current.get();
-        Box::pin(async move {
-            tokio::select! {
-                result = runtime.run_turn_with_context(&run.agent, &run.session_id, transcript.as_deref(), &run.prompt, events, Some(context)) => result.map_err(Into::into),
                 _ = cancel.cancelled() => bail!("run cancelled"),
             }
         })
@@ -1210,7 +1181,6 @@ async fn execute(
     run: Run,
     executor: Arc<dyn Executor>,
     shutdown: CancellationToken,
-    context: Arc<ExecutionContext>,
 ) -> Result<()> {
     // A scheduled run starts only as its schedule was approved: one queued
     // before a restart may otherwise start under a different config.
@@ -1278,7 +1248,7 @@ async fn execute(
     let mut future = Box::pin(
         std::panic::AssertUnwindSafe(async move {
             executor
-                .execute_with_context(execution_run, transcript, sink, execution_cancel, context)
+                .execute(execution_run, transcript, sink, execution_cancel)
                 .await
         })
         .catch_unwind(),
@@ -1380,9 +1350,8 @@ pub async fn worker(
                         }
                     };
                     let id = run.id.clone();
-                    let context = Arc::new(ExecutionContext);
                     let span = tracing::info_span!("run", run = ?run.id, session = ?run.session_id, agent = ?run.agent);
-                    let execution = execute(db.clone(), run, executor.clone(), shutdown.clone(), context);
+                    let execution = execute(db.clone(), run, executor.clone(), shutdown.clone());
                     let job = jobs.spawn(async move {
                         // Held until the run's terminal status is written.
                         let _permit = permit;

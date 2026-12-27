@@ -115,7 +115,7 @@ pub fn grants(versions: &[AgentVersion]) -> Vec<Grant> {
             .filter_map(Value::as_str)
         {
             let access = match tool {
-                // Past runs may have had these retired tools.
+                // Only past runs have host tools.
                 "audit_trail" => "reads other runs' audit trails".into(),
                 "inspect_component" => "reads every configured component's capabilities".into(),
                 "search_tools" => {

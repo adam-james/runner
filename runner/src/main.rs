@@ -851,12 +851,6 @@ async fn components(
         }
         Components::Inspect { name, json } => {
             let Some(component) = components.iter().find(|c| c.name == name) else {
-                if kind == host::inspect::ComponentKind::Tool && name == "search_tools" {
-                    bail!(
-                        "'{name}' is a host tool that finds tools in the config and the \
-                         catalog; it runs no component"
-                    );
-                }
                 let names: Vec<_> = components.iter().map(|c| c.name.as_str()).collect();
                 bail!(
                     "unknown {kind} '{name}'; the daemon has: {}",

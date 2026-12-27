@@ -2,7 +2,7 @@
 //! can be checked against it after `runner.toml` has changed.
 //!
 //! A version is a snapshot of the resolved definition: its provider and
-//! model, every tool's capabilities and component digest, its host tools,
+//! model, every tool's capabilities and component digest, its
 //! limits, and a hash of its system prompt. Its id is the
 //! snapshot's SHA-256, so the same definition always has the same id and any
 //! change, to the config or a component's bytes, makes a new one.
@@ -46,10 +46,10 @@ pub(crate) struct Snapshot<'a> {
     pub provider: ComponentSnapshot<'a>,
     /// By name.
     pub tools: Vec<ComponentSnapshot<'a>>,
-    /// Tools the host provides itself, e.g. `search_tools`, sorted.
-    pub host_tools: Vec<&'a str>,
-    /// Always empty. Agents could once start runs of others; dropping the
-    /// field would make every version new and pause every schedule.
+    /// This and `delegates` are always empty. Agents could once have tools
+    /// built into the host and start runs of others; dropping the fields
+    /// would make every version new and pause every schedule.
+    pub host_tools: [&'a str; 0],
     pub delegates: [&'a str; 0],
     pub max_tokens: u32,
     pub max_model_calls: Option<u32>,

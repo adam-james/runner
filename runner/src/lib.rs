@@ -2,7 +2,6 @@ pub mod agents;
 pub mod audit;
 pub mod catalog;
 pub mod client;
-pub mod context;
 pub mod db;
 pub mod install;
 pub mod notify;

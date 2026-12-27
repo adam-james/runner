@@ -9,11 +9,4 @@ Focus: background agents that are secure and auditable. Nobody is watching a
 background run, so what it may do is fixed before it starts, and the audit log
 is how you find out what happened. Agents are the unit of capability: no separate grant
 system; for narrower access, define a narrower agent.
-
-## Next: an agent can use only the tools in its list
-
-Remove `search_tools` and the default agent's builder prompt so every tool an
-agent has is listed and sandboxed. Use `runner tools search` from the CLI.
-The default agent becomes a plain assistant.
-
-`include_date` stays for now: it grants no access, and scheduled agents use it.
+An agent can use only the tools in its list, and every tool is sandboxed.

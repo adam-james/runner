@@ -30,7 +30,7 @@ Terminal 2 — start chat from the same repository:
 Type exit or press Ctrl-D to leave chat. Press Ctrl-C in Terminal 1 to stop
 the server. Restart the server after changing runner.toml.
 
-In chat, describe an agent you want and the default agent helps you build it.
+Find tools with `runner tools search` and add agents with `runner agents add`.
 All components are built, including Python. runner.full.example.toml has example
 tools and agents to copy into runner.toml.
 INSTRUCTIONS
