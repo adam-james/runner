@@ -256,7 +256,7 @@ async fn poll(
             Ok(sessions) => vec![Msg::Sessions(sessions)],
             Err(error) => vec![Msg::Error(format!("{error:#}"))],
         };
-        msgs.push(match client.notifications(false, true).await {
+        msgs.push(match client.notifications(false).await {
             Ok(notifications) => Msg::Notifications(notifications),
             Err(error) => Msg::Error(format!("{error:#}")),
         });

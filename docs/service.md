@@ -140,7 +140,7 @@ directory; a descriptor left by a crash is replaced at the next startup.
 | `POST /v1/schedules/{id}/approve` | Pin an active or paused schedule to its agents' current versions and make it active: `{"schedule", "changes": [{"agent", "from", "to", "fields"}]}` |
 | `DELETE /v1/schedules/{id}` | Delete it; cancels its occurrence if queued; returns it |
 | `POST /v1/schedules/{id}/notify` | `{"notify": "all" \| "problems" \| "never"}`: which of its runs notify; returns schedule. Creating a schedule takes `notify` too (default `problems`) |
-| `GET /v1/notifications` | Newest first, at most `limit` (1–1000, default 100); `?unread=true` for unread only; `?posting=true` says the client posts new ones itself (below): `[{"id", "run_id", "created_at", "read_at", "schedule_id", "agent", "status", "duration_ms", "alerts", "schedule_status"}]`, with `schedule_id` and `schedule_status` null for a run outside a schedule |
+| `GET /v1/notifications` | Newest first, at most `limit` (1–1000, default 100); `?unread=true` for unread only: `[{"id", "run_id", "created_at", "read_at", "schedule_id", "agent", "status", "duration_ms", "alerts", "schedule_status"}]`, with `schedule_id` and `schedule_status` null for a run outside a schedule |
 | `POST /v1/notifications/{id}/read` | Mark it read: `{"marked": 1}`, or 0 if it already was; 404 if there's none |
 | `POST /v1/notifications/read` | Mark every unread one read: `{"marked": n}` |
 
@@ -210,9 +210,8 @@ separate grant system. Each milestone ships something usable on its own;
    alerts (done, in the summary). Audit records, and the agent versions they
    reference, are kept with their runs, so a summary can be recomputed whenever
    a background run is reviewed.
-   The user is notified in the foreground when a background run finishes,
-   fails, or raises an alert, as a desktop notification and in the TUI; each
-   schedule chooses every finish, only failures and alerts, or never.
+   The TUI shows notifications when a background run ends. Each schedule
+   chooses every finish, only failures and alerts, or never.
    Notifications are durable records, so none are lost while no client is
    connected, and their text is written by the host (task, outcome, duration,
    flags), never taken from the model's reply, which a prompt injection could
@@ -302,34 +301,17 @@ holds the model's reply or the run's error, which a prompt injection could
 steer. Notifications stay until read. Runs that ended before notifications
 existed count as checked, so upgrading notifies about nothing old.
 
-After checking, the notifier posts each notification it hasn't yet to the
-desktop (unless `[notifications] desktop = false`), skipping ones already
-read, and marks it posted (`delivered_at`) whether or not posting worked: it
-stays stored either way, and a desktop that can't show notifications would
-only fail again. More than three waiting at once are posted as one. A failed
-post is logged once until posting works again. Notifications from before
-desktop posting existed count as posted. Posting is macOS only for now, to
-Notification Center, in-process through the `notify-rust` crate (posting as
-Terminal, set explicitly so the crate doesn't look an app up with
-AppleScript); no command is run. `sound` is `default` (the default), a
-sound's name, or `""` for none. The crate doesn't report a failed post, so
-nothing is logged then. On other OSes nothing is posted or marked posted.
-
 The TUI lists `GET /v1/notifications` with its other polling, once a second,
 and marks one read when it's opened. It shows only the stored fields.
 
 The TUI also posts each unread notification that arrives while it's open
-through its terminal, as OSC 9 (`ESC ] 9 ; text BEL`), with the same title
-and body as the daemon's post on one line; more than three at once are
+through its terminal as OSC 9 (`ESC ] 9 ; text BEL`), with the title and
+body on one line. More than three notifications at once are
 posted as one. A click goes to the terminal's own window and tab, where
 supported (Ghostty, iTerm2, kitty, WezTerm; any OS), and other terminals
 ignore it. Control characters are dropped from the text, so nothing in it
 can end the sequence. It's written between draws, not inside one. Inside
-tmux it's swallowed unless passed through. The TUI lists with
-`?posting=true`, and for five seconds after a listing like that the notifier
-marks waiting notifications posted without posting them, so one
-notification isn't two banners. A notification stored just as the last TUI
-quits may then not be posted by either; it stays stored to read.
+tmux it is swallowed unless passed through.
 
 ## Host activity logs
 

@@ -68,38 +68,6 @@ struct RunnerConfig {
     /// Must include `default`.
     #[serde(default)]
     agents: BTreeMap<String, AgentConfig>,
-    #[serde(default)]
-    notifications: NotificationsConfig,
-}
-
-/// The `[notifications]` table: how the daemon tells the user a run ended.
-#[derive(Clone, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NotificationsConfig {
-    /// Post each notification to macOS Notification Center.
-    #[serde(default = "desktop_default")]
-    desktop: bool,
-    /// The sound they play: `default`, a sound's name (e.g. `Glass`), or
-    /// `""` for none.
-    #[serde(default = "sound_default")]
-    sound: String,
-}
-
-fn desktop_default() -> bool {
-    true
-}
-
-fn sound_default() -> String {
-    "default".into()
-}
-
-impl Default for NotificationsConfig {
-    fn default() -> Self {
-        Self {
-            desktop: desktop_default(),
-            sound: sound_default(),
-        }
-    }
 }
 
 /// One `[agents.<name>]` table.
@@ -1506,17 +1474,6 @@ impl Runtime {
         dirs_exclude(&self.config, protected)
     }
 
-    /// Whether notifications are posted to the desktop (`[notifications]
-    /// desktop`, on by default).
-    pub fn desktop_notifications(&self) -> bool {
-        self.config.notifications.desktop
-    }
-
-    /// The sound desktop notifications play, or `None` for silence.
-    pub fn notification_sound(&self) -> Option<&str> {
-        Some(self.config.notifications.sound.as_str()).filter(|sound| !sound.is_empty())
-    }
-
     fn component(&self, path: &str) -> Result<Component> {
         self.components
             .get(path)
@@ -2635,24 +2592,12 @@ mod tests {
     }
 
     #[test]
-    fn desktop_notifications_are_on_unless_turned_off() {
-        let config = |toml: &str| toml::from_str::<RunnerConfig>(toml);
-        assert!(config("").unwrap().notifications.desktop);
-        assert!(config("[notifications]").unwrap().notifications.desktop);
+    fn retired_desktop_settings_are_rejected() {
+        let error = toml::from_str::<RunnerConfig>("[notifications]\ndesktop = false")
+            .err()
+            .unwrap();
         assert!(
-            !config("[notifications]\ndesktop = false")
-                .unwrap()
-                .notifications
-                .desktop
-        );
-        assert_eq!(config("").unwrap().notifications.sound, "default");
-        let silent = config("[notifications]\nsound = \"\"")
-            .unwrap()
-            .notifications;
-        assert_eq!(silent.sound, "");
-        let error = config("[notifications]\nbadge = true").err().unwrap();
-        assert!(
-            error.to_string().contains("unknown field `badge`"),
+            error.to_string().contains("unknown field `notifications`"),
             "{error}"
         );
     }

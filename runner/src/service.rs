@@ -138,8 +138,6 @@ pub struct Service {
     catalog: Arc<std::sync::RwLock<Arc<Catalog>>>,
     /// Reloads the config, if this service was started from one.
     reloader: Option<Arc<Reloader>>,
-    /// When a client last listed notifications saying it posts them itself.
-    posting: Arc<crate::notify::ClientPosting>,
 }
 
 /// The config as the API serves it, from one load of it.
@@ -169,31 +167,19 @@ pub struct Reloader {
     config: String,
     data_dir: PathBuf,
     runtime: CurrentRuntime,
-    /// The `[notifications]` settings the daemon started with, which a
-    /// reload doesn't change.
-    notifications: (bool, Option<String>),
     /// One reload at a time.
     lock: tokio::sync::Mutex<()>,
 }
 
 impl Reloader {
     pub fn new(config: &str, data_dir: &Path, runtime: CurrentRuntime) -> Self {
-        let notifications = notification_settings(&runtime.get());
         Self {
             config: config.to_string(),
             data_dir: data_dir.to_path_buf(),
             runtime,
-            notifications,
             lock: tokio::sync::Mutex::new(()),
         }
     }
-}
-
-fn notification_settings(runtime: &host::Runtime) -> (bool, Option<String>) {
-    (
-        runtime.desktop_notifications(),
-        runtime.notification_sound().map(String::from),
-    )
 }
 
 #[derive(Serialize, Deserialize)]
@@ -318,9 +304,6 @@ struct NotificationFilter {
     unread: bool,
     #[serde(default = "default_notification_limit")]
     limit: usize,
-    /// The client posts new notifications itself, so the daemon doesn't.
-    #[serde(default)]
-    posting: bool,
 }
 
 fn default_notification_limit() -> usize {
@@ -404,7 +387,6 @@ impl Service {
                 ..Catalog::default()
             }))),
             reloader: None,
-            posting: Arc::default(),
         }
     }
 
@@ -421,13 +403,6 @@ impl Service {
     /// Serve `POST /v1/config/reload` with `reloader`.
     pub fn with_reloader(mut self, reloader: Reloader) -> Self {
         self.reloader = Some(Arc::new(reloader));
-        self
-    }
-
-    /// Record clients that post notifications themselves in `posting`, for
-    /// the notifier.
-    pub fn with_posting(mut self, posting: Arc<crate::notify::ClientPosting>) -> Self {
-        self.posting = posting;
         self
     }
 
@@ -973,10 +948,6 @@ async fn reload_config(State(s): State<Service>) -> Result<Json<ConfigReload>, A
             },
         });
     }
-    let mut notes = Vec::new();
-    if notification_settings(&runtime) != reloader.notifications {
-        notes.push("[notifications] changed; restart the daemon to apply that".to_string());
-    }
     // As at startup, so `schedules list` shows them before they're due.
     let agents = new.agents.clone();
     let paused = s
@@ -998,7 +969,7 @@ async fn reload_config(State(s): State<Service>) -> Result<Json<ConfigReload>, A
         config: reloader.config.clone(),
         changes,
         paused_schedules: paused,
-        notes,
+        notes: Vec::new(),
     };
     tracing::info!(
         changes = ?reload.changes.iter().map(|c| &c.agent).collect::<Vec<_>>(),
@@ -1023,8 +994,7 @@ async fn set_schedule_notify(
 }
 
 /// Notifications, newest first: unread ones only with `?unread=true`, at
-/// most `limit` (1–1000, default 100). `?posting=true` says the client
-/// posts new ones itself, so the daemon leaves them to it for a while.
+/// most `limit` (1–1000, default 100).
 async fn list_notifications(
     State(s): State<Service>,
     Query(filter): Query<NotificationFilter>,
@@ -1034,9 +1004,6 @@ async fn list_notifications(
             StatusCode::BAD_REQUEST,
             "limit must be between 1 and 1000".into(),
         ));
-    }
-    if filter.posting {
-        s.posting.seen();
     }
     Ok(Json(
         s.db.blocking(move |db| db.notifications(filter.unread, filter.limit))
@@ -1442,25 +1409,6 @@ async fn contain(
     None
 }
 
-/// Where the notifier posts, if desktop notifications are on: nowhere but
-/// macOS for now.
-fn desktop(runtime: &host::Runtime) -> Option<Arc<dyn crate::notify::Desktop>> {
-    if !runtime.desktop_notifications() {
-        return None;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        Some(Arc::new(crate::notify::SystemDesktop {
-            sound: runtime.notification_sound().map(String::from),
-        }))
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        tracing::info!("desktop notifications are macOS only; see `runner notifications`");
-        None
-    }
-}
-
 pub async fn serve(config: &str, data_dir: &Path, concurrency: usize) -> Result<()> {
     if concurrency == 0 {
         bail!("concurrency must be positive");
@@ -1489,29 +1437,21 @@ pub async fn serve(config: &str, data_dir: &Path, concurrency: usize) -> Result<
         token: token.clone(),
     };
     instance.publish(&info)?;
-    let posting = Arc::new(crate::notify::ClientPosting::default());
     let current = CurrentRuntime::new(runtime.clone());
     let service = Service::new(db.clone(), token, runtime.agents())
         .with_components(runtime.capabilities())
         .with_versions(runtime.agent_versions())
-        .with_reloader(Reloader::new(config, data_dir, current.clone()))
-        .with_posting(posting.clone());
+        .with_reloader(Reloader::new(config, data_dir, current.clone()));
     let shutdown = CancellationToken::new();
     let worker_stop = shutdown.clone();
     let http_stop = shutdown.clone();
-    let desktop = desktop(&runtime);
     let executor: Arc<dyn Executor> = Arc::new(WasmExecutor::with_current(current));
     let scheduler = tokio::spawn(crate::schedule::scheduler(
         db.clone(),
         executor.clone(),
         shutdown.clone(),
     ));
-    let notifier = tokio::spawn(crate::notify::notifier(
-        db.clone(),
-        desktop,
-        posting,
-        shutdown.clone(),
-    ));
+    let notifier = tokio::spawn(crate::notify::notifier(db.clone(), shutdown.clone()));
     let worker = worker(db, executor, concurrency, worker_stop);
     let http =
         axum::serve(listener, service.router()).with_graceful_shutdown(http_stop.cancelled_owned());

@@ -11,17 +11,8 @@
 //! message in what looks like a trusted system notice. The few
 //! guest-influenced strings in alerts (hosts, tool names) stay JSON-quoted.
 //!
-//! Each notification is also posted to the desktop once, unless
-//! `[notifications] desktop = false`, on macOS only: to Notification
-//! Center, in-process through `notify-rust`, never by running a command.
-//! Its text is plain strings, with no script or markup to escape from.
-//!
-//! `runner tui` also posts new ones through its terminal, with OSC 9, so a
-//! click goes to its own window and tab. While a TUI is doing that, the
-//! daemon marks notifications posted without posting them, so one
-//! notification isn't two banners.
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+//! The TUI sends new notifications through its terminal using OSC 9.
+use std::time::Duration;
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -32,11 +23,6 @@ use crate::summary::{Alert, Summary};
 
 /// How often ended runs are looked for.
 const TICK: Duration = Duration::from_secs(1);
-
-/// How long after a client last said it posts notifications itself the
-/// daemon leaves posting to it. The TUI says so on every listing, once a
-/// second.
-const CLIENT_POSTS_FOR: Duration = Duration::from_secs(5);
 
 /// When runs notify: `all` of them, only `problems` (a run that didn't
 /// complete, i.e. failed, was interrupted or was cancelled, or that raised an
@@ -145,20 +131,9 @@ pub fn render(notifications: &[Notification]) -> String {
     out
 }
 
-/// Checks each run once it has ended and stores the
-/// notification its level wants, then posts new ones to `desktop`, if
-/// there is one, until `shutdown`. Runs that ended while the daemon was
-/// stopped are checked when it starts.
-pub async fn notifier(
-    db: Database,
-    desktop: Option<Arc<dyn Desktop>>,
-    posting: Arc<ClientPosting>,
-    shutdown: CancellationToken,
-) {
+/// Store notifications for ended runs, including runs that ended while the daemon was stopped.
+pub async fn notifier(db: Database, shutdown: CancellationToken) {
     let mut tick = tokio::time::interval(TICK);
-    // Whether the last post failed, so a desktop that can't show
-    // notifications is logged about once rather than on every one.
-    let mut failing = false;
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => break,
@@ -173,88 +148,16 @@ pub async fn notifier(
                     // Transient (e.g. SQLITE_BUSY); unchecked runs stay unchecked.
                     Err(_) => tracing::error!("could not check ended runs for notifications"),
                 }
-                let Some(desktop) = desktop.clone() else { continue };
-                if posting.active() {
-                    if db.blocking(|db| hand_off(&db)).await.is_err() {
-                        tracing::error!("could not mark notifications posted by a client");
-                    }
-                    continue;
-                }
-                match db.blocking(move |db| deliver(&db, desktop.as_ref())).await {
-                    Ok(None) => failing = false,
-                    Ok(Some(error)) => {
-                        if !failing {
-                            tracing::warn!(error = %error, "could not post a desktop \
-                                notification; it's still stored (runner notifications)");
-                        }
-                        failing = true;
-                    }
-                    Err(_) => tracing::error!("could not read notifications to post"),
-                }
             }
         }
     }
 }
 
-/// Where desktop notifications are posted.
-pub trait Desktop: Send + Sync {
-    fn post(&self, title: &str, body: &str) -> Result<()>;
-}
-
-/// When a client, i.e. the TUI, last said it posts notifications itself.
-#[derive(Default)]
-pub struct ClientPosting(std::sync::Mutex<Option<Instant>>);
-
-impl ClientPosting {
-    /// A client says it's posting.
-    pub fn seen(&self) {
-        *self.0.lock().unwrap() = Some(Instant::now());
-    }
-
-    /// Whether a client said so within `CLIENT_POSTS_FOR`.
-    pub fn active(&self) -> bool {
-        self.0
-            .lock()
-            .unwrap()
-            .is_some_and(|at| at.elapsed() < CLIENT_POSTS_FOR)
-    }
-}
-
-/// More notifications than this waiting at once, e.g. after the daemon
-/// was stopped a while, are posted as one.
+/// The TUI groups larger batches into one terminal notification.
 pub const MAX_POSTED: usize = 3;
 
 /// The longest a notification's body gets, in characters.
 const MAX_BODY: usize = 300;
-
-/// Posts each notification not yet posted to `desktop`, unless it's already
-/// been read, and marks it posted. A failed post is marked too: it's still
-/// stored, and retrying a desktop that can't show notifications would only
-/// fail again. Returns the last failure, if any.
-pub fn deliver(db: &Database, desktop: &dyn Desktop) -> Result<Option<anyhow::Error>> {
-    let waiting = db.undelivered()?;
-    let ids: Vec<i64> = waiting.iter().map(|n| n.id).collect();
-    let unread: Vec<_> = waiting
-        .iter()
-        .filter(|n| n.read_at.is_none())
-        .map(|n| &n.note)
-        .collect();
-    let mut failure = None;
-    for (title, body) in posts(&unread) {
-        if let Err(error) = desktop.post(&title, &body) {
-            failure = Some(error);
-        }
-    }
-    db.mark_delivered(&ids)?;
-    Ok(failure)
-}
-
-/// Marks each notification not yet posted as posted, without posting it:
-/// a client is posting them itself.
-pub fn hand_off(db: &Database) -> Result<()> {
-    let ids: Vec<i64> = db.undelivered()?.iter().map(|n| n.id).collect();
-    db.mark_delivered(&ids)
-}
 
 /// The (title, body) each of `notes` is posted with, or one for them all
 /// if there are more than `MAX_POSTED`.
@@ -302,41 +205,6 @@ pub fn body(note: &Note) -> String {
     match body.char_indices().nth(MAX_BODY) {
         Some((cut, _)) => format!("{}…", &body[..cut]),
         None => body,
-    }
-}
-
-/// macOS Notification Center, posted in-process, playing `sound`
-/// (`default` or a sound's name) if any.
-#[cfg(target_os = "macos")]
-pub struct SystemDesktop {
-    pub sound: Option<String>,
-}
-
-/// Which app notifications post as. Set explicitly, since the crate's
-/// default looks one up by running an AppleScript.
-#[cfg(target_os = "macos")]
-const MACOS_APP: &str = "com.apple.Terminal";
-
-#[cfg(target_os = "macos")]
-impl Desktop for SystemDesktop {
-    fn post(&self, title: &str, body: &str) -> Result<()> {
-        static APP: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
-        if let Err(error) =
-            APP.get_or_init(|| notify_rust::set_application(MACOS_APP).map_err(|e| e.to_string()))
-        {
-            bail!("posting as {MACOS_APP}: {error}");
-        }
-        let mut notification = notify_rust::Notification::new();
-        notification.appname("runner").summary(title).body(body);
-        match self.sound.as_deref() {
-            Some("default") => notification.sound_name("NSUserNotificationDefaultSoundName"),
-            Some(sound) => notification.sound_name(sound),
-            None => &mut notification,
-        };
-        // This posts when the handle drops, and the crate keeps any error
-        // to itself.
-        notification.show()?;
-        Ok(())
     }
 }
 
@@ -482,99 +350,16 @@ mod tests {
         assert_eq!(serde_json::from_value::<Note>(old).unwrap(), n.note);
     }
 
-    /// Records each post, failing them all if `fail` is set.
-    #[derive(Default)]
-    struct FakeDesktop {
-        posts: std::sync::Mutex<Vec<(String, String)>>,
-        fail: bool,
-    }
-
-    impl Desktop for FakeDesktop {
-        fn post(&self, title: &str, body: &str) -> Result<()> {
-            self.posts.lock().unwrap().push((title.into(), body.into()));
-            if self.fail {
-                bail!("no notification server");
-            }
-            Ok(())
-        }
-    }
-
-    impl FakeDesktop {
-        fn take(&self) -> Vec<(String, String)> {
-            std::mem::take(&mut self.posts.lock().unwrap())
-        }
-    }
-
-    /// `n` notifications in a fresh database, each for a failed run that
-    /// raised one alert.
-    fn notified(n: usize) -> (tempfile::TempDir, Database, Vec<Notification>) {
-        let dir = tempfile::tempdir().unwrap();
-        let db = Database::open(&dir.path().join("state.sqlite3")).unwrap();
-        let stored = (0..n)
-            .map(|_| {
-                let run = db.submit(None, "default".into(), "p".into(), 60).unwrap();
-                let note = super::note(&run_with(&run.id), None, &summary(&["denied"]), None);
-                db.record_notification(&run.id, note).unwrap().unwrap()
-            })
-            .collect();
-        (dir, db, stored)
-    }
-
-    fn run_with(id: &str) -> Run {
-        Run {
-            id: id.into(),
-            schedule_id: None,
-            ..run("failed")
-        }
-    }
-
-    #[test]
-    fn each_notification_is_posted_to_the_desktop_once() {
-        let (_dir, db, _) = notified(2);
-        let desktop = FakeDesktop::default();
-        assert!(deliver(&db, &desktop).unwrap().is_none());
-        let post = (
-            "runner: run (agent researcher): failed, 1 alert".to_string(),
-            "denied: denied happened".to_string(),
-        );
-        assert_eq!(desktop.take(), [post.clone(), post]);
-        deliver(&db, &desktop).unwrap();
-        assert!(desktop.take().is_empty());
-
-        // One already read isn't posted.
-        let (_dir, db, stored_read) = notified(1);
-        db.mark_read(Some(stored_read[0].id)).unwrap();
-        deliver(&db, &desktop).unwrap();
-        assert!(desktop.take().is_empty());
-        assert!(db.undelivered().unwrap().is_empty());
-    }
-
     #[test]
     fn many_waiting_notifications_are_posted_as_one() {
-        let (_dir, db, _) = notified(MAX_POSTED + 1);
-        let desktop = FakeDesktop::default();
-        deliver(&db, &desktop).unwrap();
+        let note = note(&run("failed"), None, &summary(&[]), None).unwrap();
         assert_eq!(
-            desktop.take(),
+            posts(&[&note; MAX_POSTED + 1]),
             [(
                 format!("runner: {} new notifications", MAX_POSTED + 1),
                 "Run `runner notifications` to see them.".to_string()
             )]
         );
-    }
-
-    #[test]
-    fn notifications_a_client_posts_are_marked_posted_without_posting() {
-        let (_dir, db, _) = notified(2);
-        hand_off(&db).unwrap();
-        let desktop = FakeDesktop::default();
-        deliver(&db, &desktop).unwrap();
-        assert!(desktop.take().is_empty());
-
-        let posting = ClientPosting::default();
-        assert!(!posting.active());
-        posting.seen();
-        assert!(posting.active());
     }
 
     #[test]
@@ -589,22 +374,6 @@ mod tests {
         // An ESC, BEL or C1 terminator in the text can't end the sequence.
         let text = osc9("t\x07\x1b]9;fake\x1b\\", "b\u{9c}\r\n\n");
         assert_eq!(text, "\x1b]9;t]9;fake\\ · b\x07");
-    }
-
-    #[test]
-    fn a_failed_post_is_reported_and_not_retried() {
-        let (_dir, db, _) = notified(1);
-        let desktop = FakeDesktop {
-            fail: true,
-            ..Default::default()
-        };
-        let error = deliver(&db, &desktop).unwrap().unwrap();
-        assert_eq!(error.to_string(), "no notification server");
-        assert_eq!(desktop.take().len(), 1);
-        assert!(deliver(&db, &desktop).unwrap().is_none());
-        assert!(desktop.take().is_empty());
-        // It's still there to read.
-        assert_eq!(db.notifications(true, 10).unwrap().len(), 1);
     }
 
     #[test]

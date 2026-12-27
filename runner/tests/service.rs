@@ -91,7 +91,6 @@ struct Harness {
     _dir: tempfile::TempDir,
     db: Database,
     executor: Arc<FakeExecutor>,
-    posting: Arc<runner::notify::ClientPosting>,
     client: Client,
     url: String,
     stop: CancellationToken,
@@ -113,7 +112,6 @@ impl Harness {
         ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let posting = Arc::new(runner::notify::ClientPosting::default());
         let service = Service::new(
             db.clone(),
             "test-token".into(),
@@ -129,8 +127,7 @@ impl Harness {
                     tool_access: Default::default(),
                 })
                 .into(),
-        )
-        .with_posting(posting.clone());
+        );
         let http = tokio::spawn(async move {
             axum::serve(listener, service.router()).await.unwrap();
         });
@@ -138,7 +135,6 @@ impl Harness {
             _dir: dir,
             db,
             executor,
-            posting,
             client: Client::builder().no_proxy().build().unwrap(),
             url,
             stop,
@@ -1842,7 +1838,7 @@ fn a_version_6_database_gains_schedules_and_keeps_its_agent_versions() {
 }
 
 #[test]
-fn a_version_9_databases_notifications_count_as_posted() {
+fn removing_desktop_delivery_preserves_unread_notifications() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.sqlite3");
     let db = Database::open(&path).unwrap();
@@ -1857,19 +1853,24 @@ fn a_version_9_databases_notifications_count_as_posted() {
         .unwrap()
         .unwrap();
     drop(db);
-    // What a daemon from before desktop notifications left behind.
     let conn = rusqlite::Connection::open(&path).unwrap();
-    as_version_10(&conn);
     conn.execute_batch(
-        "DROP INDEX undelivered_notifications;
-         ALTER TABLE notifications DROP COLUMN delivered_at;
-         PRAGMA user_version=9;",
+        "ALTER TABLE notifications ADD COLUMN delivered_at INTEGER;
+         CREATE INDEX undelivered_notifications ON notifications(id) WHERE delivered_at IS NULL;
+         UPDATE notifications SET delivered_at=created_at;
+         PRAGMA user_version=12;",
     )
     .unwrap();
     drop(conn);
     let db = Database::open(&path).unwrap();
-    // Upgrading doesn't post every old notification at once.
-    assert!(db.undelivered().unwrap().is_empty());
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    assert!(
+        !conn
+            .prepare("SELECT * FROM notifications")
+            .unwrap()
+            .column_names()
+            .contains(&"delivered_at")
+    );
     assert_eq!(db.notifications(true, 10).unwrap().len(), 1);
 }
 
@@ -2188,14 +2189,6 @@ async fn notifications_are_listed_newest_first_until_read() {
         list("/v1/notifications?limit=0").await.0,
         StatusCode::BAD_REQUEST
     );
-    // A client that posts them itself says so, and the notifier leaves
-    // posting to it.
-    assert!(!h.posting.active());
-    assert_eq!(
-        list("/v1/notifications?posting=true").await.0,
-        StatusCode::OK
-    );
-    assert!(h.posting.active());
     let (status, _) = h
         .api(
             reqwest::Method::POST,
