@@ -145,9 +145,6 @@ impl Request {
 /// starting. `data_dir` is the daemon's, which no tool may be given.
 pub async fn inspect(name: &str, path: &Path, bytes: Vec<u8>, data_dir: &Path) -> Result<Request> {
     crate::validate_table_key("tool", name)?;
-    if name == crate::search::TOOL {
-        bail!("'{name}' is the name of a host tool; pick another");
-    }
     check_tool(&bytes)?;
     let imports = crate::component::imports(&bytes)?;
     let text = manifest(&bytes)?;

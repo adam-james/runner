@@ -1,10 +1,13 @@
+//! What a component file says about itself, read without giving it anything:
+//! its imports, and its own description of what it's for.
+
 use crate::ComponentConfig;
 use wasmparser::{Parser, Payload};
 use wasmtime::{Error, Result};
 
 /// Run only `describe`, in a fresh sandbox with no configured capabilities.
 /// Fuel bounds CPU-bound guests, including component initialization; the timer
-/// also bounds guests waiting on WASI. Failures must not hide the static report.
+/// also bounds guests waiting on WASI. `None` if it fails, so callers can show the rest.
 pub(crate) async fn purpose(bytes: &[u8]) -> Option<String> {
     let bytes = bytes.to_vec();
     describe_within_limits(async {
@@ -22,20 +25,6 @@ pub(crate) async fn purpose(bytes: &[u8]) -> Option<String> {
         })
         .await
         .map_err(|e| Error::msg(e.to_string()))?
-    })
-    .await
-}
-
-/// `purpose` for a component a runtime already compiled, on its engine. That
-/// has no fuel, but its epochs make a CPU-bound guest yield to the timer.
-pub(crate) async fn loaded_purpose(
-    engine: &wasmtime::Engine,
-    component: &wasmtime::component::Component,
-) -> Option<String> {
-    describe_within_limits(async {
-        let (pre, mut store) = bare_sandbox(engine, component)?;
-        crate::Runtime::control_store(&mut store);
-        Ok((pre, store))
     })
     .await
 }

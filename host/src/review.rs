@@ -1,8 +1,8 @@
 //! What the config's tools are, for `runner tools search`, and what an
 //! agent definition could reach, for `runner agents add` to show
-//! before the definition is saved: its provider and tools, and the host tools
-//! it gets, from the config and its components' imports. Like `inspect`, for
-//! people to read, never for enforcement.
+//! before the definition is saved: its provider and tools, from the config and
+//! its components' imports. Like `inspect`, for people to read, never for
+//! enforcement.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -73,9 +73,6 @@ pub async fn agent(text: &str, agent: &str) -> Result<String> {
         list(headers.into_iter().collect()),
         list(files.into_iter().collect()),
     );
-    if definition.search_tools {
-        out += "  Host:    reads data the host keeps; see host tools above\n";
-    }
     Ok(out)
 }
 
@@ -176,14 +173,6 @@ fn describe(name: &str, definition: &AgentDefinition, components: &Components) -
             .collect::<Vec<_>>()
             .join("\n             ")
     };
-    let host = if definition.search_tools {
-        format!(
-            "{}: reads what every configured tool does and may reach, and the tool catalog",
-            crate::search::TOOL
-        )
-    } else {
-        "none".to_string()
-    };
     let mut limits = vec![format!("max_tokens {}", definition.max_tokens)];
     if let Some(calls) = definition.max_model_calls {
         limits.push(format!("max_model_calls {calls}"));
@@ -193,7 +182,7 @@ fn describe(name: &str, definition: &AgentDefinition, components: &Components) -
     }
     format!(
         "Agent '{name}'\n  Model:      {} from provider {}: {}\n  Prompt:     {prompt}\n  \
-         Tools:      {tools}\n  Host tools: {host}\n  Limits:     {}\n",
+         Tools:      {tools}\n  Limits:     {}\n",
         definition.model(),
         definition.provider_name,
         provider.summary(),

@@ -169,12 +169,6 @@ pub async fn search(query: &str, config: &Path, catalog: Option<&Path>, json: bo
     Ok(())
 }
 
-/// What `search` prints, for the default agent's `search_tools` tool:
-/// from `installed` and the built-in catalog.
-pub(crate) fn answer(query: &str, installed: Vec<Installed>) -> Result<String> {
-    Ok(results(query, installed, parse(BUILT_IN)?))
-}
-
 fn results(query: &str, installed: Vec<Installed>, entries: Vec<Entry>) -> String {
     let taken: Vec<String> = installed.iter().map(|tool| tool.name.clone()).collect();
     let (installed, entries) = find(query, installed, entries);

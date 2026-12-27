@@ -1,13 +1,11 @@
 mod activity;
 mod audit;
 mod component;
-pub mod context;
 mod filesystem;
 pub mod inspect;
 pub mod install;
 mod linking;
 pub mod review;
-mod search;
 mod transcript;
 pub mod version;
 
@@ -81,11 +79,6 @@ struct AgentConfig {
     /// Tools by their configured table keys. Omitted means none.
     #[serde(default)]
     tools: Vec<String>,
-    /// Grants the host's `search_tools` tool, which finds tools in the
-    /// config and the catalog. Only the default agent, which helps build
-    /// others, may have it. Needs the service.
-    #[serde(default)]
-    search_tools: bool,
     /// The system prompt sent with each model request; without one,
     /// `DEFAULT_SYSTEM_PROMPT`.
     system_prompt: Option<String>,
@@ -106,7 +99,6 @@ struct AgentDefinition {
     provider_name: String,
     provider: ProviderConfig,
     tools: BTreeMap<String, ComponentConfig>,
-    search_tools: bool,
     system_prompt: Option<String>,
     include_date: bool,
     max_tokens: u32,
@@ -117,14 +109,6 @@ impl AgentDefinition {
     /// Always set: `resolve_agents` rejects definitions without a model.
     fn model(&self) -> &str {
         self.provider.model.as_deref().unwrap_or_default()
-    }
-
-    /// The tools the host provides it itself, sorted.
-    fn host_tools(&self) -> Vec<&'static str> {
-        self.search_tools
-            .then_some(search::TOOL)
-            .into_iter()
-            .collect()
     }
 }
 
@@ -144,7 +128,7 @@ pub struct AgentInfo {
     #[serde(default)]
     pub version: String,
     /// A one-line summary of what each of `tools` can reach, by tool name;
-    /// see `inspect::Capabilities::summary`. Host tools aren't listed.
+    /// see `inspect::Capabilities::summary`.
     #[serde(default)]
     pub tool_access: BTreeMap<String, String>,
 }
@@ -167,9 +151,6 @@ fn validate_table_key(kind: &str, name: &str) -> Result<()> {
 fn resolve_agents(config: &RunnerConfig) -> Result<BTreeMap<String, AgentDefinition>> {
     for name in config.tools.keys() {
         validate_table_key("tool", name)?;
-        if name == search::TOOL {
-            bail!("tool name '{name}' is reserved for a host tool");
-        }
     }
     for name in config.providers.keys() {
         validate_table_key("provider", name)?;
@@ -180,9 +161,6 @@ fn resolve_agents(config: &RunnerConfig) -> Result<BTreeMap<String, AgentDefinit
     let mut agents = BTreeMap::new();
     for (name, agent) in &config.agents {
         validate_name("agent name", name)?;
-        if agent.search_tools && name != DEFAULT_AGENT {
-            bail!("agent '{name}': only [agents.{DEFAULT_AGENT}] can have `search_tools`");
-        }
         if agent.max_tokens == Some(0) || agent.max_model_calls == Some(0) {
             bail!("agent '{name}': `max_tokens` and `max_model_calls` must be at least 1");
         }
@@ -228,7 +206,6 @@ fn resolve_agents(config: &RunnerConfig) -> Result<BTreeMap<String, AgentDefinit
                 provider_name: agent.provider.clone(),
                 provider,
                 tools,
-                search_tools: agent.search_tools,
                 system_prompt: agent.system_prompt.clone(),
                 include_date: agent.include_date,
                 max_tokens: agent.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
@@ -954,8 +931,6 @@ struct SessionComponents {
     tools: HashMap<String, ToolHandle>,
     /// Shared with every store above, which record into the running turn's trail.
     audit: audit::AuditCell,
-    /// Set for definitions with `search_tools`.
-    searcher: Option<search::Loaded>,
 }
 
 fn sort_tool_definitions(definitions: &mut [ToolDefinition]) {
@@ -987,7 +962,6 @@ impl SessionComponents {
         mut history: Vec<Message>,
         prompt: String,
         events: &EventSink,
-        context: Option<&dyn context::RunContext>,
     ) -> Result<Vec<Message>, String> {
         let system = definition
             .system_prompt
@@ -1038,7 +1012,7 @@ impl SessionComponents {
             for block in &response.content {
                 if let ContentBlock::ToolUse(tool_use) = block {
                     let result = self
-                        .call_tool(&tool_use.name, &tool_use.input_json, events, context)
+                        .call_tool(&tool_use.name, &tool_use.input_json, events)
                         .await;
                     tool_results.push(ContentBlock::ToolResult(ToolResultBlock {
                         tool_use_id: tool_use.id.clone(),
@@ -1090,7 +1064,6 @@ impl SessionComponents {
         name: &str,
         input: &str,
         events: &EventSink,
-        context: Option<&dyn context::RunContext>,
     ) -> Result<String, String> {
         events(serde_json::json!({"kind":"tool_started", "name":name, "input":input}));
         let start = std::time::Instant::now();
@@ -1098,17 +1071,10 @@ impl SessionComponents {
             tool = ?activity::bounded_name(name),
             component = ?self.tools.get(name).map(|tool| &tool.config.path));
         let guard = activity::Activity::new(span.clone(), "tool");
-        let searcher = (name == search::TOOL)
-            .then(|| self.searcher.clone())
-            .flatten();
         let component = match self.tools.get(name) {
             Some(tool) => tool.audit.id.clone(),
             None => Arc::new(audit::ComponentId {
-                kind: if searcher.is_some() {
-                    "host"
-                } else {
-                    "unknown"
-                },
+                kind: "unknown",
                 name: name.to_string(),
                 digest: None,
             }),
@@ -1119,24 +1085,16 @@ impl SessionComponents {
                 return Err("refused: this turn's audit log is full".to_string());
             };
             ticket.field("input_bytes", input.len());
-            let (result, decision, outcome) = if let Some(loaded) = searcher {
-                let result = search::call(context, &loaded, input)
-                    .await
-                    .map(cap_tool_output);
-                let outcome = if result.is_ok() { "ok" } else { "error" };
-                (result, audit::Decision::Allowed, outcome)
-            } else {
-                match self.tools.get_mut(name) {
-                    Some(tool) => {
-                        let (result, outcome) = tool.call(input).await;
-                        (result, audit::Decision::Allowed, outcome)
-                    }
-                    None => (
-                        Err(format!("no such tool: {name}")),
-                        audit::Decision::Denied,
-                        "unknown_tool",
-                    ),
+            let (result, decision, outcome) = match self.tools.get_mut(name) {
+                Some(tool) => {
+                    let (result, outcome) = tool.call(input).await;
+                    (result, audit::Decision::Allowed, outcome)
                 }
+                None => (
+                    Err(format!("no such tool: {name}")),
+                    audit::Decision::Denied,
+                    "unknown_tool",
+                ),
             };
             ticket.field("output_bytes", result.as_ref().map_or(0, String::len));
             ticket.field("elapsed_ms", start.elapsed().as_millis() as u64);
@@ -1417,28 +1375,23 @@ impl Runtime {
     pub fn agents(&self) -> Vec<AgentInfo> {
         self.agents
             .iter()
-            .map(|(name, definition)| {
-                let mut tools: Vec<_> = definition.tools.keys().cloned().collect();
-                tools.extend(definition.host_tools().into_iter().map(String::from));
-                tools.sort();
-                AgentInfo {
-                    name: name.clone(),
-                    provider: definition.provider_name.clone(),
-                    model: definition.model().to_string(),
-                    tools,
-                    max_tokens: definition.max_tokens,
-                    max_model_calls: definition.max_model_calls,
-                    version: self.versions[name].id.clone(),
-                    tool_access: self
-                        .capabilities
-                        .iter()
-                        .filter(|caps| {
-                            caps.kind == inspect::ComponentKind::Tool
-                                && definition.tools.contains_key(&caps.name)
-                        })
-                        .map(|caps| (caps.name.clone(), caps.summary()))
-                        .collect(),
-                }
+            .map(|(name, definition)| AgentInfo {
+                name: name.clone(),
+                provider: definition.provider_name.clone(),
+                model: definition.model().to_string(),
+                tools: definition.tools.keys().cloned().collect(),
+                max_tokens: definition.max_tokens,
+                max_model_calls: definition.max_model_calls,
+                version: self.versions[name].id.clone(),
+                tool_access: self
+                    .capabilities
+                    .iter()
+                    .filter(|caps| {
+                        caps.kind == inspect::ComponentKind::Tool
+                            && definition.tools.contains_key(&caps.name)
+                    })
+                    .map(|caps| (caps.name.clone(), caps.summary()))
+                    .collect(),
             })
             .collect()
     }
@@ -1502,20 +1455,6 @@ impl Runtime {
         prompt: &str,
         events: EventSink,
     ) -> Result<String> {
-        self.run_turn_with_context(agent, session_id, transcript, prompt, events, None)
-            .await
-    }
-
-    #[tracing::instrument(name = "turn", skip_all, fields(agent = ?agent, session = ?session_id))]
-    pub async fn run_turn_with_context(
-        &self,
-        agent: &str,
-        session_id: &str,
-        transcript: Option<&str>,
-        prompt: &str,
-        events: EventSink,
-        context: Option<Arc<dyn context::RunContext>>,
-    ) -> Result<String> {
         validate_session_id(session_id)?;
         let definition = self
             .agents
@@ -1570,13 +1509,7 @@ impl Runtime {
             },
         };
         let result = components
-            .turn(
-                definition,
-                history,
-                prompt.to_string(),
-                &events,
-                context.as_deref(),
-            )
+            .turn(definition, history, prompt.to_string(), &events)
             .await;
         *cached = Some((agent.to_string(), components));
         trail.finish(if result.is_ok() {
@@ -1604,23 +1537,12 @@ impl Runtime {
                 input_schema_json: tool.description.input_schema_json.clone(),
             })
             .collect();
-        // Not the whole runtime, which keeps this session.
-        let searcher = definition.search_tools.then(|| search::Loaded {
-            engine: self.engine.clone(),
-            components: self.components.clone(),
-            capabilities: self.capabilities.clone(),
-            digests: self.digests.clone(),
-        });
-        if searcher.is_some() {
-            definitions.extend(search::definitions());
-        }
         sort_tool_definitions(&mut definitions);
         Ok(SessionComponents {
             provider,
             tools,
             tool_definitions: definitions,
             audit,
-            searcher,
         })
     }
 }
@@ -1659,7 +1581,7 @@ fn agent_versions(
                     .keys()
                     .map(|tool| component(inspect::ComponentKind::Tool, tool))
                     .collect(),
-                host_tools: definition.host_tools(),
+                host_tools: [],
                 delegates: [],
                 max_tokens: definition.max_tokens,
                 max_model_calls: definition.max_model_calls,
@@ -2269,38 +2191,19 @@ mod tests {
     }
 
     #[test]
-    fn removed_keys_are_refused_and_host_tool_names_reserved() {
+    fn removed_keys_are_refused() {
         // Not ignored: the agent would silently lose what it relied on.
         for (key, value) in [
             ("delegates", "[\"default\"]"),
             ("read_audit_trails", "true"),
             ("inspect_components", "true"),
+            ("search_tools", "true"),
         ] {
             let config = format!("[agents.default]\nprovider = \"main\"\n{key} = {value}");
             let error = toml::from_str::<RunnerConfig>(&config).err().unwrap();
             let expected = format!("unknown field `{key}`");
             assert!(error.to_string().contains(&expected), "{error}");
         }
-        assert!(
-            agents(
-                "[agents.default]\nprovider = \"main\"",
-                &["search_tools", "docs"]
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn only_the_default_agent_can_search_for_tools() {
-        let default = "[agents.default]\nprovider = \"main\"\nsearch_tools = true\n";
-        let definitions = agents(default, &["files", "docs"]).unwrap();
-        assert_eq!(definitions["default"].host_tools(), ["search_tools"]);
-        let other = format!("{default}[agents.other]\nprovider = \"main\"\nsearch_tools = true");
-        let error = agents(&other, &["files", "docs"]).err().unwrap();
-        assert!(
-            error.to_string().contains("only [agents.default]"),
-            "{error}"
-        );
     }
 
     #[test]
@@ -2530,7 +2433,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["get_scores", "get_weather"]
         );
-        assert_eq!(agents["default"].host_tools(), ["search_tools"]);
         assert!(agents["job_search"].include_date);
         assert!(!agents["default"].include_date);
         assert!(agents["ai_news"].include_date);
@@ -2555,19 +2457,12 @@ mod tests {
     }
 
     #[test]
-    fn base_example_config_has_only_the_builder() {
+    fn base_example_config_has_only_a_plain_default_agent() {
         let base: RunnerConfig = toml::from_str(include_str!("../../runner.example.toml")).unwrap();
-        let full: RunnerConfig =
-            toml::from_str(include_str!("../../runner.full.example.toml")).unwrap();
         assert_eq!(base.providers.keys().collect::<Vec<_>>(), ["anthropic"]);
         assert!(base.tools.is_empty());
         assert_eq!(base.agents.keys().collect::<Vec<_>>(), ["default"]);
-        let agents = resolve_agents(&base).unwrap();
-        assert_eq!(agents["default"].host_tools(), ["search_tools"]);
-        // The same builder in both.
-        let prompt = &base.agents["default"].system_prompt;
-        assert!(prompt.is_some());
-        assert_eq!(prompt, &full.agents["default"].system_prompt);
+        resolve_agents(&base).unwrap();
     }
 
     #[test]
