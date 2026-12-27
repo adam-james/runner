@@ -29,7 +29,6 @@ pub struct Add {
     pub data_dir: PathBuf,
     pub yes: bool,
     /// Print the full report too.
-    pub details: bool,
     /// Env vars whose values may be sent in headers, approved up front.
     pub allow_env: Vec<String>,
     /// Directories, as the manifest writes them, approved up front.
@@ -69,14 +68,10 @@ pub async fn add(add: Add) -> Result<()> {
         bail!("{url} is {digest}, not the {expected} you asked for; nothing was installed");
     }
     let path = stored_path(&add.store, &digest)?;
-    let request =
-        host::install::inspect(&add.name, &path, bytes.clone(), &add.data_dir, add.details)
-            .await
-            .map_err(|e| anyhow::anyhow!("{url}: {e}"))?;
+    let request = host::install::inspect(&add.name, &path, bytes.clone(), &add.data_dir)
+        .await
+        .map_err(|e| anyhow::anyhow!("{url}: {e}"))?;
 
-    if let Some(details) = &request.details {
-        println!("{details}");
-    }
     println!("Tool '{}' from {url}", add.name);
     print!(
         "{}",
@@ -597,7 +592,6 @@ mod tests {
             store: PathBuf::new(),
             data_dir: PathBuf::new(),
             yes,
-            details: false,
             allow_env: list(allow_env),
             allow_dir: list(allow_dir),
         }

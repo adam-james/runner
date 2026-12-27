@@ -21,7 +21,6 @@ pub struct Add {
     pub include_date: bool,
     pub max_tokens: Option<u32>,
     pub max_model_calls: Option<u32>,
-    pub inspect_components: bool,
     pub config: PathBuf,
     pub yes: bool,
 }
@@ -90,13 +89,8 @@ fn agent_table(add: &Add) -> Result<toml_edit::Table> {
     if !add.tools.is_empty() {
         table.insert("tools", list(&add.tools));
     }
-    for (key, set) in [
-        ("inspect_components", add.inspect_components),
-        ("include_date", add.include_date),
-    ] {
-        if set {
-            table.insert(key, toml_edit::value(true));
-        }
+    if add.include_date {
+        table.insert("include_date", toml_edit::value(true));
     }
     if let Some(tokens) = add.max_tokens {
         table.insert("max_tokens", toml_edit::value(i64::from(tokens)));
@@ -128,7 +122,6 @@ mod tests {
             include_date: false,
             max_tokens: None,
             max_model_calls: None,
-            inspect_components: false,
             config: PathBuf::new(),
             yes: false,
         }
@@ -152,7 +145,6 @@ mod tests {
             include_date: true,
             max_tokens: Some(100),
             max_model_calls: Some(5),
-            inspect_components: true,
             ..options()
         };
         let config = "# mine\n[agents.default]\nprovider = \"p\" # keep\n";
@@ -167,7 +159,6 @@ mod tests {
             Some("Keep notes.\nBe \"brief\".")
         );
         assert_eq!(notes["include_date"].as_bool(), Some(true));
-        assert_eq!(notes["inspect_components"].as_bool(), Some(true));
         assert_eq!(notes["max_model_calls"].as_integer(), Some(5));
         assert!(insert(&text, "notes", agent_table(&add).unwrap()).is_err());
     }

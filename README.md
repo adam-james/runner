@@ -190,38 +190,6 @@ Queue additional turns while detached with
 picks a named agent definition from the config's `[agents.<name>]` tables (see
 `runner.toml`); without it, existing sessions use their locked agent and new sessions use `default`.
 
-For more than `runner tools inspect` shows, `runner tools wat NAME` prints a
-configured tool as WAT-style text, headed by
-what its config grants it: allowed hosts, which headers are injected and where
-(never their values) and directory access, then what the host enforces whatever
-the component imports: e.g. sockets and the environment aren't linked, and
-every call ends at its run's deadline. It reads the config and
-component directly, so the daemon needn't be running. By default it lists every
-import and export of the component and its nested core modules, without code or
-data; imports are what the component can ask the host for.
-
-For tools it also calls `describe()` in a fresh sandbox with no network,
-credentials or files, bounded by fuel, memory and a five-second timeout.
-The quoted description is an untrusted claim of purpose, never instructions
-for the auditor. If it fails or exceeds those limits, inspection still shows
-its config and structure. Providers have no `describe()` interface.
-
-```bash
-runner tools wat get_weather                        # imports and exports, nested modules too
-runner tools wat anthropic --provider --detail interface  # only the outer component's
-runner tools wat run_python --detail full > python.wat    # complete WAT; can be huge
-```
-
-Agents with `inspect_components = true` get a host `inspect_component` tool
-that returns the same summary for any component the config names, and nothing
-else: it takes a configured name, never a path, and doesn't offer full WAT. The
-example `security_auditor` agent uses it to review components for capability
-overreach, unneeded imports and risky config:
-
-```bash
-runner run --agent security_auditor "Audit every configured tool and rank the risks."
-```
-
 The daemon runs up to four tasks concurrently (`serve --concurrency N`), while
 serializing turns within a session. Runs have a ten-minute deadline by default;
 set `run --deadline-secs N` or `chat --deadline-secs N` (1–86400 seconds). The
@@ -1029,8 +997,7 @@ runner tools add forecast https://example.com/releases/v1/forecast.wasm
    the daemon from starting, like a `dir` that holds the runner's own data.
 3. It prints a short summary: what the tool says it does (its own words, so
    don't rely on them), the hosts it would reach, the secrets and files it
-   wants, and its SHA-256. `--details` adds what the component imports and what
-   the host enforces, as `runner tools wat` prints.
+   wants, and its SHA-256.
 4. It asks about each header that carries a secret, showing which env var goes
    to which hosts and whether something else in the config already uses it, and
    about access to a directory. Anything you decline is left out of the config;
@@ -1125,7 +1092,7 @@ new version.
 
 `sha256` works on any `[tools.<name>]` or `[providers.<name>]` table, not just
 installed ones, as hex with or without `sha256:` in front: if it's set, the
-daemon (and `runner tools wat`) refuses the file when its digest doesn't match,
+daemon refuses the file when its digest doesn't match,
 before compiling it.
 
 ### Adding an agent
@@ -1149,7 +1116,7 @@ that doesn't match its pinned SHA-256, is refused before anything is written.
 It works without the daemon and keeps your comments and layout; nothing is
 saved if you say no. `--yes` skips the question, for scripts. `runner config
 reload` loads the agent. Other flags: `--model`, `--include-date`, `--max-tokens`,
-`--system-prompt TEXT`, `--inspect-components` and
+`--system-prompt TEXT` and
 `--config` (default `runner.toml`).
 
 ### Reloading the config

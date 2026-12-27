@@ -284,7 +284,7 @@ pub async fn update(name: &str, url: &str, catalog: &Path, data_dir: &Path) -> R
             old.sha256
         );
     }
-    let request = host::install::inspect(name, Path::new(""), bytes, data_dir, false)
+    let request = host::install::inspect(name, Path::new(""), bytes, data_dir)
         .await
         .map_err(|e| anyhow::anyhow!("{url}: {e}"))?;
     let description = request

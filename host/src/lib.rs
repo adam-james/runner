@@ -1,5 +1,6 @@
 mod activity;
 mod audit;
+mod component;
 pub mod context;
 mod filesystem;
 pub mod inspect;
@@ -9,7 +10,6 @@ pub mod review;
 mod search;
 mod transcript;
 pub mod version;
-pub mod wat;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
@@ -113,10 +113,6 @@ struct AgentConfig {
     /// Tools by their configured table keys. Omitted means none.
     #[serde(default)]
     tools: Vec<String>,
-    /// Grants the host's `inspect_component` tool, which reads every
-    /// configured component's imports, exports and config capabilities.
-    #[serde(default)]
-    inspect_components: bool,
     /// Grants the host's `search_tools` tool, which finds tools in the
     /// config and the catalog. Only the default agent, which helps build
     /// others, may have it. Needs the service.
@@ -142,7 +138,6 @@ struct AgentDefinition {
     provider_name: String,
     provider: ProviderConfig,
     tools: BTreeMap<String, ComponentConfig>,
-    inspect_components: bool,
     search_tools: bool,
     system_prompt: Option<String>,
     include_date: bool,
@@ -158,15 +153,10 @@ impl AgentDefinition {
 
     /// The tools the host provides it itself, sorted.
     fn host_tools(&self) -> Vec<&'static str> {
-        let mut tools = Vec::new();
-        if self.inspect_components {
-            tools.push(wat::TOOL);
-        }
-        if self.search_tools {
-            tools.push(search::TOOL);
-        }
-        tools.sort();
-        tools
+        self.search_tools
+            .then_some(search::TOOL)
+            .into_iter()
+            .collect()
     }
 }
 
@@ -209,7 +199,7 @@ fn validate_table_key(kind: &str, name: &str) -> Result<()> {
 fn resolve_agents(config: &RunnerConfig) -> Result<BTreeMap<String, AgentDefinition>> {
     for name in config.tools.keys() {
         validate_table_key("tool", name)?;
-        if matches!(name.as_str(), wat::TOOL | search::TOOL) {
+        if name == search::TOOL {
             bail!("tool name '{name}' is reserved for a host tool");
         }
     }
@@ -270,7 +260,6 @@ fn resolve_agents(config: &RunnerConfig) -> Result<BTreeMap<String, AgentDefinit
                 provider_name: agent.provider.clone(),
                 provider,
                 tools,
-                inspect_components: agent.inspect_components,
                 search_tools: agent.search_tools,
                 system_prompt: agent.system_prompt.clone(),
                 include_date: agent.include_date,
@@ -744,8 +733,7 @@ fn dir_note(config: &ComponentConfig) -> Option<&'static str> {
 /// each instance could grow to 4 GiB, the most a 32-bit memory can address.
 pub const DEFAULT_MAX_MEMORY_MB: u64 = 512;
 
-/// The memory cap a component's stores get. The inspector reports this same
-/// value, so what it says can't drift from what's enforced.
+/// The memory cap a component's stores get.
 fn memory_cap_mb(config: &ComponentConfig) -> u64 {
     config.max_memory_mb.unwrap_or(DEFAULT_MAX_MEMORY_MB)
 }
@@ -998,8 +986,6 @@ struct SessionComponents {
     tools: HashMap<String, ToolHandle>,
     /// Shared with every store above, which record into the running turn's trail.
     audit: audit::AuditCell,
-    /// Set for definitions with `inspect_components`.
-    inspector: Option<Arc<RunnerConfig>>,
     /// Set for definitions with `search_tools`.
     searcher: Option<search::Loaded>,
 }
@@ -1144,17 +1130,17 @@ impl SessionComponents {
             tool = ?activity::bounded_name(name),
             component = ?self.tools.get(name).map(|tool| &tool.config.path));
         let guard = activity::Activity::new(span.clone(), "tool");
-        let inspector = (name == wat::TOOL)
-            .then_some(self.inspector.clone())
-            .flatten();
         let searcher = (name == search::TOOL)
             .then(|| self.searcher.clone())
             .flatten();
-        let host_tool = inspector.is_some() || searcher.is_some();
         let component = match self.tools.get(name) {
             Some(tool) => tool.audit.id.clone(),
             None => Arc::new(audit::ComponentId {
-                kind: if host_tool { "host" } else { "unknown" },
+                kind: if searcher.is_some() {
+                    "host"
+                } else {
+                    "unknown"
+                },
                 name: name.to_string(),
                 digest: None,
             }),
@@ -1165,15 +1151,10 @@ impl SessionComponents {
                 return Err("refused: this turn's audit log is full".to_string());
             };
             ticket.field("input_bytes", input.len());
-            let host_result = if let Some(config) = inspector {
-                Some(wat::call(config, input).await)
-            } else if let Some(loaded) = searcher {
-                Some(search::call(context, &loaded, input).await)
-            } else {
-                None
-            };
-            let (result, decision, outcome) = if let Some(result) = host_result {
-                let result = result.map(cap_tool_output);
+            let (result, decision, outcome) = if let Some(loaded) = searcher {
+                let result = search::call(context, &loaded, input)
+                    .await
+                    .map(cap_tool_output);
                 let outcome = if result.is_ok() { "ok" } else { "error" };
                 (result, audit::Decision::Allowed, outcome)
             } else {
@@ -1666,10 +1647,6 @@ impl Runtime {
                 input_schema_json: tool.description.input_schema_json.clone(),
             })
             .collect();
-        let inspector = definition.inspect_components.then(|| self.config.clone());
-        if let Some(config) = &inspector {
-            definitions.extend(wat::definitions(config));
-        }
         // Not the whole runtime, which keeps this session.
         let searcher = definition.search_tools.then(|| search::Loaded {
             engine: self.engine.clone(),
@@ -1686,7 +1663,6 @@ impl Runtime {
             tools,
             tool_definitions: definitions,
             audit,
-            inspector,
             searcher,
         })
     }
@@ -2341,15 +2317,20 @@ mod tests {
         for (key, value) in [
             ("delegates", "[\"default\"]"),
             ("read_audit_trails", "true"),
+            ("inspect_components", "true"),
         ] {
             let config = format!("[agents.default]\nprovider = \"main\"\n{key} = {value}");
             let error = toml::from_str::<RunnerConfig>(&config).err().unwrap();
             let expected = format!("unknown field `{key}`");
             assert!(error.to_string().contains(&expected), "{error}");
         }
-        for name in ["inspect_component", "search_tools"] {
-            assert!(agents("[agents.default]\nprovider = \"main\"", &[name, "docs"]).is_err());
-        }
+        assert!(
+            agents(
+                "[agents.default]\nprovider = \"main\"",
+                &["search_tools", "docs"]
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -2592,9 +2573,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["get_scores", "get_weather"]
         );
-        assert!(agents["security_auditor"].inspect_components);
-        assert!(agents["security_auditor"].tools.is_empty());
-        assert!(!agents["default"].inspect_components);
         assert_eq!(agents["default"].host_tools(), ["search_tools"]);
         assert!(agents["job_search"].include_date);
         assert!(!agents["default"].include_date);

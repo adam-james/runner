@@ -22,7 +22,6 @@ sha2 = "0.10"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 tracing = "0.1"
 wasmparser = "=0.258.3"
-wasmprinter = "=0.258.3"
 
 [dev-dependencies]
 wat = "=1.262.0"
