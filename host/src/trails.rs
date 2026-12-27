@@ -2,10 +2,10 @@
 //! for an agent reviewing what runs actually did.
 //!
 //! The records live in the service's database, so the tool goes through the
-//! service-backed `Delegation` context, which decides what the caller may
+//! service-backed `RunContext`, which decides what the caller may
 //! read (never its own run) and how the records are rendered. This module
 //! only checks the arguments.
-use crate::delegation::Delegation;
+use crate::context::RunContext;
 
 /// The host tool agents with `read_audit_trails` get.
 pub(crate) const TOOL: &str = "audit_trail";
@@ -24,7 +24,7 @@ struct Request {
     session_id: Option<String>,
 }
 
-pub(crate) async fn call(context: Option<&dyn Delegation>, input: &str) -> Result<String, String> {
+pub(crate) async fn call(context: Option<&dyn RunContext>, input: &str) -> Result<String, String> {
     let request: Request =
         serde_json::from_str(input).map_err(|_| "invalid audit_trail arguments")?;
     let trail = match (request.run_id, request.session_id) {
@@ -45,7 +45,7 @@ pub(crate) fn definitions() -> Vec<crate::ToolDefinition> {
             calls, outbound requests and whether they were allowed, limits enforced), with any \
             problems in the trail itself (missing records, unfinished turns, refusals because \
             the log was full). Records never include prompts, payloads or credentials. Not \
-            available for this run, or any run in its delegation tree."
+            available for this run or its session."
             .into(),
         input_schema_json: json!({"type":"object","properties":{
             "run_id":{"type":"string","minLength":1},
@@ -59,16 +59,10 @@ pub(crate) fn definitions() -> Vec<crate::ToolDefinition> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::delegation::Reply;
+    use crate::context::Reply;
 
     struct Fake;
-    impl Delegation for Fake {
-        fn delegate(&self, _: String, _: String, _: Option<u64>) -> Reply<'_> {
-            unreachable!()
-        }
-        fn wait(&self, _: String) -> Reply<'_> {
-            unreachable!()
-        }
+    impl RunContext for Fake {
         fn audit_trail(&self, trail: Trail) -> Reply<'_> {
             Box::pin(async move { Ok(format!("{trail:?}")) })
         }

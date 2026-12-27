@@ -38,9 +38,6 @@ pub struct Session {
     /// Its latest run's status.
     #[serde(default)]
     pub last_status: Option<String>,
-    /// Created for a delegated child run rather than by a client.
-    #[serde(default)]
-    pub delegated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,12 +51,6 @@ pub struct Run {
     pub deadline_secs: u64,
     pub cancel_requested: bool,
     pub error: Option<String>,
-    #[serde(default)]
-    pub parent_run_id: Option<String>,
-    #[serde(default)]
-    pub root_run_id: String,
-    #[serde(default)]
-    pub depth: u32,
     #[serde(default)]
     pub deadline_at: Option<i64>,
     /// The schedule whose occurrence this run is.
@@ -135,7 +126,7 @@ pub struct Schedule {
     pub changed_agents: Vec<String>,
 }
 
-/// A note for the user about a top-level run that ended, kept until read.
+/// A note for the user about a run that ended, kept until read.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Notification {
     pub id: i64,
@@ -177,19 +168,57 @@ fn read_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
         deadline_secs: row.get(6)?,
         cancel_requested: row.get(7)?,
         error: row.get(8)?,
-        parent_run_id: row.get(9)?,
-        root_run_id: row.get(10)?,
-        depth: row.get(11)?,
-        deadline_at: row.get(12)?,
-        schedule_id: row.get(13)?,
+        deadline_at: row.get(9)?,
+        schedule_id: row.get(10)?,
         pinned_versions: row
-            .get::<_, Option<String>>(14)?
-            .map(|text| from_json(14, &text))
+            .get::<_, Option<String>>(11)?
+            .map(|text| from_json(11, &text))
             .transpose()?,
     })
 }
 
-const RUN_COLUMNS: &str = "id, session_id, agent, prompt, status, created_at, deadline_secs, cancel_requested, error, parent_run_id, root_run_id, depth, deadline_at, schedule_id, pinned_versions";
+const RUN_COLUMNS: &str = "id, session_id, agent, prompt, status, created_at, deadline_secs, cancel_requested, error, deadline_at, schedule_id, pinned_versions";
+
+/// Agents could once start runs of others. Deletes those child runs, with
+/// everything recorded about them, then what linked them to their parents.
+fn remove_child_runs(tx: &Connection) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TEMP TABLE child_runs AS
+             SELECT id, session_id FROM runs WHERE parent_run_id IS NOT NULL;",
+    )?;
+    for table in [
+        "events",
+        "audit_events",
+        "run_results",
+        "notifications",
+        "agent_proposals",
+    ] {
+        // Only development builds had `agent_proposals`.
+        if has_column(tx, table, "run_id")? {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE run_id IN (SELECT id FROM child_runs)"),
+                [],
+            )?;
+        }
+    }
+    // A session a client has continued since is the client's, so it stays.
+    tx.execute_batch(
+        "DELETE FROM runs WHERE id IN (SELECT id FROM child_runs);
+         DELETE FROM child_runs WHERE session_id IN (SELECT session_id FROM runs);
+         DELETE FROM transcripts WHERE session_id IN (SELECT session_id FROM child_runs);
+         DELETE FROM sessions WHERE id IN (SELECT session_id FROM child_runs);
+         DROP TABLE child_runs;
+         DROP TABLE run_results;
+         DROP INDEX runs_by_parent;
+         DROP INDEX runs_by_root;
+         DROP INDEX runs_to_notify;
+         ALTER TABLE runs DROP COLUMN parent_run_id;
+         ALTER TABLE runs DROP COLUMN root_run_id;
+         ALTER TABLE runs DROP COLUMN depth;
+         CREATE INDEX runs_to_notify ON runs(id) WHERE notify_checked=0;",
+    )?;
+    Ok(())
+}
 
 /// The notifications matching `filter`, an SQL `WHERE` clause and order.
 fn query_notifications(
@@ -404,7 +433,7 @@ impl Database {
 
     fn from_connection(conn: Connection) -> Result<Self> {
         let version = conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?;
-        if version > 10 {
+        if version > 12 {
             bail!("service database was created by a newer runner version");
         }
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -615,6 +644,13 @@ impl Database {
             )?;
             tx.commit()?;
         }
+        // Version 11 was only ever in development builds.
+        if version < 12 {
+            let tx = conn.unchecked_transaction()?;
+            remove_child_runs(&tx)?;
+            tx.execute_batch("PRAGMA user_version=12;")?;
+            tx.commit()?;
+        }
         Ok(Self(
             Arc::new(Mutex::new(conn)),
             Arc::new(Signals {
@@ -653,7 +689,6 @@ impl Database {
                 max(s.created_at, COALESCE(MAX(r.created_at), 0)),
                 (SELECT status FROM runs WHERE session_id=s.id
                     ORDER BY created_at DESC, rowid DESC LIMIT 1),
-                EXISTS (SELECT 1 FROM runs WHERE session_id=s.id AND parent_run_id IS NOT NULL),
                 s.agent
              FROM sessions s LEFT JOIN runs r ON r.session_id=s.id
              GROUP BY s.id ORDER BY s.created_at, s.rowid",
@@ -671,8 +706,7 @@ impl Database {
                     }),
                     updated_at: row.get(5)?,
                     last_status: row.get(6)?,
-                    delegated: row.get(7)?,
-                    agent: row.get(8)?,
+                    agent: row.get(7)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?)
@@ -745,9 +779,6 @@ impl Database {
         let id = new_id();
         let run = Run {
             id: id.clone(),
-            parent_run_id: None,
-            root_run_id: id,
-            depth: 0,
             deadline_at: None,
             schedule_id: None,
             pinned_versions: None,
@@ -760,7 +791,7 @@ impl Database {
             cancel_requested: false,
             error: None,
         };
-        tx.execute("INSERT INTO runs (id, session_id, agent, prompt, status, created_at, deadline_secs, root_run_id, notify) VALUES (?1,?2,?3,?4,?5,?6,?7,?1,?8)",
+        tx.execute("INSERT INTO runs (id, session_id, agent, prompt, status, created_at, deadline_secs, notify) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
             params![run.id, run.session_id, run.agent, run.prompt, run.status, run.created_at, run.deadline_secs, notify])?;
         append_event(&tx, &run.id, json!({"kind":"status", "status":"queued"}))?;
         tx.commit()?;
@@ -795,26 +826,25 @@ impl Database {
 
     /// Claim the oldest runnable job. One writer per session, including queued turns.
     pub fn claim(&self) -> Result<Option<Run>> {
-        self.claim_for_worker(true)
-    }
-
-    pub fn claim_for_worker(&self, allow_roots: bool) -> Result<Option<Run>> {
         let mut conn = self.0.lock().unwrap();
         let tx = conn.transaction()?;
-        let run = tx.query_row(&format!("SELECT {RUN_COLUMNS} FROM runs AS candidate
-            WHERE status='queued' AND (parent_run_id IS NOT NULL OR ?1)
-            AND (parent_run_id IS NULL OR EXISTS (
-                SELECT 1 FROM runs parent WHERE parent.id=candidate.parent_run_id
-                AND parent.status='running' AND parent.cancel_requested=0))
-            AND NOT EXISTS (
-                SELECT 1 FROM runs AS active WHERE active.session_id=candidate.session_id AND active.status='running')
-            ORDER BY (parent_run_id IS NULL), created_at, rowid LIMIT 1"), [allow_roots], read_run).optional()?;
+        let run = tx
+            .query_row(
+                &format!(
+                    "SELECT {RUN_COLUMNS} FROM runs AS candidate
+                     WHERE status='queued' AND NOT EXISTS (
+                         SELECT 1 FROM runs AS active
+                         WHERE active.session_id=candidate.session_id AND active.status='running')
+                     ORDER BY created_at, rowid LIMIT 1"
+                ),
+                [],
+                read_run,
+            )
+            .optional()?;
         let Some(mut run) = run else {
             return Ok(None);
         };
-        let deadline_at = run
-            .deadline_at
-            .unwrap_or_else(|| now() + run.deadline_secs as i64 * 1000);
+        let deadline_at = now() + run.deadline_secs as i64 * 1000;
         tx.execute(
             "UPDATE runs SET status='running', deadline_at=?2 WHERE id=?1",
             params![run.id, deadline_at],
@@ -943,58 +973,15 @@ impl Database {
         .collect()
     }
 
-    /// Run `id` and every run it delegated to, transitively, oldest first,
-    /// with their audit records a run at a time, as `session_audit` orders
-    /// them. `None` if there's no such run.
-    pub fn tree_audit(&self, id: &str) -> Result<Option<(Vec<Run>, Vec<Event>)>> {
-        const TREE: &str = "WITH RECURSIVE tree(id) AS (SELECT ?1 UNION ALL
-            SELECT runs.id FROM runs JOIN tree ON runs.parent_run_id=tree.id)";
-        let conn = self.0.lock().unwrap();
-        let runs = {
-            let mut stmt = conn.prepare(&format!(
-                "{TREE} SELECT {RUN_COLUMNS} FROM runs WHERE id IN tree ORDER BY created_at, rowid"
-            ))?;
-            stmt.query_map(params![id], read_run)?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        if !runs.iter().any(|run| run.id == id) {
-            return Ok(None);
-        }
-        let mut stmt = conn.prepare(&format!(
-            "{TREE} SELECT a.id, a.run_id, a.data FROM audit_events a WHERE a.run_id IN tree
-             ORDER BY (SELECT MIN(id) FROM audit_events WHERE run_id=a.run_id), a.id"
-        ))?;
-        let records = stmt
-            .query_map(params![id], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })?
-            .map(|row| {
-                let (seq, run_id, data) = row?;
-                Ok(Event {
-                    id: seq,
-                    run_id,
-                    data: serde_json::from_str(&data)?,
-                })
-            })
-            .collect::<Result<_>>()?;
-        Ok(Some((runs, records)))
-    }
-
-    /// Run `id`'s summary, from its tree's audit records. `None` if there's
-    /// no such run.
+    /// Run `id`'s summary, from its audit records. `None` if there's no such
+    /// run.
     pub fn summary(&self, id: &str) -> Result<Option<crate::summary::Summary>> {
-        let Some((runs, records)) = self.tree_audit(id)? else {
+        // Before its records, so a run that has ended has them all.
+        let Some(run) = self.run(id)? else {
             return Ok(None);
         };
-        let run = runs
-            .iter()
-            .find(|run| run.id == id)
-            .expect("tree has its root");
-        let mut summary = crate::summary::summarize(run, &runs, &records);
+        let records = self.audit(id)?;
+        let mut summary = crate::summary::summarize(&run, &records);
         summary.grants = crate::summary::grants(&self.versions_in(&records)?);
         Ok(Some(summary))
     }
@@ -1006,16 +993,6 @@ impl Database {
             .iter()
             .filter_map(|id| self.agent_version(id).transpose())
             .collect()
-    }
-
-    /// Whether any run in `session_id` belongs to the delegation tree rooted
-    /// at `root_run_id`.
-    pub fn session_in_tree(&self, session_id: &str, root_run_id: &str) -> Result<bool> {
-        Ok(self.0.lock().unwrap().query_row(
-            "SELECT EXISTS(SELECT 1 FROM runs WHERE session_id=?1 AND root_run_id=?2)",
-            params![session_id, root_run_id],
-            |row| row.get(0),
-        )?)
     }
 
     /// The audit records of every run in a session, a run at a time in the
@@ -1076,130 +1053,6 @@ impl Database {
         .collect()
     }
 
-    /// Atomically create a fresh child session, run, and parent relationship.
-    pub fn delegate(
-        &self,
-        parent_id: &str,
-        agent: &str,
-        prompt: &str,
-        deadline_secs: Option<u64>,
-    ) -> Result<Run> {
-        if prompt.trim().is_empty() || prompt.len() > 256 * 1024 {
-            bail!("prompt must contain 1–262144 bytes");
-        }
-        if deadline_secs.is_some_and(|value| !(1..=86400).contains(&value)) {
-            bail!("invalid child deadline");
-        }
-        let mut conn = self.0.lock().unwrap();
-        let tx = conn.transaction()?;
-        let parent = tx.query_row(
-            &format!("SELECT {RUN_COLUMNS} FROM runs WHERE id=?1"),
-            [parent_id],
-            read_run,
-        )?;
-        if parent.status != "running" || parent.cancel_requested {
-            bail!("parent is no longer running");
-        }
-        if parent.depth >= 3 {
-            bail!("delegation depth limit reached");
-        }
-        let children: u32 = tx.query_row(
-            "SELECT COUNT(*) FROM runs WHERE parent_run_id=?1",
-            [parent_id],
-            |r| r.get(0),
-        )?;
-        let descendants: u32 = tx.query_row(
-            "SELECT COUNT(*) FROM runs WHERE root_run_id=?1 AND id!=?1",
-            [&parent.root_run_id],
-            |r| r.get(0),
-        )?;
-        if children >= 16 || descendants >= 64 {
-            bail!("delegation child limit reached");
-        }
-        let timestamp = now();
-        let parent_deadline = parent.deadline_at.context("parent deadline unavailable")?;
-        if parent_deadline <= timestamp {
-            bail!("parent deadline exceeded");
-        }
-        let deadline_secs = deadline_secs.unwrap_or(parent.deadline_secs);
-        let deadline_at = parent_deadline.min(timestamp + deadline_secs as i64 * 1000);
-        let run = Run {
-            id: new_id(),
-            session_id: new_id(),
-            agent: agent.into(),
-            prompt: prompt.into(),
-            status: "queued".into(),
-            created_at: timestamp,
-            deadline_secs,
-            cancel_requested: false,
-            error: None,
-            parent_run_id: Some(parent_id.into()),
-            root_run_id: parent.root_run_id,
-            depth: parent.depth + 1,
-            deadline_at: Some(deadline_at),
-            schedule_id: None,
-            pinned_versions: None,
-        };
-        tx.execute(
-            "INSERT INTO sessions (id,created_at,agent) VALUES (?1,?2,?3)",
-            params![run.session_id, timestamp, agent],
-        )?;
-        tx.execute("INSERT INTO runs (id,session_id,agent,prompt,status,created_at,deadline_secs,parent_run_id,root_run_id,depth,deadline_at)
-            VALUES (?1,?2,?3,?4,'queued',?5,?6,?7,?8,?9,?10)",
-            params![run.id,run.session_id,agent,prompt,timestamp,deadline_secs,parent_id,run.root_run_id,run.depth,deadline_at])?;
-        append_event(&tx, &run.id, json!({"kind":"status","status":"queued"}))?;
-        append_event(
-            &tx,
-            parent_id,
-            json!({"kind":"delegated","run_id":run.id,"agent":agent}),
-        )?;
-        tx.commit()?;
-        self.notify(parent_id);
-        self.notify(&run.id);
-        Ok(run)
-    }
-
-    pub fn child_result(&self, parent: &str, id: &str) -> Result<Option<Value>> {
-        let conn = self.0.lock().unwrap();
-        let run = conn
-            .query_row(
-                &format!("SELECT {RUN_COLUMNS} FROM runs WHERE id=?1 AND parent_run_id=?2"),
-                params![id, parent],
-                read_run,
-            )
-            .optional()?
-            .context("run is not a direct child")?;
-        if !run.terminal() {
-            return Ok(None);
-        }
-        let output: Option<String> = if run.status == "completed" {
-            conn.query_row(
-                "SELECT output FROM run_results WHERE run_id=?1",
-                [id],
-                |r| r.get(0),
-            )
-            .optional()?
-        } else {
-            None
-        };
-        let mut result = json!({"run_id":id,"agent":run.agent,"status":run.status,
-            "output":output,"error":run.error,"truncated":false});
-        // Truncate text before encoding, preserving a valid JSON envelope.
-        while result.to_string().len() > 64 * 1024 {
-            let output = result["output"].as_str().unwrap_or_default();
-            if output.is_empty() {
-                bail!("child result metadata exceeds size limit");
-            }
-            let mut end = output.len() * 3 / 4;
-            while !output.is_char_boundary(end) {
-                end -= 1;
-            }
-            result["output"] = Value::String(output[..end].to_owned());
-            result["truncated"] = json!(true);
-        }
-        Ok(Some(result))
-    }
-
     fn signal_cancelled(&self, ids: Vec<String>) {
         for id in ids {
             self.notify(&id);
@@ -1246,21 +1099,13 @@ impl Database {
         } else {
             status
         };
-        let mut descendants = Vec::new();
         if tx.execute(
             "UPDATE runs SET status=?2, error=?3 WHERE id=?1 AND status='running'",
             params![id, status, error],
         )? == 1
         {
             if let Some(transcript) = transcript {
-                let output = host::turn_output(transcript).ok();
                 upsert_transcript(&tx, &session_id, transcript)?;
-                if let Some(output) = output {
-                    tx.execute(
-                        "INSERT OR REPLACE INTO run_results VALUES (?1,?2)",
-                        params![id, output],
-                    )?;
-                }
                 append_event(&tx, id, json!({"kind":"turn_saved"}))?;
             }
             append_event(
@@ -1269,9 +1114,7 @@ impl Database {
                 json!({"kind":"status", "status":status, "error":error}),
             )?;
         }
-        descendants.extend(cancel_descendants(&tx, id)?);
         tx.commit()?;
-        self.signal_cancelled(descendants);
         self.notify(id);
         self.1.cancellations.lock().unwrap().remove(id);
         Ok(())
@@ -1302,9 +1145,7 @@ impl Database {
                 append_event(&tx, id, json!({"kind":"status", "status":"cancelled"}))?;
             }
         }
-        let descendants = cancel_descendants(&tx, id)?;
         tx.commit()?;
-        self.signal_cancelled(descendants);
         self.notify(&run.id);
         if run.cancel_requested
             && let Some(token) = self.1.cancellations.lock().unwrap().get(id)
@@ -1539,17 +1380,14 @@ impl Database {
         Ok(self.schedule(id)?.expect("schedule exists"))
     }
 
-    /// Top-level runs not yet checked for a notification whose whole tree
-    /// has ended, oldest first, each with its own notification level if it
-    /// has one.
+    /// Runs that have ended but aren't yet checked for a notification, oldest
+    /// first, each with its own notification level if it has one.
     pub fn runs_to_notify(&self) -> Result<Vec<(Run, Option<String>)>> {
         let conn = self.0.lock().unwrap();
         let mut stmt = conn.prepare(&format!(
-            "SELECT {RUN_COLUMNS}, notify FROM runs r
-             WHERE notify_checked=0 AND parent_run_id IS NULL
+            "SELECT {RUN_COLUMNS}, notify FROM runs
+             WHERE notify_checked=0
                AND status IN ('completed','failed','cancelled','interrupted')
-               AND NOT EXISTS (SELECT 1 FROM runs c WHERE c.root_run_id=r.id
-                   AND c.status IN ('queued','running'))
              ORDER BY rowid"
         ))?;
         let columns = RUN_COLUMNS.split(',').count();
@@ -1874,9 +1712,6 @@ impl Database {
                 deadline_secs: schedule.deadline_secs,
                 cancel_requested: false,
                 error: None,
-                parent_run_id: None,
-                root_run_id: id,
-                depth: 0,
                 deadline_at: None,
                 schedule_id: Some(schedule.id.clone()),
                 pinned_versions: Some(schedule.pinned_versions.clone()),
@@ -1887,8 +1722,8 @@ impl Database {
             )?;
             tx.execute(
                 "INSERT INTO runs (id, session_id, agent, prompt, status, created_at, deadline_secs,
-                     root_run_id, schedule_id, occurrence_id, pinned_versions)
-                 VALUES (?1,?2,?3,?4,'queued',?5,?6,?1,?7,?8,?9)",
+                     schedule_id, occurrence_id, pinned_versions)
+                 VALUES (?1,?2,?3,?4,'queued',?5,?6,?7,?8,?9)",
                 params![
                     run.id,
                     run.session_id,
@@ -1936,9 +1771,7 @@ impl Database {
             stmt.query_map([], |row| row.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
-        let mut descendants = Vec::new();
         for id in &ids {
-            descendants.extend(cancel_descendants(&tx, id)?);
             tx.execute("UPDATE runs SET status='interrupted', error='daemon stopped during execution' WHERE id=?1", [id])?;
             append_event(
                 &tx,
@@ -1946,49 +1779,10 @@ impl Database {
                 json!({"kind":"status", "status":"interrupted", "error":"daemon stopped during execution"}),
             )?;
         }
-        // Also clean up queued descendants whose parent was terminal before a crash.
-        let orphan_parents = {
-            let mut stmt = tx.prepare("SELECT DISTINCT parent_run_id FROM runs WHERE status='queued'
-                AND parent_run_id IN (SELECT id FROM runs WHERE status NOT IN ('running','queued'))")?;
-            stmt.query_map([], |r| r.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        for id in orphan_parents {
-            descendants.extend(cancel_descendants(&tx, &id)?);
-        }
         tx.commit()?;
-        self.signal_cancelled(descendants);
         for id in ids {
             self.notify(&id);
         }
         Ok(())
     }
-}
-
-fn cancel_descendants(conn: &Connection, parent: &str) -> Result<Vec<String>> {
-    let ids = {
-        let mut stmt = conn.prepare(
-            "WITH RECURSIVE descendants(id) AS (
-            SELECT id FROM runs WHERE parent_run_id=?1 UNION ALL
-            SELECT runs.id FROM runs JOIN descendants ON runs.parent_run_id=descendants.id)
-            SELECT runs.id FROM runs JOIN descendants USING(id)
-            WHERE status IN ('queued','running') AND cancel_requested=0",
-        )?;
-        stmt.query_map([parent], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    for id in &ids {
-        conn.execute(
-            "UPDATE runs SET cancel_requested=1,
-            status=CASE WHEN status='queued' THEN 'cancelled' ELSE status END WHERE id=?1",
-            [id],
-        )?;
-        append_event(conn, id, json!({"kind":"cancellation_requested"}))?;
-        let status: String =
-            conn.query_row("SELECT status FROM runs WHERE id=?1", [id], |r| r.get(0))?;
-        if status == "cancelled" {
-            append_event(conn, id, json!({"kind":"status","status":"cancelled"}))?;
-        }
-    }
-    Ok(ids)
 }

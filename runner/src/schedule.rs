@@ -1,7 +1,7 @@
 //! Schedules: tasks that run later without anyone watching, each pinned to
-//! the agent versions it was approved for. A schedule whose agent, or an
-//! agent it delegates to, has changed pauses until it's approved again, so
-//! an edit made for chat can't quietly widen what an unattended run can do.
+//! the agent version it was approved for. A schedule whose agent has changed
+//! pauses until it's approved again, so an edit made for chat can't quietly
+//! widen what an unattended run can do.
 //!
 //! The pin is checked when the daemon starts, when a schedule fires, and
 //! again when its run starts, since a run queued before a restart starts

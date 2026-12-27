@@ -1,6 +1,6 @@
 mod activity;
 mod audit;
-pub mod delegation;
+pub mod context;
 mod filesystem;
 pub mod inspect;
 pub mod install;
@@ -114,8 +114,6 @@ struct AgentConfig {
     /// Tools by their configured table keys. Omitted means none.
     #[serde(default)]
     tools: Vec<String>,
-    #[serde(default)]
-    delegates: Vec<String>,
     /// Grants the host's `inspect_component` tool, which reads every
     /// configured component's imports, exports and config capabilities.
     #[serde(default)]
@@ -149,7 +147,6 @@ struct AgentDefinition {
     provider_name: String,
     provider: ProviderConfig,
     tools: BTreeMap<String, ComponentConfig>,
-    delegates: Vec<String>,
     inspect_components: bool,
     read_audit_trails: bool,
     search_tools: bool,
@@ -168,9 +165,6 @@ impl AgentDefinition {
     /// The tools the host provides it itself, sorted.
     fn host_tools(&self) -> Vec<&'static str> {
         let mut tools = Vec::new();
-        if !self.delegates.is_empty() {
-            tools.extend(["delegate", "wait"]);
-        }
         if self.inspect_components {
             tools.push(wat::TOOL);
         }
@@ -195,8 +189,6 @@ pub struct AgentInfo {
     pub provider: String,
     pub model: String,
     pub tools: Vec<String>,
-    #[serde(default)]
-    pub delegates: Vec<String>,
     pub max_tokens: u32,
     pub max_model_calls: Option<u32>,
     /// Its current `version::AgentVersion` id.
@@ -226,10 +218,7 @@ fn validate_table_key(kind: &str, name: &str) -> Result<()> {
 fn resolve_agents(config: &RunnerConfig) -> Result<BTreeMap<String, AgentDefinition>> {
     for name in config.tools.keys() {
         validate_table_key("tool", name)?;
-        if matches!(
-            name.as_str(),
-            "delegate" | "wait" | wat::TOOL | trails::TOOL | search::TOOL
-        ) {
+        if matches!(name.as_str(), wat::TOOL | trails::TOOL | search::TOOL) {
             bail!("tool name '{name}' is reserved for a host tool");
         }
     }
@@ -242,11 +231,6 @@ fn resolve_agents(config: &RunnerConfig) -> Result<BTreeMap<String, AgentDefinit
     let mut agents = BTreeMap::new();
     for (name, agent) in &config.agents {
         validate_name("agent name", name)?;
-        for target in &agent.delegates {
-            if !config.agents.contains_key(target) {
-                bail!("agent '{name}': no delegation target named '{target}'");
-            }
-        }
         if agent.search_tools && name != DEFAULT_AGENT {
             bail!("agent '{name}': only [agents.{DEFAULT_AGENT}] can have `search_tools`");
         }
@@ -295,7 +279,6 @@ fn resolve_agents(config: &RunnerConfig) -> Result<BTreeMap<String, AgentDefinit
                 provider_name: agent.provider.clone(),
                 provider,
                 tools,
-                delegates: agent.delegates.clone(),
                 inspect_components: agent.inspect_components,
                 read_audit_trails: agent.read_audit_trails,
                 search_tools: agent.search_tools,
@@ -1062,8 +1045,7 @@ impl SessionComponents {
         mut history: Vec<Message>,
         prompt: String,
         events: &EventSink,
-        delegation: Option<&dyn delegation::Delegation>,
-        targets: &[String],
+        context: Option<&dyn context::RunContext>,
     ) -> Result<Vec<Message>, String> {
         let system = definition
             .system_prompt
@@ -1093,10 +1075,7 @@ impl SessionComponents {
                 max_tokens,
                 messages: history.clone(),
             };
-            let response = self
-                .chat(request, events, targets)
-                .await
-                .map_err(|e| describe(&e))?;
+            let response = self.chat(request, events).await.map_err(|e| describe(&e))?;
             events(serde_json::json!({"kind":"usage",
                 "reasoning_tokens":response.reasoning_tokens, "max_tokens":max_tokens,
                 "prompt_tokens":response.prompt_tokens,
@@ -1117,13 +1096,7 @@ impl SessionComponents {
             for block in &response.content {
                 if let ContentBlock::ToolUse(tool_use) = block {
                     let result = self
-                        .call_tool(
-                            &tool_use.name,
-                            &tool_use.input_json,
-                            events,
-                            delegation,
-                            targets,
-                        )
+                        .call_tool(&tool_use.name, &tool_use.input_json, events, context)
                         .await;
                     tool_results.push(ContentBlock::ToolResult(ToolResultBlock {
                         tool_use_id: tool_use.id.clone(),
@@ -1151,12 +1124,9 @@ impl SessionComponents {
         &mut self,
         request: ChatRequest,
         events: &EventSink,
-        targets: &[String],
     ) -> Result<ChatResponse, ChatError> {
         let (text_tx, mut text_rx) = mpsc::unbounded_channel();
-        let mut tools = self.tool_definitions.clone();
-        tools.extend(delegation::definitions(targets));
-        sort_tool_definitions(&mut tools);
+        let tools = self.tool_definitions.clone();
         let reply = run_provider(&mut self.provider, &self.audit, tools, request, text_tx);
         tokio::pin!(reply);
         let response = loop {
@@ -1178,8 +1148,7 @@ impl SessionComponents {
         name: &str,
         input: &str,
         events: &EventSink,
-        delegation: Option<&dyn delegation::Delegation>,
-        targets: &[String],
+        context: Option<&dyn context::RunContext>,
     ) -> Result<String, String> {
         events(serde_json::json!({"kind":"tool_started", "name":name, "input":input}));
         let start = std::time::Instant::now();
@@ -1194,10 +1163,7 @@ impl SessionComponents {
         let searcher = (name == search::TOOL)
             .then(|| self.searcher.clone())
             .flatten();
-        let host_tool = matches!(name, "delegate" | "wait")
-            || inspector.is_some()
-            || audit_trails
-            || searcher.is_some();
+        let host_tool = inspector.is_some() || audit_trails || searcher.is_some();
         let component = match self.tools.get(name) {
             Some(tool) => tool.audit.id.clone(),
             None => Arc::new(audit::ComponentId {
@@ -1214,16 +1180,13 @@ impl SessionComponents {
             ticket.field("input_bytes", input.len());
             let (result, decision, outcome) = if host_tool {
                 let result = if let Some(config) = inspector {
-                    wat::call(config, input).await.map(cap_tool_output)
-                } else if audit_trails {
-                    trails::call(delegation, input).await.map(cap_tool_output)
+                    wat::call(config, input).await
                 } else if let Some(loaded) = searcher {
-                    search::call(delegation, &loaded, input)
-                        .await
-                        .map(cap_tool_output)
+                    search::call(context, &loaded, input).await
                 } else {
-                    delegation::call(delegation, targets, name, input).await
-                };
+                    trails::call(context, input).await
+                }
+                .map(cap_tool_output);
                 let outcome = if result.is_ok() { "ok" } else { "error" };
                 (result, audit::Decision::Allowed, outcome)
             } else {
@@ -1259,26 +1222,6 @@ impl SessionComponents {
         );
         result
     }
-}
-
-/// Extracts a completed turn's final assistant text for supervised delegation.
-pub fn turn_output(transcript: &str) -> Result<String, serde_json::Error> {
-    let messages = transcript::decode(transcript)?;
-    Ok(cap_tool_output(
-        messages
-            .last()
-            .filter(|m| matches!(m.role, Role::Assistant))
-            .map(|m| {
-                m.content
-                    .iter()
-                    .filter_map(|block| match block {
-                        ContentBlock::Text(text) => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect::<String>()
-            })
-            .unwrap_or_default(),
-    ))
 }
 
 /// A model error as the user sees it.
@@ -1547,7 +1490,6 @@ impl Runtime {
                     provider: definition.provider_name.clone(),
                     model: definition.model().to_string(),
                     tools,
-                    delegates: definition.delegates.clone(),
                     max_tokens: definition.max_tokens,
                     max_model_calls: definition.max_model_calls,
                     version: self.versions[name].id.clone(),
@@ -1621,11 +1563,6 @@ impl Runtime {
         store.set_epoch_deadline(1);
     }
 
-    /// Release retained component instances for an ephemeral delegated session.
-    pub fn forget_session(&self, session: &str) {
-        self.sessions.lock().unwrap().remove(session);
-    }
-
     /// Runs one turn of `session_id` with `agent`, continuing the
     /// conversation in `transcript` (from an earlier turn's return value;
     /// `None` for a new session). Returns the transcript with this turn
@@ -1640,19 +1577,19 @@ impl Runtime {
         prompt: &str,
         events: EventSink,
     ) -> Result<String> {
-        self.run_turn_with_delegation(agent, session_id, transcript, prompt, events, None)
+        self.run_turn_with_context(agent, session_id, transcript, prompt, events, None)
             .await
     }
 
     #[tracing::instrument(name = "turn", skip_all, fields(agent = ?agent, session = ?session_id))]
-    pub async fn run_turn_with_delegation(
+    pub async fn run_turn_with_context(
         &self,
         agent: &str,
         session_id: &str,
         transcript: Option<&str>,
         prompt: &str,
         events: EventSink,
-        delegation: Option<Arc<dyn delegation::Delegation>>,
+        context: Option<Arc<dyn context::RunContext>>,
     ) -> Result<String> {
         validate_session_id(session_id)?;
         let definition = self
@@ -1713,8 +1650,7 @@ impl Runtime {
                 history,
                 prompt.to_string(),
                 &events,
-                delegation.as_deref(),
-                &definition.delegates,
+                context.as_deref(),
             )
             .await;
         *cached = Some((agent.to_string(), components));
@@ -1808,7 +1744,7 @@ fn agent_versions(
                     .map(|tool| component(inspect::ComponentKind::Tool, tool))
                     .collect(),
                 host_tools: definition.host_tools(),
-                delegates: &definition.delegates,
+                delegates: [],
                 max_tokens: definition.max_tokens,
                 max_model_calls: definition.max_model_calls,
                 system_prompt_sha256: audit::digest(prompt.as_bytes()),
@@ -2417,27 +2353,16 @@ mod tests {
     }
 
     #[test]
-    fn delegation_targets_and_reserved_tool_names_are_validated() {
-        let definitions = agents(
+    fn delegates_are_refused_and_host_tool_names_reserved() {
+        // Not ignored: the agent would silently lose what it relied on.
+        let error = toml::from_str::<RunnerConfig>(
             "[agents.default]\nprovider = \"main\"\ndelegates = [\"default\"]",
-            &["files", "docs"],
         )
-        .unwrap();
-        assert_eq!(definitions["default"].delegates, ["default"]);
-        assert!(
-            agents(
-                "[agents.default]\nprovider = \"main\"\ndelegates = [\"missing\"]",
-                &["files", "docs"]
-            )
-            .is_err()
-        );
-        for name in [
-            "delegate",
-            "wait",
-            "inspect_component",
-            "audit_trail",
-            "search_tools",
-        ] {
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(error.contains("unknown field `delegates`"), "{error}");
+        for name in ["inspect_component", "audit_trail", "search_tools"] {
             assert!(agents("[agents.default]\nprovider = \"main\"", &[name, "docs"]).is_err());
         }
     }
@@ -2619,6 +2544,45 @@ mod tests {
         );
     }
 
+    /// Schedules are pinned to these ids, so a release that changes them
+    /// pauses every schedule until it's approved again.
+    #[test]
+    fn agent_versions_stay_the_same_across_releases() {
+        let agents = agents(
+            "[agents.default]\nprovider = \"main\"\ntools = [\"files\"]\nsystem_prompt = \"Hi.\"",
+            &["files", "docs"],
+        )
+        .unwrap();
+        let caps = |kind, name: &str| inspect::Capabilities {
+            kind,
+            name: name.into(),
+            path: format!("{name}.wasm"),
+            imports: vec![],
+            allowed_hosts: vec!["example.com".into()],
+            headers: vec![],
+            dir: None,
+            dir_writable: false,
+            timeout_secs: Some(5),
+            max_memory_mb: 64,
+            memory_default: false,
+            fresh_per_call: false,
+        };
+        let versions = agent_versions(
+            &agents,
+            &[
+                caps(inspect::ComponentKind::Provider, "main"),
+                caps(inspect::ComponentKind::Tool, "files"),
+            ],
+            &HashMap::new(),
+        );
+        // The JSON's field order, so the id, depends on whether another crate
+        // in the build turns on serde_json's `preserve_order`, as runner's do.
+        let runner = "sha256:57fb59ee58c20c09c763669e23a9a276f925c453e1869c463e8d6aa59f17550a";
+        let host_alone = "sha256:ab53affc67f6536c20d9f3ed9ba91113381ad3f675d84be0a249837a625267f1";
+        let id = versions["default"].id.as_str();
+        assert!([runner, host_alone].contains(&id), "{id}");
+    }
+
     #[test]
     fn dated_prompts_start_with_the_weekday_and_date() {
         let date = chrono::NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
@@ -2635,7 +2599,6 @@ mod tests {
         assert_eq!(agents["researcher"].max_model_calls, Some(20));
         assert_eq!(agents["default"].provider_name, "anthropic");
         assert_eq!(agents["default"].model(), "claude-sonnet-5");
-        assert!(agents["default"].delegates.is_empty());
         assert_eq!(
             agents["default"]
                 .tools
@@ -2644,16 +2607,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["get_scores", "get_weather"]
         );
-        assert!(agents["coordinator"].tools.is_empty());
-        assert_eq!(
-            agents["coordinator"].delegates,
-            ["weather_specialist", "sports_specialist"]
-        );
-        assert_eq!(
-            agents["research_coordinator"].delegates,
-            ["research_lead", "reader"]
-        );
-        assert_eq!(agents["research_lead"].delegates, ["researcher"]);
         assert!(agents["security_auditor"].inspect_components);
         assert!(agents["security_auditor"].tools.is_empty());
         assert!(!agents["default"].inspect_components);

@@ -107,7 +107,7 @@ Sessions are registered in SQLite when created; a transcript is written for a
 session after its first completed turn. Each data directory has its own sessions
 and transcripts. `runner config reload` (`POST /v1/config/reload`) loads the
 daemon's config again without a restart; queued work uses the config active
-when it starts, and a delegated run its root's.
+when it starts.
 
 ## Local API v1
 
@@ -130,7 +130,7 @@ directory; a descriptor left by a crash is replaced at the next startup.
 | `GET /v1/runs/{id}` | Inspect status, prompt, session, deadline, cancellation request, and error |
 | `POST /v1/runs/{id}/cancel` | Request cancellation; safe to repeat; returns current run |
 | `GET /v1/runs/{id}/events` | SSE replay followed by live persisted events; optional `after` cursor or `Last-Event-ID` |
-| `GET /v1/runs/{id}/summary` | What the run and every run it delegated to did, made by the host from their audit records: `{"run_id", "agent", "schedule_id", "status", "alerts": [{"kind", "message"}], "runs", "unfinished_runs", "not_completed": [{"run_id", "status"}], "turns", "duration_ms", "actions", "hosts": [{"kind", "component", "host", "allowed", "denied"}], "credentials_withheld", "denials": {"total", "records"}, "errors": {"total", "records"}, "trail_problems"}`; at most 50 records listed each |
+| `GET /v1/runs/{id}/summary` | What the run did, made by the host from its audit records: `{"run_id", "agent", "schedule_id", "status", "alerts": [{"kind", "message"}], "turns", "duration_ms", "actions", "hosts": [{"kind", "component", "host", "allowed", "denied"}], "credentials_withheld", "denials": {"total", "records"}, "errors": {"total", "records"}, "trail_problems"}`; at most 50 records listed each |
 | `POST /v1/schedules` | `{ "id": "optional-name", "agent": "default", "prompt": "...", "at": "2026-10-29T07:00", "tz": "Europe/Warsaw", "deadline_secs": 600 }`, or `"in_secs": 2` (1 second to a year from now) or `"cron": "0 7 * * MON-FRI"` (recurring) instead of `at`; pins the agent's versions; returns schedule, HTTP 201 |
 | `GET /v1/schedules` | List schedules that haven't been deleted |
 | `GET /v1/schedules/{id}` | Inspect a schedule, deleted ones included |
@@ -187,7 +187,7 @@ separate grant system. Each milestone ships something usable on its own;
 1. **Agent versions:** done. At the start of each run, the host snapshots the
    resolved agent definition: provider and model, each tool's allowed hosts,
    header names and the hosts they go to (never values), directory, limits,
-   and component digest, plus delegates, flags, and a hash of the system
+   and component digest, plus flags, and a hash of the system
    prompt. The snapshot's hash is the agent version. The service stores each
    distinct version once and records it on the run and in its audit trail, so
    a run can be checked against what it was allowed after `runner.toml` has
@@ -217,16 +217,15 @@ separate grant system. Each milestone ships something usable on its own;
    connected, and their text is written by the host (task, outcome, duration,
    flags), never taken from the model's reply, which a prompt injection could
    steer.
-4. **Desktop:** use the same API for sessions, live output, run trees,
+4. **Desktop:** use the same API for sessions, live output,
    cancellation, schedules, summaries, and notifications. Desktop
    and CLI share a daemon. Choose the UI framework when implementation starts;
    it does not determine the runtime.
 
 Deferred: dynamic agents (temporary specialists and overrides of static
 definitions created at runtime), since a background agent that defines new
-agents is hard to audit; static delegation fits the focus (see
-[delegation](delegation.md)). If revisited, host-approved models, tools, and
-targets bound their authority, and lifetime, quotas, and persistence are
+agents is hard to audit. If revisited, host-approved models and tools bound
+their authority, and lifetime, quotas, and persistence are
 defined before implementation.
 
 Remote serving, multi-user authorization, automatic retries, durable stack
@@ -251,9 +250,7 @@ the gap; in a fall-back overlap a fixed-time job runs once and an interval job
 runs in both passes. Zone rules come from `chrono-tz`, built into the binary,
 so a change to them needs a rebuild.
 
-A schedule is pinned to agent versions: its agent's and those of every agent
-it can reach by delegating, transitively, since a version names delegates
-only by name (`host::version::pin`). The daemon stores every agent's current
+A schedule is pinned to its agent's version (`host::version::pin`). The daemon stores every agent's current
 version when it starts, so both what a schedule was approved for and what it
 would run with now can be read with `runner agents version`, even after the
 config changes. Because the config only changes when the daemon starts or
@@ -267,10 +264,6 @@ reloads it, the pin is checked:
   changed and its schedule pauses. A one-off's occurrence is given back: a
   refused run never executed, so approving the schedule makes it fire again.
   A recurring schedule keeps its next occurrence instead.
-
-Delegated child runs aren't checked separately: their root was checked when
-it started, and a child runs on its parent's config even if it was reloaded
-since, so no version can change while it runs.
 
 A paused schedule resumes only if its pin still matches; otherwise it has to
 be approved, which re-pins it and reports which agents and which snapshot
@@ -295,17 +288,14 @@ it's metadata only, like audit records.
 
 ## Notifications
 
-The daemon's notifier looks every second for top-level runs that have ended
-and whose delegation tree has ended too, so the summary is complete, and
-checks each once. Every top-level run counts, scheduled or not: the daemon
+The daemon's notifier looks every second for runs that have ended and
+checks each once. Every run counts, scheduled or not: the daemon
 assumes nobody is watching, since a client can be attached while nobody looks
 and alerts never show in chat. A level decides whether the run gets a
 notification: `all`, `problems` (any status but `completed`, i.e. `failed`,
-`interrupted` or `cancelled`, for the run or any run it delegated to, or any
-summary alert) or `never`. The run's own level
+`interrupted` or `cancelled`, or any summary alert) or `never`. The run's own level
 (`notify` on `POST /v1/runs`) wins, then its schedule's, then `problems`.
-Delegated runs aren't checked separately; their root's summary covers them. A
-notification stores only host-written fields: the schedule (if any), agent,
+A notification stores only host-written fields: the schedule (if any), agent,
 status, duration, the summary's alerts and the schedule's status (e.g.
 `paused` after a refused run). It never
 holds the model's reply or the run's error, which a prompt injection could

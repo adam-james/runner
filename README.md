@@ -190,12 +190,6 @@ Queue additional turns while detached with
 picks a named agent definition from the config's `[agents.<name>]` tables (see
 `runner.toml`); without it, existing sessions use their locked agent and new sessions use `default`.
 
-Agents can delegate to explicitly allowed configured specialists using host
-`delegate` and `wait` tools. Try `runner chat --agent coordinator` for sports and
-weather, or `runner chat --agent research_coordinator` for local notes plus web
-research. Children get fresh sessions and their own configured capabilities.
-See [delegation examples and limits](docs/delegation.md).
-
 For more than `runner tools inspect` shows, `runner tools wat NAME` prints a
 configured tool as WAT-style text, headed by
 what its config grants it: allowed hosts, which headers are injected and where
@@ -282,10 +276,8 @@ machine slept, is skipped, and so is one whose previous run hasn't finished.
 Skips are recorded in `schedules show`. Time zone rules are built into
 runner, so a change to a zone's rules needs a new build.
 
-A schedule is pinned to the [agent versions](#audit-log) it was approved for:
-its agent's, and those of every agent it can reach by delegating, since a
-version names delegates only. If `runner.toml` or a component changes any of
-them, the schedule pauses instead of running, so an edit made for chat can't
+A schedule is pinned to the [agent version](#audit-log) it was approved for. If
+`runner.toml` or a component changes it, the schedule pauses instead of running, so an edit made for chat can't
 quietly widen what an unattended run can do. The check happens when the
 daemon starts or [reloads its config](#reloading-the-config), when the schedule
 falls due, and again just before its run starts, so a run queued before a
@@ -320,7 +312,7 @@ runner notifications read 12      # or --all
 
 Which runs notify is a level: `all`, `problems` (the default: a run that
 didn't complete, because it failed, was interrupted or was cancelled, or
-delegated to a run that didn't, or that raised an alert) or `never`. So a clean chat turn stays quiet, and one with a
+that raised an alert) or `never`. So a clean chat turn stays quiet, and one with a
 denied request doesn't. A schedule sets the level for its runs with `--notify`, changed with
 `runner schedules notify ID LEVEL`, and a single run can set its own with
 `runner run --notify LEVEL`, e.g. `all` for a long detached job:
@@ -332,8 +324,7 @@ runner run --detach --notify all "Summarize this week's issues"
 The host writes every notification itself, from the run's status, duration
 and alerts and its schedule's status, and never includes the model's reply or
 the run's error, so a prompt injection can't put a convincing fake message in
-what looks like a system notice. A run is checked once its whole delegation
-tree has ended; delegated runs are covered by their parent's notification.
+what looks like a system notice.
 
 On macOS the daemon also posts each notification to Notification Center once,
 posting as Terminal, with a sound. It posts in-process through the
@@ -364,7 +355,7 @@ what the host allowed or denied. Read it with:
 runner runs audit RUN_ID          # a table, one line per record
 runner runs audit RUN_ID --json   # one JSON record per line
 runner sessions audit SESSION_ID  # every run in the session, a run at a time
-runner runs summary RUN_ID        # what the run and its delegates did, at a glance
+runner runs summary RUN_ID        # what the run did, at a glance
 ```
 
 ```
@@ -416,9 +407,9 @@ output, request paths or bodies, header values, or error text; credentials
 appear only as counts of headers added or held back.
 
 `runs summary` is the quick check for a run nobody watched, such as a
-schedule's. The host works it out from the audit records of the run and every
-run it delegated to, with no model involved: what each component was
-allowed (its grants, from the agent version each run used, so they show even
+schedule's. The host works it out from the run's audit records, with no model
+involved: what each component was
+allowed (its grants, from the agent version the run used, so they show even
 when its sandbox was made in an earlier run of the session), each host a
 component asked for with how many requests were allowed and denied, the records the host denied,
 actions that didn't end normally (a trap, a timeout, an interrupted turn),
@@ -431,13 +422,13 @@ A summary leads with its alerts, what needs a person's attention:
 - `denied`: the host denied something, such as a request to a host the
   component isn't allowed or memory past its limit.
 - `trail`: the audit trail is incomplete (see trail problems), so the rest of
-  the summary may be too. Raised once every run in the tree has ended, since
-  one still running always looks unfinished.
+  the summary may be too. Raised once the run has ended, since one
+  still running always looks unfinished.
 
 ```
 run 4c1e… (agent researcher, schedule brief): completed
-2 runs, 3 turns, 41.220s
-actions: http.request 9, provider.chat 4, sandbox.create 3, tool.call 3, turn.finished 3, turn.started 3
+1 turn, 41.220s
+actions: http.request 9, provider.chat 4, sandbox.create 2, tool.call 3, turn.finished 1, turn.started 1
 
 alerts (1):
   denied: the host denied 1 action
@@ -445,8 +436,6 @@ alerts (1):
 grants:
   agent researcher: provider "anthropic": can reach api.anthropic.com; gets an x-api-key header there; no filesystem access
   agent researcher: tool "web_search": can reach api.tavily.com; gets an authorization header there; no filesystem access
-  agent researcher: host "delegate": starts runs of summarizer
-  agent summarizer: provider "anthropic": can reach api.anthropic.com; gets an x-api-key header there; no filesystem access
 
 hosts:
   provider "anthropic" → "api.anthropic.com": 4 allowed, 0 denied
@@ -474,7 +463,7 @@ no `turn.finished` because the daemon stopped mid-run.
 agent was allowed when the run started, kept after `runner.toml` changes. It
 holds the provider and model, each tool's allowed hosts, header names and the
 hosts they go to (never values), directory, limits and component digest, plus
-host tools, delegates, limits and a hash of the system prompt. Its id is the
+host tools, limits and a hash of the system prompt. Its id is the
 snapshot's SHA-256, so any change to the config or a component's bytes makes a
 new version. `agents list` shows each agent's current one, and
 [schedules](#schedules) are pinned to them.
@@ -495,8 +484,6 @@ Limits and failures:
 - Records are kept as long as their run. They're readable with the same local
   API token as the rest of the API (`GET /v1/runs/{id}/audit`, or
   `GET /v1/sessions/{id}/audit` for every run in a session).
-- A delegated child is its own run, with its own trail; the parent's shows
-  the `delegate` and `wait` calls.
 
 Agents with `read_audit_trails = true` get a host `audit_trail` tool that
 reads a run's or session's trail, so an agent can review what runs did (the
@@ -510,8 +497,8 @@ runner run --agent run_auditor "Audit session SESSION_ID."
 
 The tool leads with problems in the trail, each component's hosts and
 directories, and the notable records, then lists every record as JSON as far
-as 60 KiB allows. It never reads its own run's trail, or any run's in its
-delegation tree, since that run's tools could otherwise plant text for it.
+as 60 KiB allows. It never reads its own run's or session's trail,
+since that run's tools could otherwise plant text for it.
 Strings in records can still be chosen by a guest (a tool name the model asked
 for, a request's host), so they stay JSON-quoted and the agent is told to
 treat them as data. It needs the daemon.
@@ -796,6 +783,14 @@ On upgrade, existing sessions lock to their most recent run's agent (submission
 order breaks timestamp ties). Older queued turns naming another agent fail
 without executing. Existing empty sessions migrate to `default`. Existing history
 is retained; upgrading does not remove data already shared between agents.
+
+Agents can no longer start runs of other agents. A config that still sets
+`delegates` on an agent is refused, leaving the database as it was. Once the
+config loads, this version **permanently deletes** the child runs such agents made, with their
+transcripts and audit trails, except that a child session you continued yourself
+keeps its transcript and your runs. Older versions can't open the database
+afterwards. To keep that history, stop the daemon and copy `state.sqlite3` (and
+`state.sqlite3-wal`, if it's there) from the data directory before upgrading.
 
 New sessions receive UUIDs. `chat --session ID` creates a named session if it
 isn't saved yet, while `run --session ID` requires an existing session. IDs
@@ -1160,16 +1155,15 @@ everything the agent could reach and asking:
 
 ```bash
 runner agents add notes --provider anthropic --tool read_file,web_search \
-  --delegate researcher --max-model-calls 20 --system-prompt-file notes.txt
+  --max-model-calls 20 --system-prompt-file notes.txt
 ```
 
 What it shows comes from the config with the new agent in it and the
 components it names, never from the flags' or prompt's words: its model and
 what the provider reaches, each tool's hosts, headers (names only) and files,
-the host tools it gets, and the same for every agent it can delegate to,
-directly or through another. It ends with everything they reach together,
-since a delegate's reach is the agent's too. The config is checked as the
-daemon would check it, so an unknown tool, provider or delegate, or a component
+and the host tools it gets. It ends with everything they reach together. The
+config is checked as the
+daemon would check it, so an unknown tool or provider, or a component
 that doesn't match its pinned SHA-256, is refused before anything is written.
 
 It works without the daemon and keeps your comments and layout; nothing is
@@ -1197,11 +1191,9 @@ New runs use it; runs already going finish on the config they started with.
   If anything fails, the reload is refused with the reason and the daemon keeps
   the config it had. Env vars come from the daemon's environment, which is fixed
   when it starts, so a config that needs a new one needs a restart.
-- Runs already going, and every run they delegate to, finish on the config
-  they started with. New runs, and sessions' next turns, use the new one. A
+- Runs already going finish on the config they started with. New runs, and sessions' next turns, use the new one. A
   session's tool and provider instances start fresh on it, as after a restart.
-- Schedules whose agent, or an agent it delegates to, changed are paused until
-  you approve them, as at startup.
+- Schedules whose agent changed are paused until you approve them, as at startup.
 - Its new agent versions are stored before anything uses them, so every run's
   audit trail names a version `runner agents version ID` can show, and a paused
   schedule's `schedules show` says why. The reload itself isn't kept; the

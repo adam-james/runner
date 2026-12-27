@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use crate::db::{Event, Notification, Run, Session};
 use crate::notify;
-use crate::ui::{ARGS_LIMIT, delegation_label, name, token_usage_line, tool_call, truncate};
+use crate::ui::{ARGS_LIMIT, name, token_usage_line, tool_call, truncate};
 
 /// How far PgUp/PgDn scroll the conversation.
 const PAGE: u16 = 10;
@@ -137,7 +137,7 @@ pub enum Block {
         call: String,
         outcome: Outcome,
     },
-    /// Usage and delegation notes.
+    /// Usage notes.
     Dim(String),
 }
 
@@ -158,9 +158,6 @@ impl Turn {
 
     fn apply(&mut self, data: &Value) {
         match data["kind"].as_str() {
-            Some("delegated" | "delegation_waiting" | "delegation_finished") => {
-                self.blocks.push(Block::Dim(delegation_label(data)));
-            }
             Some("status") => {
                 // Events arrive in order, so the latest says where the run is,
                 // ahead of the next listing.
@@ -433,10 +430,8 @@ impl App {
         self.turns.iter_mut().find(|turn| turn.run.id == run_id)
     }
 
-    /// Takes in a fresh session listing: delegated children's sessions left
-    /// out, unless one is shown, and the most recently active first.
+    /// Takes in a fresh session listing, the most recently active first.
     fn sessions(&mut self, mut sessions: Vec<Session>) {
-        sessions.retain(|session| !session.delegated || self.session.as_ref() == Some(&session.id));
         sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
         if let Some(owner) = sessions
             .iter()
@@ -826,9 +821,6 @@ mod tests {
             deadline_secs: 30,
             cancel_requested: false,
             error: None,
-            parent_run_id: None,
-            root_run_id: id.into(),
-            depth: 0,
             deadline_at: None,
             schedule_id: None,
             pinned_versions: None,
@@ -850,7 +842,6 @@ mod tests {
             provider: "openai".into(),
             model: "gpt-5".into(),
             tools: vec![],
-            delegates: vec![],
             max_tokens: host::DEFAULT_MAX_TOKENS,
             max_model_calls: None,
             version: String::new(),
@@ -892,7 +883,6 @@ mod tests {
                 status: "completed".into(),
                 duration_ms: Some(1200),
                 alerts: vec![],
-                delegated_not_completed: vec![],
                 schedule_status: None,
             },
         }
@@ -1059,6 +1049,7 @@ mod tests {
         let mut turn = Turn::new(run("r", "completed"));
         for data in [
             json!({"kind":"tool_finished","name":"search","ok":false,"error":"boom"}),
+            // From when agents could start runs of others.
             json!({"kind":"delegated","agent":"helper","run_id":"c1"}),
             json!({"kind":"text","text":"done"}),
         ] {
@@ -1071,7 +1062,6 @@ mod tests {
                     call: "⚙ search()".into(),
                     outcome: Outcome::Failed("boom".into()),
                 },
-                Block::Dim("delegated to helper · run c1".into()),
                 Block::Text("done".into()),
             ]
         );
@@ -1111,15 +1101,9 @@ mod tests {
     }
 
     #[test]
-    fn sessions_list_most_recent_first_without_delegated_children() {
+    fn sessions_list_most_recent_first() {
         let mut app = app(Some("old"));
-        let mut child = session("child", 5);
-        child.delegated = true;
-        app.update(Msg::Sessions(vec![
-            session("old", 1),
-            session("new", 3),
-            child,
-        ]));
+        app.update(Msg::Sessions(vec![session("old", 1), session("new", 3)]));
         let ids: Vec<_> = app.sessions.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, ["new", "old"]);
         // The highlight stays on the open session, wherever it sorts.

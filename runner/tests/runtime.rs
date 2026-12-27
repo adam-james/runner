@@ -526,7 +526,7 @@ async fn audit_trail_reads_other_runs_but_never_its_own() {
         .unwrap();
     wait(&db, &own.id, "completed").await;
     let error = finished(&own.id)["error"].to_string();
-    assert!(error.contains("delegation tree"), "{error}");
+    assert!(error.contains("this run's session"), "{error}");
     let call = db
         .audit(&own.id)
         .unwrap()
@@ -663,7 +663,6 @@ async fn agent_definitions_only_get_the_tools_they_name() {
                 provider: "fixture".into(),
                 model: "fixture".into(),
                 tools: vec!["audit_trail".into(), "inspect_component".into()],
-                delegates: vec![],
                 max_tokens: host::DEFAULT_MAX_TOKENS,
                 max_model_calls: None,
                 version: version("auditor"),
@@ -674,7 +673,6 @@ async fn agent_definitions_only_get_the_tools_they_name() {
                 provider: "fixture".into(),
                 model: "fixture".into(),
                 tools: vec!["fixture".into()],
-                delegates: vec![],
                 max_tokens: host::DEFAULT_MAX_TOKENS,
                 max_model_calls: None,
                 version: version("default"),
@@ -685,7 +683,6 @@ async fn agent_definitions_only_get_the_tools_they_name() {
                 provider: "fixture".into(),
                 model: "fixture".into(),
                 tools: vec!["fixture".into()],
-                delegates: vec![],
                 max_tokens: 99,
                 max_model_calls: Some(1),
                 version: version("limited"),
@@ -696,7 +693,6 @@ async fn agent_definitions_only_get_the_tools_they_name() {
                 provider: "fixture".into(),
                 model: "fixture-small".into(),
                 tools: vec![],
-                delegates: vec![],
                 max_tokens: host::DEFAULT_MAX_TOKENS,
                 max_model_calls: None,
                 version: version("notools"),
@@ -1963,230 +1959,6 @@ async fn connection_failure_during_catch_up_does_not_offer_an_idle_prompt() {
     );
 }
 
-fn delegation_fixture() -> Fixture {
-    let fixture = Fixture::new();
-    let mut config = std::fs::read_to_string(&fixture.config).unwrap();
-    config.push_str(
-        r#"
-[agents.coordinator]
-provider = "fixture"
-delegates = ["leaf", "lead"]
-[agents.lead]
-provider = "fixture"
-delegates = ["leaf"]
-[agents.leaf]
-provider = "fixture"
-system_prompt = "Leaf specialist instructions."
-"#,
-    );
-    std::fs::write(&fixture.config, config).unwrap();
-    fixture
-}
-
-#[tokio::test]
-#[ignore = "requires WASM fixture build"]
-async fn configured_specialists_delegate_in_parallel_and_nested_at_concurrency_one() {
-    let fixture = delegation_fixture();
-    let runtime = fixture.runtime().await;
-    let db = Database::open(&fixture.dir.path().join("delegation.sqlite3")).unwrap();
-    let stop = CancellationToken::new();
-    let task = tokio::spawn(worker(
-        db.clone(),
-        Arc::new(WasmExecutor::new(runtime.host.clone())),
-        1,
-        stop.clone(),
-    ));
-    for (prompt, count) in [
-        ("delegate:leaf:hello", 2),
-        ("delegate:lead:delegate:leaf:hello", 3),
-        ("parallel:leaf", 3),
-        ("delegate:leaf:system-prompt", 2),
-    ] {
-        let root = db
-            .submit(None, "coordinator".into(), prompt.into(), 10)
-            .unwrap();
-        let root = wait(&db, &root.id, "completed").await;
-        let tree: Vec<_> = db
-            .runs(None)
-            .unwrap()
-            .into_iter()
-            .filter(|run| run.root_run_id == root.id)
-            .collect();
-        assert_eq!(tree.len(), count, "{tree:?}");
-        assert!(tree.iter().all(|run| run.status == "completed"), "{tree:?}");
-        for child in tree.iter().filter(|run| run.agent == "leaf") {
-            let result = db
-                .child_result(child.parent_run_id.as_deref().unwrap(), &child.id)
-                .unwrap()
-                .unwrap();
-            let expected = if prompt.ends_with("system-prompt") {
-                "Leaf specialist instructions."
-            } else if prompt == "parallel:leaf" {
-                if child.prompt == "first task" {
-                    "turn 1: first task"
-                } else {
-                    "turn 1: second task"
-                }
-            } else {
-                "turn 1: hello"
-            };
-            assert_eq!(result["output"], expected);
-            assert_ne!(child.session_id, root.session_id);
-            assert!(child.deadline_at <= root.deadline_at);
-        }
-        let starts: Vec<_> = db
-            .events(&root.id, 0)
-            .unwrap()
-            .into_iter()
-            .filter(|event| event.data["kind"] == "tool_started")
-            .map(|event| event.data["name"].as_str().unwrap().to_owned())
-            .collect();
-        assert_eq!(
-            starts,
-            if prompt == "parallel:leaf" {
-                vec!["delegate", "delegate", "wait", "wait"]
-            } else {
-                vec!["delegate", "wait"]
-            }
-        );
-    }
-    stop.cancel();
-    task.await.unwrap().unwrap();
-}
-
-#[tokio::test]
-#[ignore = "requires WASM fixture build"]
-async fn guest_requested_delegation_cannot_bypass_host_permissions_or_service_context() {
-    let fixture = delegation_fixture();
-    let runtime = fixture.runtime().await;
-    let db = Database::open(&fixture.dir.path().join("delegation.sqlite3")).unwrap();
-    let stop = CancellationToken::new();
-    let task = tokio::spawn(worker(
-        db.clone(),
-        Arc::new(WasmExecutor::new(runtime.host.clone())),
-        1,
-        stop.clone(),
-    ));
-    for (agent, prompt) in [
-        ("default", "delegate:leaf:hello"),
-        ("coordinator", "delegate:notools:hello"),
-        ("coordinator", r#"named-tool:wait:{"run_id":"unrelated"}"#),
-    ] {
-        let root = db.submit(None, agent.into(), prompt.into(), 10).unwrap();
-        wait(&db, &root.id, "completed").await;
-        assert_eq!(
-            db.runs(None)
-                .unwrap()
-                .iter()
-                .filter(|run| run.root_run_id == root.id)
-                .count(),
-            1
-        );
-        let text: String = db
-            .events(&root.id, 0)
-            .unwrap()
-            .iter()
-            .filter_map(|event| event.data["text"].as_str())
-            .collect();
-        assert!(text.contains("error:"), "{text}");
-    }
-    let failed_parent = db
-        .submit(None, "coordinator".into(), "delegate:leaf:fail".into(), 10)
-        .unwrap();
-    wait(&db, &failed_parent.id, "completed").await;
-    let failed_child = db
-        .runs(None)
-        .unwrap()
-        .into_iter()
-        .find(|run| run.parent_run_id.as_deref() == Some(&failed_parent.id))
-        .unwrap();
-    let result = db
-        .child_result(&failed_parent.id, &failed_child.id)
-        .unwrap()
-        .unwrap();
-    assert_eq!(result["status"], "failed");
-    assert!(result["output"].is_null());
-    assert!(
-        result["error"]
-            .as_str()
-            .unwrap()
-            .contains("fixture failure")
-    );
-    let captured = Arc::new(Mutex::new(String::new()));
-    let sink = captured.clone();
-    runtime
-        .run_turn(
-            "coordinator",
-            "standalone",
-            "delegate:leaf:hello",
-            Arc::new(move |event| {
-                if let Some(text) = event["text"].as_str() {
-                    sink.lock().unwrap().push_str(text);
-                }
-            }),
-        )
-        .await
-        .unwrap();
-    assert!(
-        captured
-            .lock()
-            .unwrap()
-            .contains("requires the runner service")
-    );
-    stop.cancel();
-    task.await.unwrap().unwrap();
-}
-
-#[tokio::test]
-#[ignore = "requires WASM fixture build"]
-async fn real_delegation_supervises_unawaited_and_cancelled_child_runs() {
-    let fixture = delegation_fixture();
-    let runtime = fixture.runtime().await;
-    let db = Database::open(&fixture.dir.path().join("delegation.sqlite3")).unwrap();
-    let stop = CancellationToken::new();
-    let task = tokio::spawn(worker(
-        db.clone(),
-        Arc::new(WasmExecutor::new(runtime.host.clone())),
-        1,
-        stop.clone(),
-    ));
-    let unawaited = db
-        .submit(None, "coordinator".into(), "spawn:leaf:wait".into(), 10)
-        .unwrap();
-    wait(&db, &unawaited.id, "completed").await;
-    let child = db
-        .runs(None)
-        .unwrap()
-        .into_iter()
-        .find(|run| run.parent_run_id.as_deref() == Some(&unawaited.id))
-        .unwrap();
-    assert_eq!(child.status, "cancelled");
-    let parent = db
-        .submit(None, "coordinator".into(), "delegate:leaf:wait".into(), 10)
-        .unwrap();
-    let child = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let Some(child) = db.runs(None).unwrap().into_iter().find(|run| {
-                run.parent_run_id.as_deref() == Some(&parent.id) && run.status == "running"
-            }) {
-                break child;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    db.cancel(&parent.id).unwrap();
-    wait(&db, &parent.id, "cancelled").await;
-    wait(&db, &child.id, "cancelled").await;
-    let next = db
-        .submit(None, "coordinator".into(), "delegate:leaf:hello".into(), 10)
-        .unwrap();
-    wait(&db, &next.id, "completed").await;
-    stop.cancel();
-    task.await.unwrap().unwrap();
-}
-
 #[tokio::test]
 #[ignore = "requires WASM fixture build"]
 async fn runs_keep_a_metadata_only_audit_trail_shown_by_the_cli() {
@@ -2372,51 +2144,36 @@ async fn components_without_a_memory_cap_get_the_default_one() {
 
 #[tokio::test]
 #[ignore = "requires WASM fixture build"]
-async fn a_schedule_pin_covers_delegates_and_a_scheduled_run_executes_when_it_holds() {
-    let fixture = delegation_fixture();
-    let runtime = fixture.runtime().await.host;
-    let pin = runtime.pin("coordinator").unwrap();
-    assert_eq!(
-        pin.keys().map(String::as_str).collect::<Vec<_>>(),
-        ["coordinator", "lead", "leaf"]
-    );
-    for (agent, version) in &pin {
-        assert_eq!(&runtime.agent_version(agent).unwrap().id, version);
-    }
-    // Editing only a delegate leaves the coordinator's own version alone,
-    // since a snapshot names delegates, but not its pin.
-    let config = std::fs::read_to_string(&fixture.config).unwrap();
-    std::fs::write(
-        &fixture.config,
-        config.replace(
-            "Leaf specialist instructions.",
-            "Leaf, now with more reach.",
-        ),
-    )
-    .unwrap();
-    let edited = fixture.runtime().await.host;
-    assert_eq!(
-        edited.agent_version("coordinator").unwrap().id,
-        pin["coordinator"]
-    );
-    assert_eq!(
-        host::version::changed(&pin, edited.pin("coordinator").as_ref()),
-        ["leaf"]
-    );
+async fn a_schedule_pin_changes_with_its_agent_and_a_scheduled_run_executes_when_it_holds() {
+    let fixture = Fixture::new();
+    let original = std::fs::read_to_string(&fixture.config).unwrap();
+    let load = |prompt: &str| {
+        let agent =
+            format!("\n[agents.leaf]\nprovider = \"fixture\"\nsystem_prompt = \"{prompt}\"\n");
+        std::fs::write(&fixture.config, original.clone() + &agent).unwrap();
+        fixture.runtime()
+    };
+    let runtime = load("Leaf instructions.").await.host;
+    let pin = runtime.pin("leaf").unwrap();
+    assert_eq!(pin.keys().collect::<Vec<_>>(), ["leaf"]);
+    assert_eq!(runtime.agent_version("leaf").unwrap().id, pin["leaf"]);
+    let edited = load("Leaf, now with more reach.").await.host;
+    let changed = edited.pin("leaf").unwrap();
+    assert_eq!(host::version::changed(&pin, Some(&changed)), ["leaf"]);
 
     // A scheduled run whose pin holds executes like any other.
     let db = Database::open(&fixture.dir.path().join("schedules.sqlite3")).unwrap();
     db.create_schedule(
         Some("brief".into()),
-        "coordinator".into(),
-        "delegate:leaf:hello".into(),
+        "leaf".into(),
+        "hello".into(),
         "2999-01-01T00:00:00".into(),
         "UTC".into(),
         None,
         "problems".into(),
         1,
         10,
-        edited.pin("coordinator").unwrap(),
+        changed.clone(),
         &[],
     )
     .unwrap();
@@ -2435,7 +2192,7 @@ async fn a_schedule_pin_covers_delegates_and_a_scheduled_run_executes_when_it_ho
     let run = wait(&db, &run.id, "completed").await;
     assert_eq!(
         db.run_agent_version(&run.id).unwrap(),
-        Some(pin["coordinator"].clone())
+        Some(changed["leaf"].clone())
     );
     stop.cancel();
     task.await.unwrap().unwrap();
@@ -2691,17 +2448,6 @@ async fn an_agent_is_added_only_as_reviewed_and_the_daemon_loads_it() {
             "no tool named 'nope'",
         ),
         (
-            vec![
-                "helper",
-                "--provider",
-                "fixture",
-                "--delegate",
-                "nobody",
-                "--yes",
-            ],
-            "no delegation target named 'nobody'",
-        ),
-        (
             vec!["default", "--provider", "fixture", "--yes"],
             "already has an agent",
         ),
@@ -2711,24 +2457,22 @@ async fn an_agent_is_added_only_as_reviewed_and_the_daemon_loads_it() {
         assert_eq!(std::fs::read_to_string(config).unwrap(), original);
     }
 
-    // What a delegate reaches is shown as the agent's too.
     let (ok, text) = run(&[
         "helper",
         "--provider",
         "fixture",
-        "--delegate",
-        "default",
+        "--tool",
+        "fixture",
         "--system-prompt",
-        "Hand file work to default.",
+        "Do file work.",
         "--yes",
     ]);
     assert!(ok, "{text}");
-    assert!(text.contains("It can start these agents"), "{text}");
     assert!(
         text.contains("fixture: no network access; reads "),
         "{text}"
     );
-    assert!(text.contains("In all, counting delegation:\n"), "{text}");
+    assert!(text.contains("In all:\n"), "{text}");
     let tools_dir = fixture.dir.path().join("tools");
     assert!(
         text.contains(&format!("Files:   reads {}", tools_dir.display())),
@@ -2743,8 +2487,7 @@ async fn an_agent_is_added_only_as_reviewed_and_the_daemon_loads_it() {
         .into_iter()
         .find(|agent| agent.name == "helper")
         .unwrap();
-    assert_eq!(helper.delegates, ["default"]);
-    assert_eq!(helper.tools, ["delegate", "wait"]);
+    assert_eq!(helper.tools, ["fixture"]);
 }
 
 #[tokio::test]

@@ -80,7 +80,7 @@ impl Executor for FakeExecutor {
     }
 
     /// What the harness's agents pin to: their own version, empty unless
-    /// changed, and no delegates.
+    /// changed.
     fn pin(&self, agent: &str) -> Option<host::version::Pin> {
         let version = self.versions.lock().unwrap().get(agent).cloned();
         Some([(agent.to_string(), version.unwrap_or_default())].into())
@@ -123,7 +123,6 @@ impl Harness {
                     provider: "openai".into(),
                     model: "gpt-5".into(),
                     tools: vec!["web_search".into()],
-                    delegates: vec![],
                     max_tokens: host::DEFAULT_MAX_TOKENS,
                     max_model_calls: None,
                     version: String::new(),
@@ -274,7 +273,7 @@ async fn runs_execute_the_agent_definition_they_name() {
         agents,
         json!(
             ["default", "researcher"].map(|name| json!({"name":name, "provider":"openai",
-            "model":"gpt-5", "tools":["web_search"], "max_tokens":16384,"delegates":[],
+            "model":"gpt-5", "tools":["web_search"], "max_tokens":16384,
             "max_model_calls":null, "version":"", "tool_access":{}}))
         )
     );
@@ -549,6 +548,240 @@ async fn shutdown_interrupts_active_work_and_preserves_queue() {
     h.close().await;
 }
 
+/// Puts back what version 12 removed: the schema from when agents could
+/// start child runs of others.
+fn as_version_10(conn: &rusqlite::Connection) {
+    conn.execute_batch(
+        "ALTER TABLE runs ADD COLUMN parent_run_id TEXT REFERENCES runs(id);
+         ALTER TABLE runs ADD COLUMN root_run_id TEXT NOT NULL DEFAULT '';
+         ALTER TABLE runs ADD COLUMN depth INTEGER NOT NULL DEFAULT 0;
+         UPDATE runs SET root_run_id=id;
+         CREATE INDEX runs_by_parent ON runs(parent_run_id);
+         CREATE INDEX runs_by_root ON runs(root_run_id);
+         CREATE TABLE run_results (
+             run_id TEXT PRIMARY KEY REFERENCES runs(id), output TEXT NOT NULL);
+         DROP INDEX runs_to_notify;
+         CREATE INDEX runs_to_notify ON runs(id)
+             WHERE notify_checked=0 AND parent_run_id IS NULL;
+         PRAGMA user_version=10;",
+    )
+    .unwrap();
+}
+
+/// Adds a run `id` to session `session` (made if new) as `parent`'s child,
+/// with something recorded about it in every table.
+fn add_child(conn: &rusqlite::Connection, id: &str, session: &str, parent: &str, status: &str) {
+    conn.execute(
+        "INSERT OR IGNORE INTO sessions (id, created_at, agent) VALUES (?1, 0, 'default')",
+        [session],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO runs (id, session_id, agent, prompt, status, created_at, deadline_secs,
+             parent_run_id, root_run_id, depth)
+         VALUES (?1, ?2, 'default', 'child', ?4, 0, 60, ?3, ?3, 1)",
+        [id, session, parent, status],
+    )
+    .unwrap();
+    for sql in [
+        "INSERT INTO events (run_id, data) VALUES (?1, '{}')",
+        "INSERT INTO audit_events (run_id, data) VALUES (?1, '{}')",
+        "INSERT INTO run_results VALUES (?1, 'answer')",
+    ] {
+        conn.execute(sql, [id]).unwrap();
+    }
+    conn.execute(
+        "INSERT OR REPLACE INTO transcripts VALUES (?1, '[]', 0)",
+        [session],
+    )
+    .unwrap();
+}
+
+fn count(conn: &rusqlite::Connection, table: &str) -> i64 {
+    conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+        row.get(0)
+    })
+    .unwrap()
+}
+
+#[test]
+fn upgrading_deletes_child_runs_but_not_a_session_the_user_continued() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.sqlite3");
+    let db = Database::open(&path).unwrap();
+    let parent = db
+        .submit(None, "default".into(), "parent".into(), 60)
+        .unwrap();
+    db.claim().unwrap().unwrap();
+    db.audit_event(&parent.id, json!({"seq":1})).unwrap();
+    db.complete(&parent.id, "[\"parent\"]").unwrap();
+    db.create_session(Some("continued".into()), "default".into())
+        .unwrap();
+    let own = db
+        .submit(
+            Some("continued".into()),
+            "default".into(),
+            "mine".into(),
+            60,
+        )
+        .unwrap();
+    drop(db);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let kept: Vec<_> = ["events", "audit_events"].map(|t| count(&conn, t)).into();
+    as_version_10(&conn);
+    add_child(&conn, "child", "child", &parent.id, "completed");
+    add_child(&conn, "grandchild", "grandchild", "child", "running");
+    add_child(&conn, "queued", "queued", &parent.id, "queued");
+    add_child(&conn, "first", "continued", &parent.id, "completed");
+    drop(conn);
+
+    let db = Database::open(&path).unwrap();
+    db.recover().unwrap();
+    let ids: Vec<_> = db.runs(None).unwrap().into_iter().map(|r| r.id).collect();
+    assert_eq!(ids, [parent.id.as_str(), own.id.as_str()]);
+    let sessions: Vec<_> = db.sessions().unwrap().into_iter().map(|s| s.id).collect();
+    assert_eq!(sessions, [parent.session_id.as_str(), "continued"]);
+    assert_eq!(
+        db.transcript(&parent.session_id).unwrap().as_deref(),
+        Some("[\"parent\"]")
+    );
+    assert_eq!(db.transcript("continued").unwrap().as_deref(), Some("[]"));
+    assert_eq!(db.transcript("child").unwrap(), None);
+    // The user's queued turn still runs.
+    assert_eq!(db.claim().unwrap().unwrap().id, own.id);
+    db.finish(&own.id, "failed", None).unwrap();
+    assert_eq!(runner::notify::check_ended(&db).unwrap().len(), 2);
+    drop(db);
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(count(&conn, "audit_events"), kept[1]);
+    // `own` was claimed and finished since.
+    assert_eq!(count(&conn, "events"), kept[0] + 2);
+    let broken = conn
+        .prepare("PRAGMA foreign_key_check")
+        .unwrap()
+        .exists([])
+        .unwrap();
+    assert!(!broken);
+    drop(conn);
+    assert!(Database::open(&path).is_ok());
+}
+
+#[tokio::test]
+async fn a_refused_config_leaves_the_database_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.sqlite3");
+    let parent = Database::open(&path)
+        .unwrap()
+        .submit(None, "default".into(), "parent".into(), 60)
+        .unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    as_version_10(&conn);
+    add_child(&conn, "child", "child", &parent.id, "completed");
+    let config = dir.path().join("runner.toml");
+    std::fs::write(
+        &config,
+        "[agents.default]\nprovider = \"main\"\ndelegates = [\"default\"]\n",
+    )
+    .unwrap();
+    let error = runner::service::serve(config.to_str().unwrap(), dir.path(), 1)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("`delegates`"), "{error}");
+    assert_eq!(count(&conn, "runs"), 2);
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 10);
+}
+
+#[test]
+fn upgrading_a_development_version_11_database_deletes_child_runs_proposals() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.sqlite3");
+    let db = Database::open(&path).unwrap();
+    let parent = db
+        .submit(None, "default".into(), "parent".into(), 60)
+        .unwrap();
+    drop(db);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    as_version_10(&conn);
+    add_child(&conn, "child", "child", &parent.id, "completed");
+    conn.execute_batch(
+        "CREATE TABLE agent_proposals (id INTEGER PRIMARY KEY AUTOINCREMENT,
+             run_id TEXT NOT NULL REFERENCES runs(id));
+         INSERT INTO agent_proposals (run_id) VALUES ('child');
+         PRAGMA user_version=11;",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO agent_proposals (run_id) VALUES (?1)",
+        [&parent.id],
+    )
+    .unwrap();
+    drop(conn);
+    let db = Database::open(&path).unwrap();
+    assert_eq!(db.runs(None).unwrap().len(), 1);
+    drop(db);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(count(&conn, "agent_proposals"), 1);
+}
+
+#[test]
+fn a_turns_transcript_commits_atomically_with_its_completion() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.sqlite3");
+    let db = Database::open(&path).unwrap();
+    db.submit(None, "default".into(), "task".into(), 60)
+        .unwrap();
+    let run = db.claim().unwrap().unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER reject BEFORE UPDATE OF status ON runs
+         BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+    )
+    .unwrap();
+    assert!(db.complete(&run.id, "[]").is_err());
+    conn.execute_batch(
+        "DROP TRIGGER reject;
+         CREATE TRIGGER reject BEFORE INSERT ON transcripts
+         BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+    )
+    .unwrap();
+    assert!(db.complete(&run.id, "[]").is_err());
+    assert_eq!(db.run(&run.id).unwrap().unwrap().status, "running");
+    assert_eq!(db.transcript(&run.session_id).unwrap(), None);
+    conn.execute_batch("DROP TRIGGER reject;").unwrap();
+    db.complete(&run.id, "[]").unwrap();
+    assert_eq!(db.run(&run.id).unwrap().unwrap().status, "completed");
+    assert!(db.transcript(&run.session_id).unwrap().is_some());
+}
+
+#[tokio::test]
+async fn concurrency_is_never_exceeded_and_ended_runs_free_their_slots() {
+    let h = Harness::new(2).await;
+    let cancelled = h.submit(None, "wait", 30).await;
+    let expired = h.submit(None, "wait", 1).await;
+    h.wait_status(&cancelled.id, "running").await;
+    h.wait_status(&expired.id, "running").await;
+    let mut runs = Vec::new();
+    for prompt in ["fail", "panic", "a", "b", "c", "d"] {
+        runs.push((h.submit(None, prompt, 30).await, prompt));
+    }
+    // Both slots are taken, so nothing else starts.
+    assert_eq!(h.db.run(&runs[0].0.id).unwrap().unwrap().status, "queued");
+    h.db.cancel(&cancelled.id).unwrap();
+    h.wait_status(&cancelled.id, "cancelled").await;
+    h.wait_status(&expired.id, "failed").await;
+    for (run, prompt) in runs {
+        let failed = matches!(prompt, "fail" | "panic");
+        h.wait_status(&run.id, if failed { "failed" } else { "completed" })
+            .await;
+    }
+    assert_eq!(h.executor.peak.load(Ordering::SeqCst), 2);
+    h.close().await;
+}
+
 #[test]
 fn a_version_1_database_gains_transcripts_and_keeps_its_runs() {
     let dir = tempfile::tempdir().unwrap();
@@ -562,11 +795,7 @@ fn a_version_1_database_gains_transcripts_and_keeps_its_runs() {
     conn.execute_batch(
         "ALTER TABLE sessions DROP COLUMN agent;
         DROP TABLE transcripts;
-        DROP TABLE run_results;
-        DROP INDEX runs_by_parent; DROP INDEX runs_by_root; DROP INDEX runs_to_notify;
-        ALTER TABLE runs DROP COLUMN parent_run_id;
-        ALTER TABLE runs DROP COLUMN root_run_id;
-        ALTER TABLE runs DROP COLUMN depth;
+        DROP INDEX runs_to_notify;
         ALTER TABLE runs DROP COLUMN deadline_at;
         PRAGMA user_version=1;",
     )
@@ -904,7 +1133,6 @@ async fn session_responses_report_current_work_counts() {
             .unwrap();
         let session = sessions.iter().find(|s| s.id == "counts").unwrap();
         assert_eq!(session.title.as_deref(), Some("wait"));
-        assert!(!session.delegated);
         (session.running_runs, session.queued_runs)
     };
     assert_eq!(counts().await, (1, 2));
@@ -988,6 +1216,7 @@ fn mixed_sessions_migrate_to_the_latest_agent_and_fail_incompatible_queued_turns
     drop(db);
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute("UPDATE runs SET agent='researcher', created_at=(SELECT created_at FROM runs WHERE id=?1) WHERE id=?2", rusqlite::params![old.id, latest.id]).unwrap();
+    as_version_10(&conn);
     conn.execute_batch("ALTER TABLE sessions DROP COLUMN agent; PRAGMA user_version=4;")
         .unwrap();
     drop(conn);
@@ -1587,6 +1816,7 @@ fn a_version_6_database_gains_schedules_and_keeps_its_agent_versions() {
     drop(db);
     // What a daemon from before schedules left behind.
     let conn = rusqlite::Connection::open(&path).unwrap();
+    as_version_10(&conn);
     conn.execute_batch(
         "DROP TABLE notifications; DROP INDEX runs_to_notify;
          ALTER TABLE runs DROP COLUMN notify_checked;
@@ -1629,6 +1859,7 @@ fn a_version_9_databases_notifications_count_as_posted() {
     drop(db);
     // What a daemon from before desktop notifications left behind.
     let conn = rusqlite::Connection::open(&path).unwrap();
+    as_version_10(&conn);
     conn.execute_batch(
         "DROP INDEX undelivered_notifications;
          ALTER TABLE notifications DROP COLUMN delivered_at;
@@ -1664,6 +1895,7 @@ fn a_version_7_database_keeps_its_one_off_schedules() {
     drop(db);
     // What a daemon from before recurring schedules left behind.
     let conn = rusqlite::Connection::open(&path).unwrap();
+    as_version_10(&conn);
     conn.execute_batch("ALTER TABLE schedules DROP COLUMN cron; PRAGMA user_version=7;")
         .unwrap();
     drop(conn);
@@ -1745,43 +1977,6 @@ async fn a_schedule_can_fire_a_delay_from_now_instead_of_at_a_time() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
     }
     h.close().await;
-}
-
-#[test]
-fn a_runs_tree_holds_it_and_every_run_it_delegated_to_but_not_its_parent() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = Database::open(&dir.path().join("state.sqlite3")).unwrap();
-    db.submit(None, "default".into(), "root".into(), 60)
-        .unwrap();
-    let root = db.claim().unwrap().unwrap();
-    let child = db.delegate(&root.id, "default", "child", None).unwrap();
-    // Only a running run can delegate.
-    assert_eq!(db.claim().unwrap().unwrap().id, child.id);
-    let grandchild = db
-        .delegate(&child.id, "default", "grandchild", None)
-        .unwrap();
-    let unrelated = db
-        .submit(None, "default".into(), "other".into(), 60)
-        .unwrap();
-    for (run, seq) in [
-        (&child.id, 1),
-        (&root.id, 1),
-        (&grandchild.id, 1),
-        (&unrelated.id, 1),
-        (&root.id, 2),
-    ] {
-        db.audit_event(run, json!({"seq":seq, "action":"turn.started"}))
-            .unwrap();
-    }
-    let (runs, records) = db.tree_audit(&root.id).unwrap().unwrap();
-    let ids: Vec<_> = runs.iter().map(|r| r.id.as_str()).collect();
-    assert_eq!(ids, [&root.id, &child.id, &grandchild.id]);
-    // A run at a time, ordered by each one's first record.
-    let order: Vec<_> = records.iter().map(|r| r.run_id.as_str()).collect();
-    assert_eq!(order, [&child.id, &root.id, &root.id, &grandchild.id]);
-    let (runs, records) = db.tree_audit(&child.id).unwrap().unwrap();
-    assert_eq!((runs.len(), records.len()), (2, 2));
-    assert!(db.tree_audit("nope").unwrap().is_none());
 }
 
 #[tokio::test]
@@ -1883,15 +2078,11 @@ fn start_occurrence(db: &Database) -> Run {
 }
 
 #[test]
-fn a_scheduled_run_is_checked_once_its_whole_tree_has_ended() {
+fn a_scheduled_run_is_checked_once_it_has_ended() {
     let (_dir, db) = notifying_schedule("all");
     let run = start_occurrence(&db);
-    let child = db.delegate(&run.id, "default", "child", None).unwrap();
-    assert_eq!(db.claim().unwrap().unwrap().id, child.id);
-    db.finish(&run.id, "completed", None).unwrap();
-    // Its child is still winding down, and may yet add records.
     assert!(runner::notify::check_ended(&db).unwrap().is_empty());
-    db.finish(&child.id, "cancelled", None).unwrap();
+    db.finish(&run.id, "completed", None).unwrap();
     let stored = runner::notify::check_ended(&db).unwrap();
     assert_eq!(stored.len(), 1);
     let n = &stored[0];
@@ -2030,6 +2221,7 @@ fn a_version_8_database_counts_its_runs_as_already_checked() {
     let path = dir.path().join("state.sqlite3");
     // What a daemon from before notifications left behind.
     let conn = rusqlite::Connection::open(&path).unwrap();
+    as_version_10(&conn);
     conn.execute_batch(
         "DROP TABLE notifications; DROP INDEX runs_to_notify;
          ALTER TABLE runs DROP COLUMN notify_checked;
@@ -2047,7 +2239,7 @@ fn a_version_8_database_counts_its_runs_as_already_checked() {
 }
 
 #[test]
-fn every_top_level_run_is_checked_whether_scheduled_or_not() {
+fn every_run_is_checked_whether_scheduled_or_not() {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(&dir.path().join("state.sqlite3")).unwrap();
     // Ends a fresh run with `status`, a complete trail and, optionally, a
@@ -2092,17 +2284,6 @@ fn every_top_level_run_is_checked_whether_scheduled_or_not() {
             .unwrap()
             .contains("evil.example")
     );
-    // A delegated child is covered by its parent's notification.
-    db.submit(None, "default".into(), "parent".into(), 60)
-        .unwrap();
-    let parent = db.claim().unwrap().unwrap();
-    let child = db.delegate(&parent.id, "default", "child", None).unwrap();
-    assert_eq!(db.claim().unwrap().unwrap().id, child.id);
-    db.finish(&child.id, "failed", None).unwrap();
-    db.finish(&parent.id, "failed", None).unwrap();
-    let stored = runner::notify::check_ended(&db).unwrap();
-    let notified: Vec<_> = stored.iter().map(|n| n.run_id.as_str()).collect();
-    assert_eq!(notified, [parent.id.as_str()]);
     assert!(
         db.submit_notifying(None, "default".into(), "p".into(), 60, Some("loud".into()))
             .is_err()
@@ -2131,37 +2312,4 @@ async fn a_submitted_run_takes_its_own_level() {
     let (status, error) = submit(json!("loud")).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
     h.close().await;
-}
-
-#[test]
-fn a_delegated_run_that_fails_under_a_completed_parent_notifies() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = Database::open(&dir.path().join("state.sqlite3")).unwrap();
-    db.submit(None, "default".into(), "parent".into(), 60)
-        .unwrap();
-    let parent = db.claim().unwrap().unwrap();
-    let child = db.delegate(&parent.id, "default", "child", None).unwrap();
-    assert_eq!(db.claim().unwrap().unwrap().id, child.id);
-    audited_turn(&db, &parent.id, &[]);
-    audited_turn(&db, &child.id, &[]);
-    db.finish(&child.id, "failed", None).unwrap();
-    db.finish(&parent.id, "completed", None).unwrap();
-    let stored = runner::notify::check_ended(&db).unwrap();
-    assert_eq!(stored.len(), 1);
-    let n = &stored[0];
-    assert_eq!(n.run_id, parent.id);
-    assert_eq!(n.note.status, "completed");
-    assert_eq!(
-        n.note.delegated_not_completed,
-        [runner::summary::RunEnd {
-            run_id: child.id.clone(),
-            status: "failed".into()
-        }]
-    );
-    assert_eq!(
-        runner::notify::title(&n.note),
-        "run (agent default): completed, 1 delegated run didn't complete"
-    );
-    let summary = db.summary(&parent.id).unwrap().unwrap();
-    assert_eq!(summary.not_completed.len(), 1);
 }
