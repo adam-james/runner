@@ -115,13 +115,13 @@ pub fn grants(versions: &[AgentVersion]) -> Vec<Grant> {
             .filter_map(Value::as_str)
         {
             let access = match tool {
-                // Not a tool any more, but past runs may have had it.
+                // These two are gone, but past runs may have had them.
                 "audit_trail" => "reads other runs' audit trails".into(),
+                "inspect_component" => "reads every configured component's capabilities".into(),
                 "search_tools" => {
                     "reads what every configured tool does and may reach, and the tool catalog"
                         .into()
                 }
-                "inspect_component" => "reads every configured component's capabilities".into(),
                 _ => "provided by the host".into(),
             };
             grants.push(grant("host", tool, access));

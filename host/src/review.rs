@@ -73,7 +73,7 @@ pub async fn agent(text: &str, agent: &str) -> Result<String> {
         list(headers.into_iter().collect()),
         list(files.into_iter().collect()),
     );
-    if definition.inspect_components || definition.search_tools {
+    if definition.search_tools {
         out += "  Host:    reads data the host keeps; see host tools above\n";
     }
     Ok(out)
@@ -176,23 +176,13 @@ fn describe(name: &str, definition: &AgentDefinition, components: &Components) -
             .collect::<Vec<_>>()
             .join("\n             ")
     };
-    let mut host = Vec::new();
-    if definition.inspect_components {
-        host.push(format!(
-            "{}: reads every configured component's imports, exports and config",
-            crate::wat::TOOL
-        ));
-    }
-    if definition.search_tools {
-        host.push(format!(
+    let host = if definition.search_tools {
+        format!(
             "{}: reads what every configured tool does and may reach, and the tool catalog",
             crate::search::TOOL
-        ));
-    }
-    let host = if host.is_empty() {
-        "none".to_string()
+        )
     } else {
-        host.join("\n             ")
+        "none".to_string()
     };
     let mut limits = vec![format!("max_tokens {}", definition.max_tokens)];
     if let Some(calls) = definition.max_model_calls {

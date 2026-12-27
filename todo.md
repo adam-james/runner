@@ -12,12 +12,9 @@ system; for narrower access, define a narrower agent.
 
 ## Next: an agent can use only the tools in its list
 
-Two config keys give an agent tools built into the host, outside its `tools`
-list and the sandbox, that see beyond the agent itself. Remove them, so every
-tool an agent has is listed and sandboxed. The CLI already does the same for
-you. One PR each, in this order:
-
-- `inspect_components`, with the `security_auditor` example: use `runner tools inspect`
-- `search_tools`, with the default agent's builder prompt: use `runner tools search`. The default agent becomes a plain assistant
+One config key, `search_tools`, still gives an agent a tool built into the host,
+outside its `tools` list and the sandbox. Remove it, with the default agent's
+builder prompt, so every tool an agent has is listed and sandboxed. Use
+`runner tools search` instead. The default agent becomes a plain assistant.
 
 `include_date` stays for now: it grants no access, and scheduled agents use it.

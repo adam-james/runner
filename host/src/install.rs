@@ -155,7 +155,7 @@ pub async fn inspect(
     details: bool,
 ) -> Result<Request> {
     crate::validate_table_key("tool", name)?;
-    if matches!(name, crate::wat::TOOL | crate::search::TOOL) {
+    if name == crate::search::TOOL {
         bail!("'{name}' is the name of a host tool; pick another");
     }
     check_tool(&bytes)?;

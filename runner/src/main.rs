@@ -253,9 +253,6 @@ enum Agents {
         max_tokens: Option<u32>,
         #[arg(long)]
         max_model_calls: Option<u32>,
-        /// Give it the host's inspect_component tool.
-        #[arg(long)]
-        inspect_components: bool,
         #[arg(long, default_value = "runner.toml")]
         config: PathBuf,
         /// Add it without asking.
@@ -511,7 +508,6 @@ async fn main() -> Result<()> {
                 include_date,
                 max_tokens,
                 max_model_calls,
-                inspect_components,
                 config,
                 yes,
             },
@@ -533,7 +529,6 @@ async fn main() -> Result<()> {
             include_date,
             max_tokens,
             max_model_calls,
-            inspect_components,
             config,
             yes,
         })
@@ -895,18 +890,11 @@ async fn components(
         }
         Components::Inspect { name, json } => {
             let Some(component) = components.iter().find(|c| c.name == name) else {
-                if kind == host::inspect::ComponentKind::Tool {
-                    match name.as_str() {
-                        "inspect_component" => bail!(
-                            "'{name}' is a host tool that reads configured components; \
-                             it runs no component"
-                        ),
-                        "search_tools" => bail!(
-                            "'{name}' is a host tool that finds tools in the config and the \
-                             catalog; it runs no component"
-                        ),
-                        _ => {}
-                    }
+                if kind == host::inspect::ComponentKind::Tool && name == "search_tools" {
+                    bail!(
+                        "'{name}' is a host tool that finds tools in the config and the \
+                         catalog; it runs no component"
+                    );
                 }
                 let names: Vec<_> = components.iter().map(|c| c.name.as_str()).collect();
                 bail!(

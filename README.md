@@ -202,24 +202,14 @@ data; imports are what the component can ask the host for.
 
 For tools it also calls `describe()` in a fresh sandbox with no network,
 credentials or files, bounded by fuel, memory and a five-second timeout.
-The quoted description is an untrusted claim of purpose, never instructions
-for the auditor. If it fails or exceeds those limits, inspection still shows
+The quoted description is an untrusted claim of purpose, not an
+instruction. If it fails or exceeds those limits, inspection still shows
 its config and structure. Providers have no `describe()` interface.
 
 ```bash
 runner tools wat get_weather                        # imports and exports, nested modules too
 runner tools wat anthropic --provider --detail interface  # only the outer component's
 runner tools wat run_python --detail full > python.wat    # complete WAT; can be huge
-```
-
-Agents with `inspect_components = true` get a host `inspect_component` tool
-that returns the same summary for any component the config names, and nothing
-else: it takes a configured name, never a path, and doesn't offer full WAT. The
-example `security_auditor` agent uses it to review components for capability
-overreach, unneeded imports and risky config:
-
-```bash
-runner run --agent security_auditor "Audit every configured tool and rank the risks."
 ```
 
 The daemon runs up to four tasks concurrently (`serve --concurrency N`), while
@@ -1149,8 +1139,7 @@ that doesn't match its pinned SHA-256, is refused before anything is written.
 It works without the daemon and keeps your comments and layout; nothing is
 saved if you say no. `--yes` skips the question, for scripts. `runner config
 reload` loads the agent. Other flags: `--model`, `--include-date`, `--max-tokens`,
-`--system-prompt TEXT`, `--inspect-components` and
-`--config` (default `runner.toml`).
+`--system-prompt TEXT` and `--config` (default `runner.toml`).
 
 ### Reloading the config
 
