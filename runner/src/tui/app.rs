@@ -3,19 +3,27 @@
 //! `Action` for the event loop to carry out.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::{Position, Rect};
 use serde_json::Value;
 
-use crate::copy;
 use crate::db::{Event, Notification, Run, Session};
 use crate::notify;
 use crate::ui::{ARGS_LIMIT, name, token_usage_line, tool_call, truncate};
 
 /// How far PgUp/PgDn scroll the conversation.
 const PAGE: u16 = 10;
+/// How far a notch of the mouse wheel does.
+const WHEEL: u16 = 3;
 
 pub enum Msg {
     Key(KeyEvent),
     Paste(String),
+    /// The left mouse button went down here.
+    Click(Position),
+    /// The mouse wheel turned, up if `true`.
+    Wheel(bool),
+    /// A button's code was put on the clipboard, for certain if `true`.
+    Copied(ButtonId, bool),
     /// Redraws the elapsed-time indicators.
     Tick,
     Sessions(Vec<Session>),
@@ -78,8 +86,8 @@ pub enum Action {
     },
     /// Mark notification `id`, or every unread one, read.
     ReadNotifications(Option<i64>),
-    /// Put this code block on the clipboard.
-    Copy(String),
+    /// Put a button's code on the clipboard.
+    Copy(ButtonId, String),
     /// Post these (title, body) pairs through the terminal.
     Post(Vec<(String, String)>),
     /// Stop following the old session's runs and poll this one's, if any.
@@ -98,6 +106,18 @@ pub enum Action {
         generation: u64,
     },
     Quit,
+}
+
+/// Which code block a copy button is for: a run's ID, and the block's index
+/// among that run's.
+pub type ButtonId = (String, usize);
+
+/// A copy button on screen.
+pub struct Button {
+    pub id: ButtonId,
+    pub area: Rect,
+    /// The code it copies.
+    pub code: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,9 +143,6 @@ pub enum Popup {
     ConfirmCancel(String),
     /// The notifications, with the highlighted one's index.
     Notifications(usize),
-    /// A reply's code blocks to copy, with the highlighted one's index. Kept
-    /// as they were when it opened, so new output can't change what's copied.
-    Copy(Vec<String>, usize),
 }
 
 #[derive(Debug, PartialEq)]
@@ -213,18 +230,6 @@ impl Turn {
             _ => {}
         }
     }
-
-    /// The code blocks in its reply.
-    fn code_blocks(&self) -> Vec<String> {
-        self.blocks
-            .iter()
-            .filter_map(|block| match block {
-                Block::Text(text) => Some(copy::blocks(text)),
-                _ => None,
-            })
-            .flatten()
-            .collect()
-    }
 }
 
 pub struct App {
@@ -253,6 +258,10 @@ pub struct App {
     /// drawn, so lines that arrive while scrolled up don't move the view.
     pub layout: (u16, u16, u16),
     pub popup: Option<Popup>,
+    /// The copy buttons last drawn, to find the one clicked.
+    pub buttons: Vec<Button>,
+    /// The code copied last, and whether that's certain, to mark its button.
+    pub copied: Option<(ButtonId, bool)>,
     /// A notice, or an error if `true`, shown in the status bar until the next key.
     pub status: Option<(bool, String)>,
     /// The newest notifications, newest first, as last listed.
@@ -288,6 +297,8 @@ impl App {
             scroll: 0,
             layout: (0, 0, 0),
             popup: None,
+            buttons: Vec::new(),
+            copied: None,
             status: None,
             notifications: Vec::new(),
             reveal: None,
@@ -307,6 +318,30 @@ impl App {
                 }
             }
             Msg::Tick => {}
+            Msg::Click(at) if self.popup.is_none() => {
+                self.status = None;
+                if let Some(button) = self.buttons.iter().find(|b| b.area.contains(at)) {
+                    return vec![Action::Copy(button.id.clone(), button.code.clone())];
+                }
+            }
+            Msg::Wheel(up) if self.popup.is_none() => {
+                self.reveal = None;
+                self.scroll = if up {
+                    self.scroll.saturating_add(WHEEL)
+                } else {
+                    self.scroll.saturating_sub(WHEEL)
+                };
+            }
+            Msg::Click(_) | Msg::Wheel(_) => {}
+            Msg::Copied(id, certain) => {
+                let text = if certain {
+                    "copied"
+                } else {
+                    "sent to your terminal’s clipboard; if it doesn’t paste, select the text instead"
+                };
+                self.status = Some((false, text.into()));
+                self.copied = Some((id, certain));
+            }
             Msg::Sessions(sessions) => self.sessions(sessions),
             Msg::Runs(session, runs) => return self.runs(session, runs),
             Msg::History {
@@ -553,7 +588,6 @@ impl App {
             KeyCode::Char('a') if ctrl => self.open_agents(),
             KeyCode::Char('o') if ctrl => self.focus_sessions(),
             KeyCode::Char('b') if ctrl => self.toggle_sidebar(),
-            KeyCode::Char('y') if ctrl => self.open_copy(),
             KeyCode::Tab => self.cycle_focus(1),
             KeyCode::BackTab => self.cycle_focus(FOCUS_ORDER.len() - 1),
             KeyCode::PageUp => self.scroll = self.scroll.saturating_add(PAGE),
@@ -631,15 +665,6 @@ impl App {
     }
 
     /// Moves the Sessions highlight by `step` rows.
-    /// Lists the code blocks of the latest turn that has any.
-    fn open_copy(&mut self) {
-        let blocks = self.turns.iter().rev().map(Turn::code_blocks);
-        match blocks.into_iter().find(|blocks| !blocks.is_empty()) {
-            Some(blocks) => self.popup = Some(Popup::Copy(blocks, 0)),
-            None => self.status = Some((false, "no commands or code to copy here".into())),
-        }
-    }
-
     fn move_session_cursor(&mut self, step: isize) {
         let current = self
             .session_cursor
@@ -718,7 +743,6 @@ impl App {
             KeyCode::Char('n') => return vec![self.select(None)],
             KeyCode::Char('a') => self.open_agents(),
             KeyCode::Char('b') => self.toggle_sidebar(),
-            KeyCode::Char('y') => self.open_copy(),
             KeyCode::Char('i') | KeyCode::Esc => self.focus = Focus::Input,
             KeyCode::End => self.scroll = 0,
             KeyCode::Home => self.scroll = u16::MAX,
@@ -783,19 +807,6 @@ impl App {
                 }
             }
             Popup::Notifications(index) => return self.notifications_key(index, key),
-            Popup::Copy(blocks, index) => {
-                let last = blocks.len().saturating_sub(1);
-                let (index, copied) = match key.code {
-                    KeyCode::Esc | KeyCode::Char('q') => return Vec::new(),
-                    KeyCode::Up => (index.saturating_sub(1), None),
-                    KeyCode::Down => ((index + 1).min(last), None),
-                    // On to the next, since commands are pasted one by one.
-                    KeyCode::Enter => ((index + 1).min(last), blocks.get(index).cloned()),
-                    _ => (index, None),
-                };
-                self.popup = Some(Popup::Copy(blocks, index));
-                return copied.map(Action::Copy).into_iter().collect();
-            }
         }
         Vec::new()
     }
@@ -1296,46 +1307,6 @@ mod tests {
         app.update(press(KeyCode::Down));
         assert_eq!(app.scroll, 0);
         assert!(app.input.is_empty());
-    }
-
-    #[test]
-    fn a_replys_commands_are_copied_one_by_one() {
-        let mut app = app(Some("s"));
-        app.update(ctrl('y'));
-        assert!(app.popup.is_none() && app.status.is_some());
-
-        app.update(Msg::Runs(
-            "s".into(),
-            vec![run("r1", "running"), run("r2", "running")],
-        ));
-        let reply = |app: &mut App, run_id: &str, text: &str| {
-            app.update(Msg::RunEvent {
-                generation: app.generation,
-                run_id: run_id.into(),
-                data: json!({"kind":"text", "text":text}),
-            });
-        };
-        reply(&mut app, "r1", "```\none\n```\nthen\n```\ntwo\n```\n");
-        // The latest reply has nothing to copy, so the one before it is used.
-        reply(&mut app, "r2", "Anything else?");
-        app.update(ctrl('y'));
-        assert_eq!(
-            app.popup,
-            Some(Popup::Copy(vec!["one".into(), "two".into()], 0))
-        );
-        // More output doesn't change what's listed.
-        reply(&mut app, "r2", "\n```\nthree\n```\n");
-        let enter = || press(KeyCode::Enter);
-        assert_eq!(app.update(enter()), [Action::Copy("one".into())]);
-        assert_eq!(app.update(enter()), [Action::Copy("two".into())]);
-        app.update(press(KeyCode::Up));
-        assert_eq!(app.update(enter()), [Action::Copy("one".into())]);
-        assert!(app.update(press(KeyCode::Esc)).is_empty());
-        assert!(app.popup.is_none());
-
-        app.update(press(KeyCode::Esc));
-        app.update(press(KeyCode::Char('y')));
-        assert_eq!(app.popup, Some(Popup::Copy(vec!["three".into()], 0)));
     }
 
     #[test]

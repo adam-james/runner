@@ -394,22 +394,6 @@ pub fn detached(run: &crate::db::Run) {
     );
 }
 
-/// Lists the code blocks `/copy` can copy, after the reply they're in.
-pub fn copyable(blocks: &[String]) {
-    println!();
-    for (index, block) in blocks.iter().enumerate() {
-        let label = truncate(&crate::copy::label(block), ARGS_LIMIT);
-        let line = format!("/copy {} · {label}", index + 1);
-        println!("{}", style(true, DIM, &line));
-    }
-}
-
-/// Says what `/copy` did.
-pub fn copied(label: &str, how: &str) {
-    let line = format!("{} · {how}", truncate(label, ARGS_LIMIT));
-    println!("{}", style(true, DIM, &line));
-}
-
 pub fn end_input() {
     if io::stdout().is_terminal() {
         print!("{RESET}");

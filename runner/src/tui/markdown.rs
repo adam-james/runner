@@ -9,8 +9,24 @@ use pulldown_cmark::{Alignment, Event, LinkType, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 
-/// `text`'s lines, laid out for a pane `width` columns wide.
-pub fn lines(text: &str, width: usize) -> Vec<Line<'static>> {
+/// A reply laid out as lines.
+pub struct Rendered {
+    pub lines: Vec<Line<'static>>,
+    /// Its code blocks that aren't empty, in order.
+    pub code: Vec<Code>,
+}
+
+pub struct Code {
+    /// The index in `lines` of its first line, and how far that's indented.
+    pub line: usize,
+    pub indent: usize,
+    /// The code as written, without the line break that ends it: pasted into
+    /// a shell, a command then waits for Enter.
+    pub text: String,
+}
+
+/// `text`, laid out for a pane `width` columns wide.
+pub fn render(text: &str, width: usize) -> Rendered {
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     let mut out = Renderer {
@@ -21,7 +37,10 @@ pub fn lines(text: &str, width: usize) -> Vec<Line<'static>> {
         out.event(event);
     }
     out.flush(false);
-    out.lines
+    Rendered {
+        lines: out.lines,
+        code: out.blocks,
+    }
 }
 
 /// What a line inside a quote or a list item starts with.
@@ -61,6 +80,7 @@ struct Renderer {
     links: Vec<Link>,
     table: Option<Table>,
     code: bool,
+    blocks: Vec<Code>,
     /// A block ended, so the next one starts after a blank line.
     blank: bool,
 }
@@ -71,6 +91,9 @@ impl Renderer {
             Event::Start(tag) => self.start(tag),
             Event::End(tag) => self.end(tag),
             Event::Text(text) if self.code => {
+                if let Some(block) = self.blocks.last_mut() {
+                    block.text.push_str(&text);
+                }
                 for (index, line) in text.split('\n').enumerate() {
                     if index > 0 {
                         self.flush(true);
@@ -117,6 +140,11 @@ impl Renderer {
                 self.start_block();
                 self.code = true;
                 self.containers.push(Container::Indent(2));
+                self.blocks.push(Code {
+                    line: self.lines.len(),
+                    indent: self.prefix_width(),
+                    text: String::new(),
+                });
                 self.styles.push(Style::new().yellow());
             }
             Tag::List(start) => {
@@ -194,6 +222,13 @@ impl Renderer {
             TagEnd::CodeBlock => {
                 self.flush(false);
                 self.code = false;
+                if let Some(mut block) = self.blocks.pop() {
+                    let text = block.text.replace("\r\n", "\n");
+                    block.text = text.trim_end_matches('\n').to_string();
+                    if !block.text.trim().is_empty() {
+                        self.blocks.push(block);
+                    }
+                }
                 self.containers.pop();
                 self.styles.pop();
                 self.blank = true;
@@ -404,6 +439,10 @@ impl Renderer {
 mod tests {
     use super::*;
 
+    fn lines(text: &str, width: usize) -> Vec<Line<'static>> {
+        render(text, width).lines
+    }
+
     fn plain(text: &str, width: usize) -> Vec<String> {
         lines(text, width)
             .iter()
@@ -504,6 +543,22 @@ mod tests {
             plain("```\nfn main() {}\n\nlet x;\n```\nafter", 80),
             ["  fn main() {}", "", "  let x;", "", "after"]
         );
+    }
+
+    #[test]
+    fn code_blocks_keep_their_text_as_written() {
+        let text = "Run `this`:\n\n1. Install:\n   ```bash\n   add x \\\n     --sha 1\n   ```\n\n\
+                    ```\n```\n\n```\nreload\n```\n";
+        let rendered = render(text, 10);
+        let code: Vec<_> = rendered
+            .code
+            .iter()
+            .map(|code| (code.indent, code.text.as_str()))
+            .collect();
+        assert_eq!(code, [(5, "add x \\\n  --sha 1"), (2, "reload")]);
+        for (code, first) in rendered.code.iter().zip(["     add x \\", "  reload"]) {
+            assert_eq!(rendered.lines[code.line].to_string(), first);
+        }
     }
 
     #[test]

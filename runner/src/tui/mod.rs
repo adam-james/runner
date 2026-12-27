@@ -13,7 +13,8 @@ use std::time::Duration;
 
 use anyhow::Result;
 use crossterm::event::{
-    DisableBracketedPaste, EnableBracketedPaste, Event, EventStream, KeyEventKind,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    EventStream, KeyEventKind, MouseButton, MouseEventKind,
 };
 use crossterm::execute;
 use futures_util::StreamExt;
@@ -40,8 +41,16 @@ pub async fn run(
 ) -> Result<Option<String>> {
     // Also installs a panic hook that puts the terminal back.
     let mut terminal = ratatui::init();
-    // Leave the mouse to the terminal so dragging selects text for copying.
-    execute!(io::stdout(), EnableBracketedPaste)?;
+    // It doesn't know about the mouse, which would go on typing codes into
+    // the shell.
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        execute!(io::stdout(), DisableMouseCapture).ok();
+        hook(info);
+    }));
+    // The mouse is for the copy buttons and the wheel. Terminals still select
+    // text while a modifier such as Shift is held.
+    execute!(io::stdout(), EnableBracketedPaste, EnableMouseCapture)?;
     let result = event_loop(
         &mut terminal,
         Arc::new(client),
@@ -51,7 +60,7 @@ pub async fn run(
         deadline_secs,
     )
     .await;
-    execute!(io::stdout(), DisableBracketedPaste).ok();
+    execute!(io::stdout(), DisableMouseCapture, DisableBracketedPaste).ok();
     ratatui::restore();
     result
 }
@@ -141,10 +150,10 @@ async fn event_loop(
                         }
                     });
                 }
-                Action::Copy(block) => {
+                Action::Copy(id, code) => {
                     // Between draws, like `Post`.
-                    let msg = match crate::copy::copy(&block) {
-                        Ok(how) => Msg::Notice(how.into()),
+                    let msg = match crate::copy::copy(&code) {
+                        Ok(certain) => Msg::Copied(id, certain),
                         Err(error) => Msg::Error(format!("{error:#}")),
                     };
                     send.send(msg).ok();
@@ -227,7 +236,7 @@ async fn submit(
         .await
 }
 
-/// Keys, pastes and resizes, as messages.
+/// Keys, pastes, clicks, the wheel and resizes, as messages.
 async fn read_terminal(send: mpsc::UnboundedSender<Msg>) {
     let mut events = EventStream::new();
     while let Some(Ok(event)) = events.next().await {
@@ -235,6 +244,14 @@ async fn read_terminal(send: mpsc::UnboundedSender<Msg>) {
             Event::Key(key) if key.kind != KeyEventKind::Release => Msg::Key(key),
             Event::Paste(text) => Msg::Paste(text),
             Event::Resize(..) => Msg::Tick,
+            Event::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    Msg::Click((mouse.column, mouse.row).into())
+                }
+                MouseEventKind::ScrollUp => Msg::Wheel(true),
+                MouseEventKind::ScrollDown => Msg::Wheel(false),
+                _ => continue,
+            },
             _ => continue,
         };
         if send.send(msg).is_err() {

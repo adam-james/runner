@@ -10,9 +10,8 @@ use ratatui::widgets::{
     ScrollbarState, Wrap,
 };
 
-use super::app::{App, Block, Focus, Outcome, Popup, Turn};
+use super::app::{App, Block, Button, ButtonId, Focus, Outcome, Popup, Turn};
 use super::markdown;
-use crate::copy;
 use crate::db::{Notification, Run, Session};
 use crate::notify;
 use crate::ui::{agent_details, size};
@@ -31,14 +30,20 @@ const HELP: &[(&str, &str)] = &[
         "Ctrl-G",
         "notifications: Enter opens the run, r read, R all read",
     ),
-    ("Ctrl-Y", "copy a command or code block from the reply"),
-    ("↑/↓ PgUp/PgDn", "scroll the conversation"),
-    ("Drag to select", "copy with your terminal’s usual shortcut"),
+    (
+        "↑/↓ PgUp/PgDn",
+        "scroll the conversation, as does the mouse wheel",
+    ),
+    ("Click [copy]", "copy the code block under it"),
+    (
+        "Shift-drag",
+        "select text (Option in iTerm2, Fn in macOS Terminal)",
+    ),
     ("Paste", "use your terminal’s usual shortcut in the prompt"),
     ("Home / End", "top of the conversation / follow new output"),
     ("Tab / Shift-Tab", "move between panes"),
     ("Esc", "leave the prompt box, for one-letter keys:"),
-    ("  n a b y q", "new session · agent · sidebar · copy · quit"),
+    ("  n a b q", "new session · agent · sidebar · quit"),
     ("  c", "cancel the highlighted run (Runs pane)"),
     ("Ctrl-C", "quit; runs keep going in the daemon"),
 ];
@@ -113,7 +118,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, now: i64) {
             }
             spans.extend([
                 details.dim(),
-                "  ·  ^N new · ^O sessions · ^A agent · ^G notifications · ^Y copy · ? help".dim(),
+                "  ·  ^N new · ^O sessions · ^A agent · ^B sidebar · ^G notifications · ? help"
+                    .dim(),
             ]);
             Line::from(spans)
         }
@@ -229,6 +235,7 @@ fn draw_runs(frame: &mut Frame, app: &App, area: Rect, now: i64) {
 fn draw_conversation(frame: &mut Frame, app: &mut App, area: Rect, now: i64) {
     let width = area.width.saturating_sub(2) as usize;
     let mut lines = Vec::new();
+    let mut buttons = Vec::new();
     // Where the revealed run's lines start.
     let mut revealed = None;
     for (index, turn) in app.turns.iter().enumerate() {
@@ -238,7 +245,7 @@ fn draw_conversation(frame: &mut Frame, app: &mut App, area: Rect, now: i64) {
         if app.reveal.as_ref() == Some(&turn.run.id) {
             revealed = Some(lines.len());
         }
-        turn_lines(turn, now, width, &mut lines);
+        turn_lines(turn, now, width, &app.copied, &mut lines, &mut buttons);
     }
     if lines.is_empty() {
         let hint = if app.session.is_none() {
@@ -255,6 +262,18 @@ fn draw_conversation(frame: &mut Frame, app: &mut App, area: Rect, now: i64) {
             .line_count(area.width.saturating_sub(2))
             .min(u16::MAX as usize) as u16
     });
+    // The row each button is on, likewise.
+    let (mut row, mut counted) = (0, 0);
+    let rows: Vec<_> = buttons
+        .iter()
+        .map(|(line, ..)| {
+            row += Paragraph::new(lines[counted..*line].to_vec())
+                .wrap(Wrap { trim: false })
+                .line_count(area.width.saturating_sub(2));
+            counted = *line;
+            row
+        })
+        .collect();
     let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
     let height = area.height.saturating_sub(2) as usize;
     let total = paragraph.line_count(area.width.saturating_sub(2));
@@ -275,6 +294,17 @@ fn draw_conversation(frame: &mut Frame, app: &mut App, area: Rect, now: i64) {
         // The revealed run at the top, or as near as the conversation's end allows.
         app.scroll = max.saturating_sub(above);
     }
+    let top = (max - app.scroll) as usize;
+    app.buttons = buttons
+        .into_iter()
+        .zip(rows)
+        .filter(|(_, row)| (top..top + height).contains(row))
+        .map(|((_, mut button), row)| {
+            button.area.x += area.x + 1;
+            button.area.y = area.y + 1 + (row - top) as u16;
+            button
+        })
+        .collect();
     let session = app.session.as_deref().unwrap_or("new");
     let mut title = format!(" Conversation · session {session} ");
     if app.scroll > 0 {
@@ -299,8 +329,17 @@ fn draw_conversation(frame: &mut Frame, app: &mut App, area: Rect, now: i64) {
     }
 }
 
-/// The prompt, then what the run has done so far.
-fn turn_lines(turn: &Turn, now: i64, width: usize, lines: &mut Vec<Line<'static>>) {
+/// The prompt, then what the run has done so far. Each code block gets a line
+/// above it with a copy button, added to `buttons` with that line's index and
+/// its column and width; the caller works out its row.
+fn turn_lines(
+    turn: &Turn,
+    now: i64,
+    width: usize,
+    copied: &Option<(ButtonId, bool)>,
+    lines: &mut Vec<Line<'static>>,
+    buttons: &mut Vec<(usize, Button)>,
+) {
     for (index, line) in turn.run.prompt.lines().enumerate() {
         let marker = if index == 0 { "> " } else { "  " };
         lines.push(Line::from(vec![
@@ -309,9 +348,34 @@ fn turn_lines(turn: &Turn, now: i64, width: usize, lines: &mut Vec<Line<'static>
         ]));
     }
     let active = !turn.run.terminal();
-    for block in &turn.blocks {
+    let mut codes = 0;
+    for (index, block) in turn.blocks.iter().enumerate() {
         match block {
-            Block::Text(text) => lines.extend(markdown::lines(text, width)),
+            Block::Text(text) => {
+                let rendered = markdown::render(text, width);
+                let mut code = rendered.code.into_iter().peekable();
+                // More of it may be on its way, so it can't be copied yet.
+                let partial = active && index + 1 == turn.blocks.len();
+                for (at, line) in rendered.lines.into_iter().enumerate() {
+                    if let Some(code) = code.next_if(|code| code.line == at) {
+                        let id = (turn.run.id.clone(), codes);
+                        codes += 1;
+                        let label = match copied {
+                            _ if partial => "[copy]".dim(),
+                            Some((last, true)) if *last == id => "[copied]".green(),
+                            Some((last, false)) if *last == id => "[sent]".green(),
+                            _ => "[copy]".cyan(),
+                        };
+                        if !partial {
+                            let area = Rect::new(code.indent as u16, 0, label.width() as u16, 1);
+                            let code = code.text;
+                            buttons.push((lines.len(), Button { id, area, code }));
+                        }
+                        lines.push(Line::from(vec![" ".repeat(code.indent).into(), label]));
+                    }
+                    lines.push(line);
+                }
+            }
             Block::Dim(text) => lines.push(Line::from(text.clone().dim())),
             Block::Tool { call, outcome } => {
                 let result = match outcome {
@@ -460,28 +524,6 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup, now: i64) {
                 lines,
             )
         }
-        Popup::Copy(blocks, selected) => {
-            let mut lines = Vec::new();
-            for (index, block) in blocks.iter().enumerate() {
-                if index == *selected {
-                    // All of it, so what's copied has been shown.
-                    let text = copy::shown(block);
-                    let item = text.split('\n').enumerate().map(|(row, line)| {
-                        let marker = if row == 0 { "▸ " } else { "  " };
-                        Line::from(vec![marker.into(), line.to_string().yellow()])
-                    });
-                    let start = lines.len();
-                    lines.extend(item);
-                    highlighted = (start, lines.len() - start);
-                } else {
-                    lines.push(Line::from(format!("  {}", copy::label(block)).dim()));
-                }
-            }
-            (
-                " Copy · Enter copies, then paste it in a shell · Esc ",
-                lines,
-            )
-        }
     };
     let area = frame.area();
     let width = area.width.saturating_sub(4).min(76);
@@ -556,7 +598,7 @@ mod tests {
     use ratatui::{Terminal, backend::TestBackend};
     use serde_json::json;
 
-    use super::super::app::{Msg, Popup};
+    use super::super::app::{Action, Msg, Popup};
     use super::*;
     use crate::db::Event;
 
@@ -819,16 +861,61 @@ mod tests {
     }
 
     #[test]
-    fn the_copy_popup_shows_the_highlighted_block_whole_and_others_in_a_line() {
-        let mut app = App::new(vec![], "default".into(), None);
-        app.popup = Some(Popup::Copy(
-            vec!["first \\\n  --flag\u{202e}".into(), "cat > a\nb".into()],
-            0,
-        ));
-        let shown = screen(&mut app, 0);
-        for text in ["▸ first \\", "    --flag\\u{202e}", "  cat > a …"] {
-            assert!(shown.contains(text), "{text}: {shown}");
+    fn clicking_a_blocks_button_copies_only_that_block() {
+        let mut app = App::new(vec![], "default".into(), Some("trip".into()));
+        // Long enough to scroll, with a line that wraps above the buttons.
+        let runs = (0..20)
+            .map(|i| run(&format!("r{i}"), &"long prompt ".repeat(12), "completed"))
+            .chain([run("last", "go", "running")])
+            .collect();
+        app.update(Msg::Runs("trip".into(), runs));
+        let say = |app: &mut App, data| {
+            app.update(Msg::RunEvent {
+                generation: 0,
+                run_id: "last".into(),
+                data,
+            });
+        };
+        let text = "```\none \\\n  --flag\n```\nthen\n```\ntwo\n```\n";
+        say(&mut app, json!({"kind":"text", "text":text}));
+        assert!(screen(&mut app, 0).contains("[copy]"));
+        assert!(app.buttons.is_empty(), "still being written");
+        say(&mut app, json!({"kind":"status", "status":"completed"}));
+
+        // Where the labels were really drawn, whether or not it's scrolled.
+        for scroll in [0, 1] {
+            app.scroll = scroll;
+            let drawn = screen(&mut app, 0);
+            let labels: Vec<_> = drawn
+                .lines()
+                .enumerate()
+                .filter_map(|(y, line)| {
+                    let x = line[..line.find("[copy]")?].chars().count();
+                    Some((x as u16, y as u16))
+                })
+                .collect();
+            assert_eq!(labels.len(), 2, "{drawn}");
+            for (index, ((x, y), code)) in labels
+                .into_iter()
+                .zip(["one \\\n  --flag", "two"])
+                .enumerate()
+            {
+                let copy = [Action::Copy(("last".into(), index), code.into())];
+                assert_eq!(app.update(Msg::Click((x, y).into())), copy);
+                assert_eq!(app.update(Msg::Click((x + 5, y).into())), copy);
+                assert!(app.update(Msg::Click((x + 6, y).into())).is_empty());
+                assert!(app.update(Msg::Click((x, y + 1).into())).is_empty());
+            }
         }
+        let id = app.buttons[1].id.clone();
+        app.update(Msg::Copied(id, true));
+        let marked = screen(&mut app, 0);
+        assert_eq!(marked.matches("[copied]").count(), 1, "{marked}");
+        assert_eq!(marked.matches("[copy]").count(), 1, "{marked}");
+
+        let (x, y) = (app.buttons[0].area.x, app.buttons[0].area.y);
+        app.popup = Some(Popup::Help);
+        assert!(app.update(Msg::Click((x, y).into())).is_empty());
     }
 
     #[test]

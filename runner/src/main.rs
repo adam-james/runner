@@ -988,16 +988,9 @@ async fn chat(
         resumed(client, session, &mut seen).await?;
     }
     let mut lines = stdin_lines();
-    // Only with someone there: piped input is all prompts.
-    use std::io::IsTerminal;
-    let copies = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-    let mut code = Code::default();
     loop {
         if catch_up(client, session, &mut seen, interrupt, None).await? == Attachment::Detached {
             break;
-        }
-        if copies && code.update(client, session).await? {
-            ui::copyable(&code.blocks);
         }
         ui::prompt();
         let line = tokio::select! { biased; result = &mut *interrupt => { result?; break; }, line = lines.recv() => line };
@@ -1011,10 +1004,6 @@ async fn chat(
             break;
         }
         if prompt.is_empty() {
-            continue;
-        }
-        if copies && let Some(number) = copy_command(prompt) {
-            code.copy(number);
             continue;
         }
         let run = client
@@ -1032,58 +1021,6 @@ async fn chat(
         }
     }
     Ok(())
-}
-
-/// The code blocks `/copy` copies: those of the latest reply that has any.
-#[derive(Default)]
-struct Code {
-    blocks: Vec<String>,
-    /// The newest run looked at.
-    newest: Option<String>,
-}
-
-impl Code {
-    /// Looks at the runs that ended since last time, and returns whether one
-    /// brought new blocks.
-    async fn update(&mut self, client: &Client, session: &str) -> Result<bool> {
-        let mut runs = client.runs(Some(session)).await?;
-        // Another client's may still be going, and its events wouldn't end.
-        runs.retain(|run| run.terminal());
-        let previous = self.newest.take();
-        self.newest = runs.last().map(|run| run.id.clone());
-        for run in runs.iter().rev() {
-            if previous.as_ref() == Some(&run.id) {
-                break;
-            }
-            let events = client.events(&run.id).await?;
-            let blocks = runner::copy::reply_blocks(events.iter().map(|event| &event.data));
-            if !blocks.is_empty() {
-                self.blocks = blocks;
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    /// Copies block `number`, counting from 1.
-    fn copy(&self, number: usize) {
-        let block = number.checked_sub(1).and_then(|n| self.blocks.get(n));
-        match block.map(|block| (block, runner::copy::copy(block))) {
-            Some((block, Ok(how))) => ui::copied(&runner::copy::label(block), how),
-            Some((_, Err(error))) => ui::error(&format!("{error:#}")),
-            None if self.blocks.is_empty() => ui::error("there's no code to copy yet"),
-            None => ui::error(&format!("there is no /copy {number}")),
-        }
-    }
-}
-
-/// `/copy` or `/copy N`, as the number of the block to copy. Anything else is
-/// a prompt.
-fn copy_command(prompt: &str) -> Option<usize> {
-    match prompt.strip_prefix("/copy")? {
-        "" => Some(1),
-        rest => rest.strip_prefix(' ')?.trim().parse().ok(),
-    }
 }
 
 /// Stdin's lines, read on a thread of their own. Tokio's stdin reads on its
@@ -1196,18 +1133,4 @@ async fn attach(
         ui::detached(&run);
     }
     Ok(outcome)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::copy_command;
-
-    #[test]
-    fn only_copy_and_a_number_is_a_copy_command() {
-        assert_eq!(copy_command("/copy"), Some(1));
-        assert_eq!(copy_command("/copy 12"), Some(12));
-        for prompt in ["copy 1", "/copying", "/copy1", "/copy the file", "/copy -1"] {
-            assert_eq!(copy_command(prompt), None, "{prompt}");
-        }
-    }
 }
