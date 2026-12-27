@@ -182,7 +182,7 @@ The focus is background agents that are secure and auditable: nobody watches
 a background run, so what it may do is fixed before it starts, and the audit
 log is how you find out what happened. Agents are the unit of capability; there's no
 separate grant system. Each milestone ships something usable on its own;
-[todo.md](../todo.md) tracks the details.
+[todo.md](../todo.md) has what's next.
 
 1. **Agent versions:** done. At the start of each run, the host snapshots the
    resolved agent definition: provider and model, each tool's allowed hosts,
