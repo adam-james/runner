@@ -78,16 +78,6 @@ fn is_linked(import: &str, linked: &[(&str, &str)]) -> bool {
         })
 }
 
-/// The interfaces among `imports` that `config` leaves unlinked, so stubbed.
-pub(crate) fn unlinked<'a>(imports: &'a [String], config: &ComponentConfig) -> Vec<&'a str> {
-    let linked = linked_for(config);
-    imports
-        .iter()
-        .map(String::as_str)
-        .filter(|import| !is_linked(import, &linked))
-        .collect()
-}
-
 fn linked_for(config: &ComponentConfig) -> Vec<(&'static str, &'static str)> {
     let mut linked = LINKED.to_vec();
     if config.dir.is_some() {

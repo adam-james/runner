@@ -44,7 +44,7 @@ impl Loaded {
                 continue;
             }
             let description = match self.components.get(&caps.path) {
-                Some(component) => crate::wat::loaded_purpose(&self.engine, component).await,
+                Some(component) => crate::component::loaded_purpose(&self.engine, component).await,
                 None => None,
             };
             tools.push(Installed {

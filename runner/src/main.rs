@@ -134,20 +134,6 @@ enum Components {
 enum Tools {
     #[command(flatten)]
     Components(Components),
-    /// Print a tool (or, with --provider, a provider) as WAT-style text,
-    /// headed by what its config grants it. Reads the config and components
-    /// directly; no daemon needed.
-    Wat {
-        name: String,
-        #[arg(long, default_value = "runner.toml")]
-        config: String,
-        #[arg(long)]
-        provider: bool,
-        /// interface: the component's own imports and exports; structure:
-        /// nested modules' too; full: complete WAT, which can be huge.
-        #[arg(long, default_value = "structure")]
-        detail: host::wat::Detail,
-    },
     /// Download a tool component, show what the manifest inside it asks to
     /// be allowed, and add it to the config as `[tools.NAME]` with what you
     /// approve, pinned by its SHA-256. No daemon needed; add it to an agent's
@@ -170,10 +156,6 @@ enum Tools {
         /// unless --allow-env and --allow-dir name them.
         #[arg(long, requires = "sha256")]
         yes: bool,
-        /// Also print everything the component imports and what the host
-        /// enforces, as `tools wat` does.
-        #[arg(long)]
-        details: bool,
         /// Allow headers that send this env var. Repeatable.
         #[arg(long, value_name = "NAME")]
         allow_env: Vec<String>,
@@ -253,9 +235,6 @@ enum Agents {
         max_tokens: Option<u32>,
         #[arg(long)]
         max_model_calls: Option<u32>,
-        /// Give it the host's inspect_component tool.
-        #[arg(long)]
-        inspect_components: bool,
         #[arg(long, default_value = "runner.toml")]
         config: PathBuf,
         /// Add it without asking.
@@ -428,21 +407,6 @@ async fn main() -> Result<()> {
     }
     if let Command::Tools {
         command:
-            Tools::Wat {
-                name,
-                config,
-                provider,
-                detail,
-            },
-    } = args.command
-    {
-        use host::wat::Kind;
-        let kind = if provider { Kind::Provider } else { Kind::Tool };
-        print!("{}", host::wat::print(&config, kind, &name, detail).await?);
-        return Ok(());
-    }
-    if let Command::Tools {
-        command:
             Tools::Add {
                 name,
                 url,
@@ -450,7 +414,6 @@ async fn main() -> Result<()> {
                 config,
                 store,
                 yes,
-                details,
                 allow_env,
                 allow_dir,
             },
@@ -464,7 +427,6 @@ async fn main() -> Result<()> {
             store,
             data_dir: args.data_dir,
             yes,
-            details,
             allow_env,
             allow_dir,
         })
@@ -511,7 +473,6 @@ async fn main() -> Result<()> {
                 include_date,
                 max_tokens,
                 max_model_calls,
-                inspect_components,
                 config,
                 yes,
             },
@@ -533,7 +494,6 @@ async fn main() -> Result<()> {
             include_date,
             max_tokens,
             max_model_calls,
-            inspect_components,
             config,
             yes,
         })
@@ -552,11 +512,7 @@ async fn main() -> Result<()> {
         Command::Serve { .. }
         | Command::Tools {
             command:
-                Tools::Wat { .. }
-                | Tools::Add { .. }
-                | Tools::Search { .. }
-                | Tools::Catalog { .. }
-                | Tools::Pack { .. },
+                Tools::Add { .. } | Tools::Search { .. } | Tools::Catalog { .. } | Tools::Pack { .. },
         }
         | Command::Agents {
             command: Agents::Add { .. },
@@ -895,18 +851,11 @@ async fn components(
         }
         Components::Inspect { name, json } => {
             let Some(component) = components.iter().find(|c| c.name == name) else {
-                if kind == host::inspect::ComponentKind::Tool {
-                    match name.as_str() {
-                        "inspect_component" => bail!(
-                            "'{name}' is a host tool that reads configured components; \
-                             it runs no component"
-                        ),
-                        "search_tools" => bail!(
-                            "'{name}' is a host tool that finds tools in the config and the \
-                             catalog; it runs no component"
-                        ),
-                        _ => {}
-                    }
+                if kind == host::inspect::ComponentKind::Tool && name == "search_tools" {
+                    bail!(
+                        "'{name}' is a host tool that finds tools in the config and the \
+                         catalog; it runs no component"
+                    );
                 }
                 let names: Vec<_> = components.iter().map(|c| c.name.as_str()).collect();
                 bail!(
