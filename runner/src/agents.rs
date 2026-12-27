@@ -17,7 +17,6 @@ pub struct Add {
     pub provider: String,
     pub model: Option<String>,
     pub tools: Vec<String>,
-    pub delegates: Vec<String>,
     pub system_prompt: Option<String>,
     pub include_date: bool,
     pub max_tokens: Option<u32>,
@@ -92,9 +91,6 @@ fn agent_table(add: &Add) -> Result<toml_edit::Table> {
     if !add.tools.is_empty() {
         table.insert("tools", list(&add.tools));
     }
-    if !add.delegates.is_empty() {
-        table.insert("delegates", list(&add.delegates));
-    }
     for (key, set) in [
         ("inspect_components", add.inspect_components),
         ("read_audit_trails", add.read_audit_trails),
@@ -130,7 +126,6 @@ mod tests {
             provider: "p".into(),
             model: None,
             tools: vec![],
-            delegates: vec![],
             system_prompt: None,
             include_date: false,
             max_tokens: None,
@@ -156,7 +151,6 @@ mod tests {
         let add = Add {
             model: Some("m".into()),
             tools: vec!["a".into(), "b".into()],
-            delegates: vec!["helper".into()],
             system_prompt: Some("  Keep notes.\nBe \"brief\".\n".into()),
             include_date: true,
             max_tokens: Some(100),
@@ -171,7 +165,6 @@ mod tests {
         let notes = &parsed["agents"]["notes"];
         assert_eq!(notes["model"].as_str(), Some("m"));
         assert_eq!(notes["tools"].as_array().unwrap().len(), 2);
-        assert_eq!(notes["delegates"][0].as_str(), Some("helper"));
         assert_eq!(
             notes["system_prompt"].as_str(),
             Some("Keep notes.\nBe \"brief\".")

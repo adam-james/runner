@@ -1,9 +1,8 @@
 //! What the config's tools are, for `runner tools search`, and what an
 //! agent definition could reach, for `runner agents add` to show
-//! before the definition is saved: its provider and tools, the host tools
-//! it gets, and every agent it can delegate to, from the config and its
-//! components' imports. Like `inspect`, for people to read, never for
-//! enforcement.
+//! before the definition is saved: its provider and tools, and the host tools
+//! it gets, from the config and its components' imports. Like `inspect`, for
+//! people to read, never for enforcement.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,51 +21,28 @@ pub async fn agent(text: &str, agent: &str) -> Result<String> {
     let config: RunnerConfig =
         toml::from_str(text).map_err(|e| Error::msg(format!("parsing config: {e}")))?;
     let agents = crate::resolve_agents(&config)?;
-    if !agents.contains_key(agent) {
-        return Err(Error::msg(format!("no agent named '{agent}'")));
-    }
-    // It, then each agent it can start, directly or through another.
-    let mut reached = vec![agent.to_string()];
-    let mut next = 0;
-    while next < reached.len() {
-        for target in &agents[&reached[next]].delegates {
-            if !reached.contains(target) {
-                reached.push(target.clone());
-            }
-        }
-        next += 1;
-    }
+    let definition = agents
+        .get(agent)
+        .ok_or_else(|| Error::msg(format!("no agent named '{agent}'")))?;
+    let mut needed = vec![(
+        ComponentKind::Provider,
+        &definition.provider_name,
+        &definition.provider.component,
+    )];
+    needed.extend(
+        definition
+            .tools
+            .iter()
+            .map(|(tool, component)| (ComponentKind::Tool, tool, component)),
+    );
     let mut components = Components::new();
-    for name in &reached {
-        let definition = &agents[name];
-        let mut needed = vec![(
-            ComponentKind::Provider,
-            &definition.provider_name,
-            &definition.provider.component,
-        )];
-        needed.extend(
-            definition
-                .tools
-                .iter()
-                .map(|(tool, component)| (ComponentKind::Tool, tool, component)),
-        );
-        for (kind, name, component) in needed {
-            let key = (kind == ComponentKind::Tool, name.clone());
-            if let std::collections::btree_map::Entry::Vacant(entry) = components.entry(key) {
-                entry.insert(capabilities(kind, name, component).await?);
-            }
-        }
+    for (kind, name, component) in needed {
+        let caps = capabilities(kind, name, component).await?;
+        components.insert((kind == ComponentKind::Tool, name.clone()), caps);
     }
-    let mut out = describe(agent, &agents[agent], &components);
-    if reached.len() > 1 {
-        out += "\nIt can start these agents, which reach:\n";
-        for name in &reached[1..] {
-            out += "\n";
-            out += &describe(name, &agents[name], &components);
-        }
-    }
+    let mut out = describe(agent, definition, &components);
 
-    // Everything at once, since a delegate's reach is the agent's too.
+    // Everything at once.
     let all: Vec<&Capabilities> = components.values().collect();
     let hosts: BTreeSet<_> = all
         .iter()
@@ -92,21 +68,12 @@ pub async fn agent(text: &str, agent: &str) -> Result<String> {
         }
     };
     out += &format!(
-        "\nIn all{}:\n  Network: {}\n  Headers: {}\n  Files:   {}\n",
-        if reached.len() > 1 {
-            ", counting delegation"
-        } else {
-            ""
-        },
+        "\nIn all:\n  Network: {}\n  Headers: {}\n  Files:   {}\n",
         list(hosts.into_iter().cloned().collect()),
         list(headers.into_iter().collect()),
         list(files.into_iter().collect()),
     );
-    if reached
-        .iter()
-        .map(|name| &agents[name])
-        .any(|agent| agent.inspect_components || agent.read_audit_trails || agent.search_tools)
-    {
+    if definition.inspect_components || definition.read_audit_trails || definition.search_tools {
         out += "  Host:    reads data the host keeps; see host tools above\n";
     }
     Ok(out)
@@ -210,12 +177,6 @@ fn describe(name: &str, definition: &AgentDefinition, components: &Components) -
             .join("\n             ")
     };
     let mut host = Vec::new();
-    if !definition.delegates.is_empty() {
-        host.push(format!(
-            "delegate, wait: start runs of {} and wait for them",
-            definition.delegates.join(", ")
-        ));
-    }
     if definition.inspect_components {
         host.push(format!(
             "{}: reads every configured component's imports, exports and config",

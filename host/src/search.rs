@@ -4,14 +4,14 @@
 //! The host says what the configured tools are, from the components this
 //! runtime loaded rather than the files as they are now. The catalog and the
 //! matching are `runner tools search`'s, so the tool goes through the
-//! service-backed `Delegation` context. It only reads: nothing it finds is
+//! service-backed `RunContext`. It only reads: nothing it finds is
 //! installed or given to an agent.
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use wasmtime::{Engine, component::Component};
 
-use crate::delegation::Delegation;
+use crate::context::RunContext;
 use crate::inspect::{Capabilities, ComponentKind};
 use crate::review::Installed;
 
@@ -60,7 +60,7 @@ impl Loaded {
 }
 
 pub(crate) async fn call(
-    context: Option<&dyn Delegation>,
+    context: Option<&dyn RunContext>,
     loaded: &Loaded,
     input: &str,
 ) -> Result<String, String> {
@@ -98,16 +98,10 @@ pub(crate) fn definitions() -> Vec<crate::ToolDefinition> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::delegation::Reply;
+    use crate::context::Reply;
 
     struct Fake;
-    impl Delegation for Fake {
-        fn delegate(&self, _: String, _: String, _: Option<u64>) -> Reply<'_> {
-            unreachable!()
-        }
-        fn wait(&self, _: String) -> Reply<'_> {
-            unreachable!()
-        }
+    impl RunContext for Fake {
         fn search_tools(&self, query: String, installed: Vec<Installed>) -> Reply<'_> {
             Box::pin(async move { Ok(format!("{query}: {}", installed.len())) })
         }

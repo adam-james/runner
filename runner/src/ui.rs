@@ -78,15 +78,6 @@ impl Ui {
 
     pub fn event(&mut self, data: &Value) {
         match data["kind"].as_str() {
-            Some("delegated" | "delegation_waiting" | "delegation_finished") => {
-                self.stop_thinking(false);
-                self.end_text();
-                if self.tool.take().is_some() {
-                    println!();
-                }
-                let label = delegation_label(data);
-                println!("{}", style(self.stdout_tty, DIM, &label));
-            }
             Some("status") if self.live => match data["status"].as_str() {
                 Some("queued") if !self.running => {
                     self.stop_thinking(false);
@@ -288,9 +279,6 @@ pub(crate) fn agent_details(agent: &host::AgentInfo) -> String {
         "provider {} · model {} · tools {tools}",
         agent.provider, agent.model
     );
-    if !agent.delegates.is_empty() {
-        details.push_str(&format!(" · delegates {}", agent.delegates.join(", ")));
-    }
     if agent.max_tokens != host::DEFAULT_MAX_TOKENS {
         details.push_str(&format!(" · max tokens {}", agent.max_tokens));
     }
@@ -426,25 +414,6 @@ fn style(tty: bool, code: &str, text: &str) -> String {
         format!("{code}{text}{RESET}")
     } else {
         text.to_string()
-    }
-}
-
-/// `delegated to NAME · run ID`, and the like, for a delegation event.
-pub(crate) fn delegation_label(data: &Value) -> String {
-    match data["kind"].as_str() {
-        Some("delegated") => format!(
-            "delegated to {} · run {}",
-            data["agent"].as_str().unwrap_or("agent"),
-            data["run_id"].as_str().unwrap_or("")
-        ),
-        Some("delegation_waiting") => {
-            format!("waiting for run {}", data["run_id"].as_str().unwrap_or(""))
-        }
-        _ => format!(
-            "child {} · {}",
-            data["run_id"].as_str().unwrap_or(""),
-            data["status"].as_str().unwrap_or("finished")
-        ),
     }
 }
 
@@ -637,7 +606,6 @@ mod tests {
             provider: "openai".into(),
             model: "gpt-5".into(),
             tools: vec!["get_scores".into(), "get_weather".into()],
-            delegates: vec![],
             max_tokens: host::DEFAULT_MAX_TOKENS,
             max_model_calls: None,
             version: String::new(),

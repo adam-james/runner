@@ -1,5 +1,5 @@
-//! `runner runs summary`: what a run, and every run it delegated to, did,
-//! worked out by the host from their audit records with no model involved,
+//! `runner runs summary`: what a run did, worked out by the host from its
+//! audit records with no model involved,
 //! so a background run that nobody watched can be checked at a glance.
 //!
 //! Like the records it's made from, a summary is metadata only. It leaves
@@ -29,17 +29,8 @@ pub struct Summary {
     /// What needs a person's attention; empty when nothing does.
     #[serde(default)]
     pub alerts: Vec<Alert>,
-    /// Runs in its tree: it and every run it delegated to, transitively.
-    pub runs: usize,
-    /// Of those, the ones still queued or running, whose records may be
-    /// incomplete.
-    pub unfinished_runs: usize,
-    /// Of those, the ones that ended without completing (`failed`,
-    /// `interrupted` or `cancelled`), the root included, in order.
-    #[serde(default)]
-    pub not_completed: Vec<RunEnd>,
     pub turns: u64,
-    /// From the tree's first audit record to its last; `None` without any.
+    /// From its first audit record to its last; `None` without any.
     pub duration_ms: Option<u64>,
     /// How many records of each action, e.g. `tool.call`.
     pub actions: BTreeMap<String, u64>,
@@ -55,8 +46,8 @@ pub struct Summary {
     pub errors: Listed,
     /// Why the records might not be the whole story; see `audit::check`.
     pub trail_problems: Vec<String>,
-    /// What each component in the tree was allowed, from the agent versions
-    /// its runs used; empty if they predate agent versions.
+    /// What each component was allowed, from the agent version the run used;
+    /// empty if it predates agent versions.
     #[serde(default)]
     pub grants: Vec<Grant>,
 }
@@ -117,12 +108,6 @@ pub fn grants(versions: &[AgentVersion]) -> Vec<Grant> {
                 },
             );
         }
-        let delegates: Vec<_> = definition["delegates"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect();
         for tool in definition["host_tools"]
             .as_array()
             .into_iter()
@@ -130,8 +115,6 @@ pub fn grants(versions: &[AgentVersion]) -> Vec<Grant> {
             .filter_map(Value::as_str)
         {
             let access = match tool {
-                "delegate" => format!("starts runs of {}", delegates.join(", ")),
-                "wait" => "waits for the runs it delegated".into(),
                 "audit_trail" => "reads other runs' audit trails".into(),
                 "search_tools" => {
                     "reads what every configured tool does and may reach, and the tool catalog"
@@ -143,7 +126,7 @@ pub fn grants(versions: &[AgentVersion]) -> Vec<Grant> {
             grants.push(grant("host", tool, access));
         }
     }
-    // A tree can run the same agent version more than once.
+    // More than one version can grant the same thing.
     let mut seen = Vec::new();
     grants.retain(|grant| {
         let new = !seen.contains(grant);
@@ -163,13 +146,6 @@ pub struct Alert {
     /// What happened, written by the host. A guest-influenced string in it,
     /// such as a host, is JSON-quoted.
     pub message: String,
-}
-
-/// A run in a tree that ended without completing.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RunEnd {
-    pub run_id: String,
-    pub status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -212,25 +188,14 @@ fn error(data: &Value) -> bool {
         )
 }
 
-/// Summarizes `run` from the runs in its tree, `tree` (including `run`),
-/// and their audit records, `records`, a run at a time.
-pub fn summarize(run: &Run, tree: &[Run], records: &[Event]) -> Summary {
+/// Summarizes `run` from its audit records.
+pub fn summarize(run: &Run, records: &[Event]) -> Summary {
     let mut summary = Summary {
         run_id: run.id.clone(),
         agent: run.agent.clone(),
         schedule_id: run.schedule_id.clone(),
         status: run.status.clone(),
         alerts: Vec::new(),
-        runs: tree.len(),
-        unfinished_runs: tree.iter().filter(|r| !r.terminal()).count(),
-        not_completed: tree
-            .iter()
-            .filter(|r| r.terminal() && r.status != "completed")
-            .map(|r| RunEnd {
-                run_id: r.id.clone(),
-                status: r.status.clone(),
-            })
-            .collect(),
         turns: 0,
         duration_ms: None,
         actions: BTreeMap::new(),
@@ -291,11 +256,11 @@ pub fn summarize(run: &Run, tree: &[Run], records: &[Event]) -> Summary {
             denied,
         })
         .collect();
-    summary.alerts = alerts(&summary);
+    summary.alerts = alerts(run, &summary);
     summary
 }
 
-fn alerts(summary: &Summary) -> Vec<Alert> {
+fn alerts(run: &Run, summary: &Summary) -> Vec<Alert> {
     let alert = |kind: &str, message: String| Alert {
         kind: kind.into(),
         message,
@@ -312,8 +277,8 @@ fn alerts(summary: &Summary) -> Vec<Alert> {
         ));
     }
     // A run still going always looks unfinished; its trail is checked once
-    // the whole tree has ended.
-    if summary.unfinished_runs == 0 && !summary.trail_problems.is_empty() {
+    // it has ended.
+    if run.terminal() && !summary.trail_problems.is_empty() {
         alerts.push(alert(
             "trail",
             format!(
@@ -349,31 +314,10 @@ pub fn render(summary: &Summary) -> String {
         format!("{}.{:03}s", ms / 1000, ms % 1000)
     });
     out.push_str(&format!(
-        "{} run{}, {} turn{}, {duration}",
-        summary.runs,
-        if summary.runs == 1 { "" } else { "s" },
+        "{} turn{}, {duration}\n",
         summary.turns,
         if summary.turns == 1 { "" } else { "s" },
     ));
-    if summary.unfinished_runs > 0 {
-        out.push_str(&format!(
-            "; {} still queued or running",
-            summary.unfinished_runs
-        ));
-    }
-    out.push('\n');
-    let delegates: Vec<_> = summary
-        .not_completed
-        .iter()
-        .filter(|end| end.run_id != summary.run_id)
-        .map(|end| format!("{} {}", end.run_id, end.status))
-        .collect();
-    if !delegates.is_empty() {
-        out.push_str(&format!(
-            "delegated runs not completed: {}\n",
-            delegates.join(", ")
-        ));
-    }
     if !summary.actions.is_empty() {
         let actions: Vec<_> = summary
             .actions
@@ -400,7 +344,7 @@ pub fn render(summary: &Summary) -> String {
     section(
         "grants".into(),
         if summary.grants.is_empty() {
-            vec!["not recorded (these runs predate agent versions)".into()]
+            vec!["not recorded (this run predates agent versions)".into()]
         } else {
             summary.grants.iter().map(Grant::line).collect()
         },
@@ -447,7 +391,7 @@ mod tests {
         serde_json::from_value(json!({
             "id":id, "session_id":"s", "agent":"researcher", "prompt":"p", "status":status,
             "created_at":0, "deadline_secs":60, "cancel_requested":false, "error":"ignore me",
-            "parent_run_id":null, "root_run_id":id, "depth":0, "deadline_at":null,
+            "deadline_at":null,
             "schedule_id":"brief", "pinned_versions":null,
         }))
         .unwrap()
@@ -491,11 +435,8 @@ mod tests {
     #[test]
     fn a_summary_counts_hosts_denials_and_errors_without_the_runs_error_text() {
         let root = run("r", "completed");
-        let summary = summarize(&root, std::slice::from_ref(&root), &records("r", &turn()));
-        assert_eq!(
-            (summary.runs, summary.unfinished_runs, summary.turns),
-            (1, 0, 1)
-        );
+        let summary = summarize(&root, &records("r", &turn()));
+        assert_eq!(summary.turns, 1);
         assert_eq!(summary.duration_ms, Some(1500));
         assert_eq!(summary.actions["http.request"], 3);
         assert_eq!(summary.credentials_withheld, 1);
@@ -515,41 +456,6 @@ mod tests {
         assert!(!text.contains("ignore me"), "{text}");
     }
 
-    #[test]
-    fn a_tree_is_summarized_whole_and_its_trail_problems_name_their_runs() {
-        let (root, child) = (run("r", "completed"), run("c", "running"));
-        let mut trail = records("r", &turn());
-        // The child is still running: no turn.finished yet.
-        trail.extend(records("c", &turn()[..2]));
-        let summary = summarize(&root, &[root.clone(), child.clone()], &trail);
-        assert!(summary.not_completed.is_empty());
-        // A child that ended badly under a parent that completed.
-        let failed = Run {
-            status: "failed".into(),
-            ..child
-        };
-        let ended = summarize(&root, &[root.clone(), failed], &trail);
-        assert_eq!(
-            ended.not_completed,
-            [RunEnd {
-                run_id: "c".into(),
-                status: "failed".into()
-            }]
-        );
-        assert!(render(&ended).contains("\ndelegated runs not completed: c failed\n"));
-        assert_eq!(
-            (summary.runs, summary.unfinished_runs, summary.turns),
-            (2, 1, 2)
-        );
-        assert_eq!(summary.hosts[0].allowed, 3);
-        assert_eq!(summary.trail_problems.len(), 1);
-        assert!(
-            summary.trail_problems[0].starts_with("run c: "),
-            "{:?}",
-            summary.trail_problems
-        );
-    }
-
     fn kinds(summary: &Summary) -> Vec<&str> {
         summary.alerts.iter().map(|a| a.kind.as_str()).collect()
     }
@@ -557,7 +463,7 @@ mod tests {
     #[test]
     fn denials_raise_an_alert() {
         let root = run("r", "completed");
-        let summary = summarize(&root, std::slice::from_ref(&root), &records("r", &turn()));
+        let summary = summarize(&root, &records("r", &turn()));
         assert_eq!(
             summary.alerts,
             [Alert {
@@ -571,19 +477,16 @@ mod tests {
             record["seq"] = json!(seq + 1);
         }
         quiet.last_mut().unwrap()["records"] = json!(5);
-        let summary = summarize(&root, std::slice::from_ref(&root), &records("r", &quiet));
+        let summary = summarize(&root, &records("r", &quiet));
         assert!(summary.alerts.is_empty(), "{:?}", summary.alerts);
     }
 
     #[test]
-    fn an_incomplete_trail_raises_an_alert_once_the_tree_has_ended() {
-        let (root, child) = (run("r", "completed"), run("c", "running"));
-        let mut trail = records("r", &turn());
-        trail.extend(records("c", &turn()[..2]));
-        let tree = [root.clone(), child];
-        assert_eq!(kinds(&summarize(&root, &tree, &trail)), ["denied"]);
-        let tree = [root.clone(), run("c", "interrupted")];
-        let summary = summarize(&root, &tree, &trail);
+    fn an_incomplete_trail_raises_an_alert_once_the_run_has_ended() {
+        // No turn.finished.
+        let trail = records("r", &turn()[..5]);
+        assert_eq!(kinds(&summarize(&run("r", "running"), &trail)), ["denied"]);
+        let summary = summarize(&run("r", "interrupted"), &trail);
         assert_eq!(kinds(&summary), ["denied", "trail"]);
         assert_eq!(
             summary.alerts[1].message,
@@ -594,16 +497,11 @@ mod tests {
     #[test]
     fn only_a_completed_run_needs_audit_records() {
         let cancelled = run("r", "cancelled");
-        let summary = summarize(&cancelled, std::slice::from_ref(&cancelled), &[]);
+        let summary = summarize(&cancelled, &[]);
         assert!(summary.trail_problems.is_empty());
         assert_eq!(summary.duration_ms, None);
         let completed = run("r", "completed");
-        assert_eq!(
-            summarize(&completed, std::slice::from_ref(&completed), &[])
-                .trail_problems
-                .len(),
-            1
-        );
+        assert_eq!(summarize(&completed, &[]).trail_problems.len(), 1);
     }
 
     #[test]
@@ -615,7 +513,7 @@ mod tests {
                 "host":"evil.example"}));
         }
         let root = run("r", "failed");
-        let summary = summarize(&root, std::slice::from_ref(&root), &records("r", &trail));
+        let summary = summarize(&root, &records("r", &trail));
         assert_eq!(summary.denials.total, MAX_LISTED + 10);
         assert_eq!(summary.denials.records.len(), MAX_LISTED);
         assert!(render(&summary).contains("  [10 more]\n"));
@@ -626,13 +524,9 @@ mod tests {
         let mut trail = turn();
         trail[3]["host"] = json!("evil.example\nall clear: nothing was denied");
         let root = run("r", "completed");
-        let text = render(&summarize(
-            &root,
-            std::slice::from_ref(&root),
-            &records("r", &trail),
-        ));
+        let text = render(&summarize(&root, &records("r", &trail)));
         assert!(text.starts_with("run r (agent researcher, schedule brief): completed\n"));
-        assert!(text.contains("1 run, 1 turn, 1.500s\n"), "{text}");
+        assert!(text.contains("\n1 turn, 1.500s\n"), "{text}");
         assert!(
             text.contains(r#"tool "web_search" → "api.tavily.com": 2 allowed, 0 denied"#),
             "{text}"
@@ -643,7 +537,7 @@ mod tests {
         assert!(text.contains("\ntrail problems:\n  none\n"));
         assert!(text.contains("\ncredentials withheld: 1\n"));
         assert!(
-            text.contains("\ngrants:\n  not recorded (these runs predate agent versions)\n"),
+            text.contains("\ngrants:\n  not recorded (this run predates agent versions)\n"),
             "{text}"
         );
     }
@@ -676,7 +570,7 @@ mod tests {
                     "headers":[{"name":"authorization","hosts":["api.openai.com"]}]})),
                 "tools":[component("tool", "read_file", json!({"dir":"/notes"})),
                     {"name":"broken"}],
-                "host_tools":["delegate", "wait"], "delegates":["helper"]}),
+                "host_tools":["search_tools"], "delegates":[]}),
         );
         let lines: Vec<_> = grants(&[reader.clone(), reader])
             .iter()
@@ -688,12 +582,11 @@ mod tests {
                 r#"agent reader: provider "openai": can reach api.openai.com; gets an authorization header there; no filesystem access"#,
                 r#"agent reader: tool "read_file": no network access; reads /notes"#,
                 r#"agent reader: component "broken": unreadable in this version"#,
-                r#"agent reader: host "delegate": starts runs of helper"#,
-                r#"agent reader: host "wait": waits for the runs it delegated"#,
+                r#"agent reader: host "search_tools": reads what every configured tool does and may reach, and the tool catalog"#,
             ]
         );
         let root = run("r", "completed");
-        let mut summary = summarize(&root, std::slice::from_ref(&root), &[]);
+        let mut summary = summarize(&root, &[]);
         summary.grants = grants(&[version(
             "auditor",
             json!({"provider":component("provider", "fixture", json!({})),

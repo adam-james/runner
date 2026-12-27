@@ -241,9 +241,6 @@ enum Agents {
         /// A `[tools.NAME]` key. Repeatable, or comma-separated.
         #[arg(long = "tool", value_name = "TOOL", value_delimiter = ',')]
         tools: Vec<String>,
-        /// An agent it may start runs of. Repeatable, or comma-separated.
-        #[arg(long = "delegate", value_name = "AGENT", value_delimiter = ',')]
-        delegates: Vec<String>,
         /// Without one (or --system-prompt-file), the default prompt.
         #[arg(long, conflicts_with = "system_prompt_file")]
         system_prompt: Option<String>,
@@ -273,9 +270,8 @@ enum Agents {
 #[derive(Subcommand)]
 enum ConfigCommand {
     /// Load the config the daemon started with again, checked as at
-    /// startup. If it loads, new runs use it; runs already going, and the
-    /// runs they delegate to, finish on the one they started with. If it
-    /// doesn't, nothing changes.
+    /// startup. If it loads, new runs use it; runs already going
+    /// finish on the one they started with. If it doesn't, nothing changes.
     Reload {
         #[arg(long)]
         json: bool,
@@ -383,8 +379,7 @@ enum Runs {
         #[arg(long)]
         json: bool,
     },
-    /// What the run and every run it delegated to did, from their audit
-    /// records: hosts reached, denials, errors and trail problems.
+    /// What the run did, from its audit records: hosts reached, denials, errors and trail problems.
     Summary {
         id: String,
         #[arg(long)]
@@ -514,7 +509,6 @@ async fn main() -> Result<()> {
                 provider,
                 model,
                 tools,
-                delegates,
                 system_prompt,
                 system_prompt_file,
                 include_date,
@@ -539,7 +533,6 @@ async fn main() -> Result<()> {
             provider,
             model,
             tools,
-            delegates,
             system_prompt,
             include_date,
             max_tokens,
@@ -909,9 +902,6 @@ async fn components(
             let Some(component) = components.iter().find(|c| c.name == name) else {
                 if kind == host::inspect::ComponentKind::Tool {
                     match name.as_str() {
-                        "delegate" | "wait" => {
-                            bail!("'{name}' is a host tool for delegation; it runs no component")
-                        }
                         "inspect_component" => bail!(
                             "'{name}' is a host tool that reads configured components; \
                              it runs no component"

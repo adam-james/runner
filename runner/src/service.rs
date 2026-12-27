@@ -23,8 +23,8 @@ use serde_json::{Value, json};
 use tokio::{net::TcpListener, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
+use crate::context::ExecutionContext;
 use crate::db::{Database, Event, Run, Schedule};
-use crate::delegation::ExecutionContext;
 use tokio::sync::Semaphore;
 
 pub trait Executor: Send + Sync + 'static {
@@ -49,8 +49,7 @@ pub trait Executor: Send + Sync + 'static {
         self.execute(run, transcript, events, cancel)
     }
 
-    /// The agent versions a run of `agent` would use, the agent's own and
-    /// its delegates'; see `host::version::pin`. A scheduled run starts only
+    /// The agent version a run of `agent` would use; see `host::version::pin`. A scheduled run starts only
     /// if they're what its schedule was approved for, so `None` refuses
     /// every one.
     fn pin(&self, _agent: &str) -> Option<host::version::Pin> {
@@ -59,7 +58,7 @@ pub trait Executor: Send + Sync + 'static {
 }
 
 /// The runtime new runs start on. Reloading the config replaces it; a run
-/// keeps the one it started with, and so do the runs it delegates to.
+/// keeps the one it started with.
 #[derive(Clone)]
 pub struct CurrentRuntime(Arc<std::sync::RwLock<host::Runtime>>);
 
@@ -77,23 +76,8 @@ impl CurrentRuntime {
     }
 }
 
-struct ChildSession {
-    runtime: host::Runtime,
-    session: Option<String>,
-}
-impl Drop for ChildSession {
-    fn drop(&mut self) {
-        if let Some(session) = &self.session {
-            self.runtime.forget_session(session);
-        }
-    }
-}
-
 pub struct WasmExecutor {
     current: CurrentRuntime,
-    /// The runtime each executing run started on, by run id, so a delegated
-    /// run uses its parent's even if the config was reloaded since.
-    running: Arc<std::sync::Mutex<HashMap<String, host::Runtime>>>,
 }
 
 impl WasmExecutor {
@@ -102,37 +86,7 @@ impl WasmExecutor {
     }
 
     pub fn with_current(current: CurrentRuntime) -> Self {
-        Self {
-            current,
-            running: Arc::default(),
-        }
-    }
-
-    /// The runtime `run` executes on, held until the guard is dropped.
-    fn start(&self, run: &Run) -> (host::Runtime, Running) {
-        let mut running = self.running.lock().unwrap();
-        let runtime = run
-            .parent_run_id
-            .as_ref()
-            .and_then(|parent| running.get(parent).cloned())
-            .unwrap_or_else(|| self.current.get());
-        running.insert(run.id.clone(), runtime.clone());
-        let guard = Running {
-            running: self.running.clone(),
-            id: run.id.clone(),
-        };
-        (runtime, guard)
-    }
-}
-
-struct Running {
-    running: Arc<std::sync::Mutex<HashMap<String, host::Runtime>>>,
-    id: String,
-}
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        self.running.lock().unwrap().remove(&self.id);
+        Self { current }
     }
 }
 
@@ -144,9 +98,8 @@ impl Executor for WasmExecutor {
         events: host::EventSink,
         cancel: CancellationToken,
     ) -> BoxFuture<'static, Result<String>> {
-        let (runtime, running) = self.start(&run);
+        let runtime = self.current.get();
         Box::pin(async move {
-            let _running = running;
             // Dropping the losing branch's future stops the guest at its next epoch yield.
             tokio::select! {
                 result = runtime.run_turn(&run.agent, &run.session_id, transcript.as_deref(), &run.prompt, events) => result.map_err(Into::into),
@@ -163,15 +116,10 @@ impl Executor for WasmExecutor {
         cancel: CancellationToken,
         context: Arc<ExecutionContext>,
     ) -> BoxFuture<'static, Result<String>> {
-        let (runtime, running) = self.start(&run);
+        let runtime = self.current.get();
         Box::pin(async move {
-            let _running = running;
-            let _session = ChildSession {
-                runtime: runtime.clone(),
-                session: run.parent_run_id.as_ref().map(|_| run.session_id.clone()),
-            };
             tokio::select! {
-                result = runtime.run_turn_with_delegation(&run.agent, &run.session_id, transcript.as_deref(), &run.prompt, events, Some(context)) => result.map_err(Into::into),
+                result = runtime.run_turn_with_context(&run.agent, &run.session_id, transcript.as_deref(), &run.prompt, events, Some(context)) => result.map_err(Into::into),
                 _ = cancel.cancelled() => bail!("run cancelled"),
             }
         })
@@ -761,8 +709,7 @@ async fn audit(
     ))
 }
 
-/// What a run and the runs it delegated to did, from their audit records;
-/// see `crate::summary`.
+/// What a run did, from its audit records; see `crate::summary`.
 async fn summary(
     State(s): State<Service>,
     ApiPath(id): ApiPath<String>,
@@ -920,10 +867,7 @@ async fn approve_schedule(
     let pin = s.pin(&schedule.agent).ok_or_else(|| {
         ApiError(
             StatusCode::CONFLICT,
-            format!(
-                "agent '{}' or one of its delegates is no longer configured",
-                schedule.agent
-            ),
+            format!("agent '{}' is no longer configured", schedule.agent),
         )
     })?;
     let versions = s.definitions(&pin);
@@ -1328,7 +1272,6 @@ async fn execute(
     tracing::info!("run started");
     let cancel = CancellationToken::new();
     let requested = db.cancellation(&run.id);
-    let _execution_lease = context.clone();
     let execution_run = run.clone();
     let execution_cancel = cancel.clone();
     // Contain executor panics here so queued events drain before the terminal status.
@@ -1411,7 +1354,6 @@ pub async fn worker(
         bail!("concurrency must be positive");
     }
     let capacity = Arc::new(Semaphore::new(concurrency));
-    let mut trees = HashMap::<String, String>::new();
     let mut jobs = JoinSet::new();
     let mut runs = HashMap::new();
     // Runs whose terminal status could not be written; each holds its session until it is.
@@ -1426,12 +1368,9 @@ pub async fn worker(
             }
             _ = tick.tick() => {
                 retry_unfinished(&db, &mut unfinished).await;
-                trees.retain(|id, _| runs.values().any(|run| run == id) || unfinished.contains(id));
                 loop {
                     let Ok(permit) = capacity.clone().try_acquire_owned() else { break; };
-                    let roots: std::collections::HashSet<_> = trees.values().collect();
-                    let allow_roots = roots.len() < concurrency;
-                    let run = match db.blocking(move |db| db.claim_for_worker(allow_roots)).await {
+                    let run = match db.blocking(|db| db.claim()).await {
                         Ok(Some(run)) => run,
                         Ok(None) => break,
                         // Transient (e.g. SQLITE_BUSY); retry on the next tick.
@@ -1441,10 +1380,14 @@ pub async fn worker(
                         }
                     };
                     let id = run.id.clone();
-                    trees.insert(id.clone(), run.root_run_id.clone());
-                    let context = Arc::new(ExecutionContext::new(db.clone(), run.clone(), capacity.clone(), permit));
+                    let context = Arc::new(ExecutionContext::new(db.clone(), run.clone()));
                     let span = tracing::info_span!("run", run = ?run.id, session = ?run.session_id, agent = ?run.agent);
-                    let job = jobs.spawn(execute(db.clone(), run, executor.clone(), shutdown.clone(), context).instrument(span));
+                    let execution = execute(db.clone(), run, executor.clone(), shutdown.clone(), context);
+                    let job = jobs.spawn(async move {
+                        // Held until the run's terminal status is written.
+                        let _permit = permit;
+                        execution.await
+                    }.instrument(span));
                     runs.insert(job.id(), id);
                 }
             }
@@ -1523,6 +1466,10 @@ pub async fn serve(config: &str, data_dir: &Path, concurrency: usize) -> Result<
         bail!("concurrency must be positive");
     }
     let instance = LocalInstance::acquire(data_dir)?;
+    // Before the database, whose upgrades can't be undone: a config this
+    // version refuses leaves it as it was.
+    let runtime = host::Runtime::new(config).await?;
+    runtime.check_dirs_exclude(data_dir)?;
     let path = data_dir.join("state.sqlite3");
     let db = tokio::task::spawn_blocking(move || {
         let db = Database::open(&path)?;
@@ -1530,8 +1477,6 @@ pub async fn serve(config: &str, data_dir: &Path, concurrency: usize) -> Result<
         Ok::<_, anyhow::Error>(db)
     })
     .await??;
-    let runtime = host::Runtime::new(config).await?;
-    runtime.check_dirs_exclude(data_dir)?;
     // Every current version, so each can be read, e.g. to review it before
     // approving a schedule for it, before any run has used it.
     let versions: Vec<_> = runtime.agent_versions().into_values().collect();
@@ -1595,58 +1540,4 @@ async fn stop_signal() -> Result<()> {
     #[cfg(not(unix))]
     tokio::signal::ctrl_c().await?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A runtime with `agents` (each an `[agents.NAME]`) on the fixtures.
-    async fn runtime(dir: &Path, agents: &[&str]) -> host::Runtime {
-        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wasm32-wasip2/debug");
-        let mut text = format!(
-            "[providers.fixture]\npath = {:?}\nmodel = \"fixture\"\n",
-            target.join("test_provider.wasm")
-        );
-        for agent in agents {
-            text += &format!("[agents.{agent}]\nprovider = \"fixture\"\n");
-        }
-        let config = dir.join(format!("{}.toml", agents.join("-")));
-        std::fs::write(&config, text).unwrap();
-        host::Runtime::new(config.to_str().unwrap()).await.unwrap()
-    }
-
-    fn run(id: &str, parent: Option<&str>) -> Run {
-        serde_json::from_value(json!({
-            "id": id, "session_id": "s", "agent": "default", "prompt": "",
-            "status": "running", "created_at": 0, "deadline_secs": 1,
-            "cancel_requested": false, "error": null, "parent_run_id": parent,
-        }))
-        .unwrap()
-    }
-
-    fn names(runtime: &host::Runtime) -> Vec<String> {
-        runtime.agents().into_iter().map(|a| a.name).collect()
-    }
-
-    #[tokio::test]
-    #[ignore = "requires WASM fixture build"]
-    async fn delegated_runs_keep_their_parents_runtime_across_a_reload() {
-        let dir = tempfile::tempdir().unwrap();
-        let executor = WasmExecutor::new(runtime(dir.path(), &["default", "old"]).await);
-        let (_, parent) = executor.start(&run("parent", None));
-        executor
-            .current
-            .set(runtime(dir.path(), &["default", "new"]).await);
-
-        let (child, _child) = executor.start(&run("child", Some("parent")));
-        assert_eq!(names(&child), ["default", "old"]);
-        let (other, _other) = executor.start(&run("other", None));
-        assert_eq!(names(&other), ["default", "new"]);
-        assert_eq!(executor.pin("old"), None);
-
-        // Once the parent ends, nothing holds on to the old runtime for it.
-        drop(parent);
-        assert!(!executor.running.lock().unwrap().contains_key("parent"));
-    }
 }

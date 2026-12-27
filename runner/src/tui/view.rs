@@ -348,11 +348,9 @@ fn turn_lines(turn: &Turn, now: i64, width: usize, lines: &mut Vec<Line<'static>
 }
 
 /// When a run started executing, in milliseconds: its deadline, set on
-/// claim, less its length. Children's deadlines are capped by their
-/// parent's, so theirs can't say.
+/// claim, less its length.
 fn started(run: &Run) -> Option<i64> {
-    let deadline = run.deadline_at?;
-    (run.depth == 0).then(|| deadline - run.deadline_secs as i64 * 1000)
+    Some(run.deadline_at? - run.deadline_secs as i64 * 1000)
 }
 
 /// `4.2s`, or `3m 05s` past a minute.
@@ -495,7 +493,7 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup, now: i64) {
 }
 
 /// A notification in the list: unread or not, how long ago, its title, then
-/// its run, alerts and delegated runs that didn't complete. All host-written.
+/// its run and alerts. All host-written.
 fn notification_lines(n: &Notification, selected: bool, now: i64) -> Vec<Line<'static>> {
     let unread = n.read_at.is_none();
     let head = format!(
@@ -521,11 +519,6 @@ fn notification_lines(n: &Notification, selected: bool, now: i64) -> Vec<Line<'s
             format!("        {}: ", alert.kind).yellow(),
             alert.message.clone().into(),
         ]));
-    }
-    for end in &n.note.delegated_not_completed {
-        lines.push(Line::from(
-            format!("        delegated run {} {}", end.run_id, end.status).red(),
-        ));
     }
     lines
 }
@@ -569,9 +562,6 @@ mod tests {
             deadline_secs: 600,
             cancel_requested: false,
             error: None,
-            parent_run_id: None,
-            root_run_id: id.into(),
-            depth: 0,
             deadline_at: None,
             schedule_id: None,
             pinned_versions: None,
@@ -585,7 +575,6 @@ mod tests {
             provider: "openai".into(),
             model: "gpt-5".into(),
             tools: vec!["get_weather".into()],
-            delegates: vec![],
             max_tokens: host::DEFAULT_MAX_TOKENS,
             max_model_calls: None,
             version: String::new(),
@@ -735,7 +724,6 @@ mod tests {
             status: "completed".into(),
             duration_ms: Some(3_200),
             alerts,
-            delegated_not_completed: vec![],
             schedule_status: None,
         };
         let mut app = App::new(vec![], "default".into(), Some("trip".into()));

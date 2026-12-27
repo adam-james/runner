@@ -169,7 +169,7 @@ impl Client {
             .await
     }
 
-    /// What a run and the runs it delegated to did, from their audit records.
+    /// What a run did, from its audit records.
     pub async fn summary(&self, id: &str) -> Result<crate::summary::Summary> {
         self.json(Method::GET, &format!("/v1/runs/{id}/summary"), None)
             .await
