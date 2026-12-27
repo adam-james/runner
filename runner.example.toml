@@ -13,8 +13,8 @@ headers = { x-api-key = { value = "${ANTHROPIC_API_KEY}", hosts = [
     "api.anthropic.com",
 ] } }
 
-# The agent runs use unless they name another. It has no tools: find some with
-# `runner tools search`, and add more agents with `runner agents add`.
+# The agent runs use unless they name another. It has no tools. Add more agents
+# with `runner agents add`.
 # Try: runner chat
 [agents.default]
 provider = "anthropic"
