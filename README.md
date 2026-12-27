@@ -294,25 +294,18 @@ and alerts and its schedule's status, and never includes the model's reply or
 the run's error, so a prompt injection can't put a convincing fake message in
 what looks like a system notice.
 
-On macOS the daemon also posts each notification to Notification Center once,
-posting as Terminal, with a sound. It posts in-process through the
-`notify-rust` crate and never runs a command to do it. When more than three
-are waiting at once, such as after the daemon was stopped a while, they're
-posted as one. Either way the notification is still there to read. Other OSes
-don't post yet. To change it:
-
-```toml
-[notifications]
-desktop = false   # don't post at all
-sound = "Glass"   # a macOS sound's name, "default", or "" for none
-```
+When the TUI is closed, the daemon saves notifications without sending a
+desktop banner or playing a sound. If you are upgrading, remove the old
+`[notifications]` table from your config before starting the daemon.
+Upgrade the CLI and daemon together. Older clients send a retired query
+parameter when listing notifications. The database upgrade to version 13
+preserves notifications and read status. Older daemons cannot open it.
 
 `runner tui` shows how many are unread in its status bar, says when a new one
 arrives, and lists the newest 100 with Ctrl-G. It also posts each new one
 through its terminal (OSC 9), so in Ghostty, iTerm2, kitty or WezTerm,
-clicking it goes to that window and tab; other terminals ignore it. While a
-TUI is open the daemon leaves posting to it, so you don't get two banners. Enter on one opens its run's
-session, scrolled to that run, and marks it read.
+clicking it goes to that window and tab. Other terminals ignore it. Enter on
+an inbox item opens the run's session at that run and marks it read.
 
 ### Audit log
 
@@ -1147,7 +1140,6 @@ New runs use it; runs already going finish on the config they started with.
   daemon logs what it changed.
 - An open `runner tui` picks up the new agents within a second, in its Ctrl-A
   picker too; no need to reopen it.
-- `[notifications]` changes need a restart; a reload says so.
 
 Nothing reloads by itself, so a half-saved edit never goes live: run it once
 the config is how you want it.

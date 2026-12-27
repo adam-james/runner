@@ -5,7 +5,7 @@
   - check each component's `dir` when the daemon starts and refuse to start with the reason, like a missing env var
   - log why a component failed to load on the daemon's stderr (host-made errors: paths, not guest output)
   - record the reason in the trail, e.g. `sandbox.create` with `outcome: "dir_missing"`, instead of `interrupted`
-- desktop notifications on Linux: enable `notify-rust` there too (pure-Rust zbus to the freedesktop D-Bus interface, no subprocess); escape `&`, `<`, `>` in the body, since servers may render markup; test it on a real desktop session; notifications stored meanwhile were never marked posted, so mark them posted when it ships rather than posting them all as one
+- consider Linux desktop notifications in a future desktop client
 - OAuth/login
 - encrypted store for API keys - nice to have, not a differentiator
 - prune bundled demo tools (sports, weather) in favor of a few genuinely useful ones (files, web, python, git, http fetch)

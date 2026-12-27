@@ -99,8 +99,7 @@ enum Command {
         #[command(subcommand)]
         command: Schedules,
     },
-    /// What runs did once they ended, kept by the daemon until read and
-    /// posted to the desktop; host-written, never the model's reply.
+    /// Host-written notifications for ended runs, kept by the daemon until read.
     Notifications {
         #[command(subcommand)]
         command: Notifications,
@@ -628,7 +627,7 @@ async fn main() -> Result<()> {
         Command::Schedules { command } => schedules(&client, command).await?,
         Command::Notifications { command } => match command {
             Notifications::List { all, json } => {
-                let notifications = client.notifications(!all, false).await?;
+                let notifications = client.notifications(!all).await?;
                 if json {
                     print(&notifications)?
                 } else if notifications.is_empty() {

@@ -433,7 +433,7 @@ impl Database {
 
     fn from_connection(conn: Connection) -> Result<Self> {
         let version = conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?;
-        if version > 12 {
+        if version > 13 {
             bail!("service database was created by a newer runner version");
         }
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -626,29 +626,21 @@ impl Database {
             )?;
             tx.commit()?;
         }
-        if version < 10 {
-            let tx = conn.unchecked_transaction()?;
-            // When each notification was posted to the desktop. Ones from
-            // before this step count as posted, so upgrading doesn't post
-            // every old notification at once.
-            if !has_column(&tx, "notifications", "delivered_at")? {
-                tx.execute_batch(
-                    "ALTER TABLE notifications ADD COLUMN delivered_at INTEGER;
-                     UPDATE notifications SET delivered_at=created_at;",
-                )?;
-            }
-            tx.execute_batch(
-                "CREATE INDEX IF NOT EXISTS undelivered_notifications ON notifications(id)
-                     WHERE delivered_at IS NULL;
-                 PRAGMA user_version=10;",
-            )?;
-            tx.commit()?;
-        }
         // Version 11 was only ever in development builds.
         if version < 12 {
             let tx = conn.unchecked_transaction()?;
             remove_child_runs(&tx)?;
             tx.execute_batch("PRAGMA user_version=12;")?;
+            tx.commit()?;
+        }
+        if version < 13 {
+            let tx = conn.unchecked_transaction()?;
+            // Versions 10–12 tracked native desktop delivery separately from read state.
+            tx.execute_batch("DROP INDEX IF EXISTS undelivered_notifications;")?;
+            if has_column(&tx, "notifications", "delivered_at")? {
+                tx.execute_batch("ALTER TABLE notifications DROP COLUMN delivered_at;")?;
+            }
+            tx.execute_batch("PRAGMA user_version=13;")?;
             tx.commit()?;
         }
         Ok(Self(
@@ -1447,30 +1439,6 @@ impl Database {
             "UPDATE notifications SET read_at=?1 WHERE read_at IS NULL AND (?2 IS NULL OR id=?2)",
             params![now(), id],
         )?)
-    }
-
-    /// Notifications not yet posted to the desktop, oldest first, read or
-    /// not.
-    pub fn undelivered(&self) -> Result<Vec<Notification>> {
-        query_notifications(
-            &self.0.lock().unwrap(),
-            "WHERE delivered_at IS NULL ORDER BY id",
-            [],
-        )
-    }
-
-    /// Marks notifications `ids` posted to the desktop.
-    pub fn mark_delivered(&self, ids: &[i64]) -> Result<()> {
-        let mut conn = self.0.lock().unwrap();
-        let tx = conn.transaction()?;
-        for id in ids {
-            tx.execute(
-                "UPDATE notifications SET delivered_at=?1 WHERE id=?2 AND delivered_at IS NULL",
-                params![now(), id],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
     }
 
     /// Whether notification `id` exists.
