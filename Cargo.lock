@@ -1240,6 +1240,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "demo-weather"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde_json",
+ "urlencoding",
+ "wit-bindgen 0.63.0",
+ "wstd",
+]
+
+[[package]]
 name = "deranged"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
