@@ -290,6 +290,12 @@ async fn a_tool_with_no_dir_asking_for_files_is_recorded() {
             Some("refused"),
         )
     );
+    let finished = events
+        .iter()
+        .find(|e| e["kind"] == "tool_finished")
+        .unwrap();
+    assert_eq!(finished["denied"], 1);
+    assert_eq!(finished["denials"], serde_json::json!(["access to files"]));
 }
 
 async fn wait(db: &Database, id: &str, state: &str) -> Run {
