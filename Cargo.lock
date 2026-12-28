@@ -260,6 +260,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "bad-weather"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde_json",
+ "urlencoding",
+ "wit-bindgen 0.63.0",
+ "wstd",
+]
+
+[[package]]
 name = "base64"
 version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
