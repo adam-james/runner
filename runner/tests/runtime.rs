@@ -1,4 +1,4 @@
-//! Build fixtures first; see README's verification commands.
+//! Build fixtures first; see docs/development.md.
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -39,7 +39,7 @@ impl Fixture {
         for name in ["test_provider", "test_tool"] {
             assert!(
                 target.join(format!("{name}.wasm")).exists(),
-                "build WASM fixtures first; see README"
+                "build WASM fixtures first; see docs/development.md"
             );
         }
         let dir = tempfile::tempdir().unwrap();
