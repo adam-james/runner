@@ -14,10 +14,7 @@ const LEAGUES: &[(&str, &str)] = &[
     ("college-football", "football/college-football"),
     ("nba", "basketball/nba"),
     ("wnba", "basketball/wnba"),
-    (
-        "mens-college-basketball",
-        "basketball/mens-college-basketball",
-    ),
+    ("mens-college-basketball", "basketball/mens-college-basketball"),
     ("mlb", "baseball/mlb"),
     ("nhl", "hockey/nhl"),
     ("mls", "soccer/usa.1"),
@@ -153,7 +150,8 @@ fn in_us_dst(unix_secs: i64) -> bool {
 fn parse_date(date: &str) -> anyhow::Result<i64> {
     let invalid = || anyhow::anyhow!("invalid date '{date}', expected YYYY-MM-DD");
     let mut parts = date.trim().splitn(3, '-').map(str::parse::<u32>);
-    let (Some(Ok(y)), Some(Ok(m)), Some(Ok(d))) = (parts.next(), parts.next(), parts.next()) else {
+    let (Some(Ok(y)), Some(Ok(m)), Some(Ok(d))) = (parts.next(), parts.next(), parts.next())
+    else {
         return Err(invalid());
     };
     if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
@@ -165,13 +163,7 @@ fn parse_date(date: &str) -> anyhow::Result<i64> {
 /// e.g. "Saturday 2026-10-17".
 fn format_day(day: i64) -> String {
     const NAMES: [&str; 7] = [
-        "Sunday",
-        "Monday",
-        "Tuesday",
-        "Wednesday",
-        "Thursday",
-        "Friday",
-        "Saturday",
+        "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
     ];
     let (y, m, d) = civil_from_days(day);
     format!("{} {y:04}-{m:02}-{d:02}", NAMES[weekday(day) as usize])
@@ -204,15 +196,7 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let mp = (5 * doy + 2) / 153;
     let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (
-        if m <= 2 {
-            yoe + era * 400 + 1
-        } else {
-            yoe + era * 400
-        },
-        m,
-        d,
-    )
+    (if m <= 2 { yoe + era * 400 + 1 } else { yoe + era * 400 }, m, d)
 }
 
 #[cfg(test)]
@@ -226,10 +210,7 @@ mod tests {
         let day = days_from_civil(2026, 10, 17);
         assert_eq!(civil_from_days(day), (2026, 10, 17));
         assert_eq!(format_day(day), "Saturday 2026-10-17");
-        assert_eq!(
-            civil_from_days(days_from_civil(2024, 3, 1) - 1),
-            (2024, 2, 29)
-        );
+        assert_eq!(civil_from_days(days_from_civil(2024, 3, 1) - 1), (2024, 2, 29));
     }
 
     #[test]
@@ -244,10 +225,7 @@ mod tests {
 
     #[test]
     fn parses_dates() {
-        assert_eq!(
-            parse_date("2026-10-17").unwrap(),
-            days_from_civil(2026, 10, 17)
-        );
+        assert_eq!(parse_date("2026-10-17").unwrap(), days_from_civil(2026, 10, 17));
         assert!(parse_date("20261017").is_err());
         assert!(parse_date("2026-13-01").is_err());
     }
@@ -262,16 +240,10 @@ fn competitors(event: &serde_json::Value) -> Vec<serde_json::Value> {
 
 fn event_mentions_team(event: &serde_json::Value, team: &str) -> bool {
     competitors(event).iter().any(|c| {
-        [
-            "displayName",
-            "shortDisplayName",
-            "abbreviation",
-            "location",
-            "name",
-        ]
-        .iter()
-        .filter_map(|field| c["team"][*field].as_str())
-        .any(|value| value.to_lowercase().contains(team))
+        ["displayName", "shortDisplayName", "abbreviation", "location", "name"]
+            .iter()
+            .filter_map(|field| c["team"][*field].as_str())
+            .any(|value| value.to_lowercase().contains(team))
     })
 }
 

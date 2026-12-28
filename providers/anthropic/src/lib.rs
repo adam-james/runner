@@ -19,9 +19,7 @@ impl Guest for Anthropic {
     async fn chat(model: String, tools: Vec<ToolDefinition>, request: ChatRequest) -> ChatStream {
         let (mut text_tx, text_rx) = wit_stream::new::<String>();
         let (response_tx, response_rx) = wit_future::new(|| {
-            Err(ChatError::Internal(
-                "provider dropped the response".to_string(),
-            ))
+            Err(ChatError::Internal("provider dropped the response".to_string()))
         });
 
         // Keeps running after `chat` returns the stream, feeding it as
@@ -69,16 +67,10 @@ async fn stream_chat(
             return Ok(reply.finish());
         }
     }
-    Err(ChatError::Network(
-        "response stream ended early".to_string(),
-    ))
+    Err(ChatError::Network("response stream ended early".to_string()))
 }
 
-fn build_request(
-    request: &ChatRequest,
-    model: &str,
-    tools: &[ToolDefinition],
-) -> serde_json::Value {
+fn build_request(request: &ChatRequest, model: &str, tools: &[ToolDefinition]) -> serde_json::Value {
     let messages: Vec<serde_json::Value> = request
         .messages
         .iter()
@@ -139,11 +131,7 @@ fn build_request(
 
 enum Block {
     Text(String),
-    ToolUse {
-        id: String,
-        name: String,
-        input_json: String,
-    },
+    ToolUse { id: String, name: String, input_json: String },
     /// Block types this runner doesn't use (e.g. thinking), kept so the
     /// stream's indices still line up.
     Other,
@@ -168,8 +156,9 @@ impl Accumulator {
             Some("message_start") => {
                 let usage = &event["message"]["usage"];
                 self.input_tokens = usage["input_tokens"].as_u64().map(|n| n as u32);
-                self.cache_read_tokens =
-                    usage["cache_read_input_tokens"].as_u64().map(|n| n as u32);
+                self.cache_read_tokens = usage["cache_read_input_tokens"]
+                    .as_u64()
+                    .map(|n| n as u32);
                 self.cache_creation_tokens = usage["cache_creation_input_tokens"]
                     .as_u64()
                     .map(|n| n as u32);
@@ -208,10 +197,7 @@ impl Accumulator {
             }
             Some("message_stop") => self.done = true,
             Some("error") => {
-                return Err(ChatError::Internal(format!(
-                    "stream error: {}",
-                    event["error"]
-                )));
+                return Err(ChatError::Internal(format!("stream error: {}", event["error"])));
             }
             _ => {}
         }
@@ -327,18 +313,10 @@ async fn post_sse(
     // Dropping the writer right away resolves this to its default: no trailers.
     let (_, trailers_rx) = wasip3::wit_future::new(|| Ok(None));
     let (request, sent) = Request::new(headers, Some(body_rx), trailers_rx, None);
-    request
-        .set_method(&Method::Post)
-        .map_err(|e| internal(&e))?;
-    request
-        .set_scheme(Some(&Scheme::Https))
-        .map_err(|e| internal(&e))?;
-    request
-        .set_authority(Some(authority))
-        .map_err(|e| internal(&e))?;
-    request
-        .set_path_with_query(Some(path))
-        .map_err(|e| internal(&e))?;
+    request.set_method(&Method::Post).map_err(|e| internal(&e))?;
+    request.set_scheme(Some(&Scheme::Https)).map_err(|e| internal(&e))?;
+    request.set_authority(Some(authority)).map_err(|e| internal(&e))?;
+    request.set_path_with_query(Some(path)).map_err(|e| internal(&e))?;
 
     let bytes = body.to_string().into_bytes();
     wit_bindgen::spawn_local(async move {
@@ -434,15 +412,11 @@ data: {\"type\":\"message_stop\"}\n\n";
             assert_eq!(response.prompt_tokens, Some(1000));
             assert_eq!(response.cache_read_tokens, Some(700));
             assert_eq!(response.cache_creation_tokens, Some(100));
-            let [ContentBlock::Text(text), ContentBlock::ToolUse(tool)] = &response.content[..]
-            else {
+            let [ContentBlock::Text(text), ContentBlock::ToolUse(tool)] = &response.content[..] else {
                 panic!("unexpected content: {:?}", response.content);
             };
             assert_eq!(text, "Let me check.");
-            assert_eq!(
-                (tool.id.as_str(), tool.name.as_str()),
-                ("toolu_1", "get_weather")
-            );
+            assert_eq!((tool.id.as_str(), tool.name.as_str()), ("toolu_1", "get_weather"));
             assert_eq!(tool.input_json, r#"{"location": "Seattle"}"#);
         }
     }
@@ -451,14 +425,10 @@ data: {\"type\":\"message_stop\"}\n\n";
     fn tool_without_arguments_gets_empty_object() {
         let mut reply = Accumulator::default();
         reply
-            .apply(
-                &serde_json::json!({"type": "content_block_start", "index": 0,
-                "content_block": {"type": "tool_use", "id": "t", "name": "n", "input": {}}}),
-            )
+            .apply(&serde_json::json!({"type": "content_block_start", "index": 0,
+                "content_block": {"type": "tool_use", "id": "t", "name": "n", "input": {}}}))
             .unwrap();
-        let ContentBlock::ToolUse(tool) = &reply.finish().content[0] else {
-            panic!()
-        };
+        let ContentBlock::ToolUse(tool) = &reply.finish().content[0] else { panic!() };
         assert_eq!(tool.input_json, "{}");
     }
 

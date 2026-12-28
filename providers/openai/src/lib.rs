@@ -19,9 +19,7 @@ impl Guest for Openai {
     async fn chat(model: String, tools: Vec<ToolDefinition>, request: ChatRequest) -> ChatStream {
         let (mut text_tx, text_rx) = wit_stream::new::<String>();
         let (response_tx, response_rx) = wit_future::new(|| {
-            Err(ChatError::Internal(
-                "provider dropped the response".to_string(),
-            ))
+            Err(ChatError::Internal("provider dropped the response".to_string()))
         });
 
         // Keeps running after `chat` returns the stream, feeding it as
@@ -69,9 +67,7 @@ async fn stream_chat(
             text_tx.write_all(vec![text]).await;
         }
     }
-    Err(ChatError::Network(
-        "response stream ended early".to_string(),
-    ))
+    Err(ChatError::Network("response stream ended early".to_string()))
 }
 
 fn content_block_text(content: &[ContentBlock]) -> String {
@@ -85,11 +81,7 @@ fn content_block_text(content: &[ContentBlock]) -> String {
         .join("")
 }
 
-fn build_request(
-    request: &ChatRequest,
-    model: &str,
-    tools: &[ToolDefinition],
-) -> serde_json::Value {
+fn build_request(request: &ChatRequest, model: &str, tools: &[ToolDefinition]) -> serde_json::Value {
     let mut messages: Vec<serde_json::Value> = Vec::new();
     if let Some(system) = &request.system {
         messages.push(serde_json::json!({ "role": "system", "content": system }));
@@ -196,10 +188,7 @@ impl Accumulator {
     /// Applies one chunk, returning any new text to display.
     fn apply(&mut self, chunk: &serde_json::Value) -> Result<Option<String>, ChatError> {
         if !chunk["error"].is_null() {
-            return Err(ChatError::Internal(format!(
-                "stream error: {}",
-                chunk["error"]
-            )));
+            return Err(ChatError::Internal(format!("stream error: {}", chunk["error"])));
         }
         let usage = &chunk["usage"];
         if let Some(tokens) = usage["completion_tokens_details"]["reasoning_tokens"].as_u64() {
@@ -336,18 +325,10 @@ async fn post_sse(
     // Dropping the writer right away resolves this to its default: no trailers.
     let (_, trailers_rx) = wasip3::wit_future::new(|| Ok(None));
     let (request, sent) = Request::new(headers, Some(body_rx), trailers_rx, None);
-    request
-        .set_method(&Method::Post)
-        .map_err(|e| internal(&e))?;
-    request
-        .set_scheme(Some(&Scheme::Https))
-        .map_err(|e| internal(&e))?;
-    request
-        .set_authority(Some(authority))
-        .map_err(|e| internal(&e))?;
-    request
-        .set_path_with_query(Some(path))
-        .map_err(|e| internal(&e))?;
+    request.set_method(&Method::Post).map_err(|e| internal(&e))?;
+    request.set_scheme(Some(&Scheme::Https)).map_err(|e| internal(&e))?;
+    request.set_authority(Some(authority)).map_err(|e| internal(&e))?;
+    request.set_path_with_query(Some(path)).map_err(|e| internal(&e))?;
 
     let bytes = body.to_string().into_bytes();
     wit_bindgen::spawn_local(async move {
@@ -430,24 +411,15 @@ data: [DONE]\n\n";
             let (pieces, response) = replay(STREAM, chunk_size);
             assert_eq!(pieces, ["Let me ", "check."]);
             assert_eq!(response.stop_reason.as_deref(), Some("tool_calls"));
-            let [
-                ContentBlock::Text(text),
-                ContentBlock::ToolUse(first),
-                ContentBlock::ToolUse(second),
-            ] = &response.content[..]
+            let [ContentBlock::Text(text), ContentBlock::ToolUse(first), ContentBlock::ToolUse(second)] =
+                &response.content[..]
             else {
                 panic!("unexpected content: {:?}", response.content);
             };
             assert_eq!(text, "Let me check.");
-            assert_eq!(
-                (first.id.as_str(), first.name.as_str()),
-                ("call_1", "get_weather")
-            );
+            assert_eq!((first.id.as_str(), first.name.as_str()), ("call_1", "get_weather"));
             assert_eq!(first.input_json, r#"{"location":"Seattle"}"#);
-            assert_eq!(
-                (second.id.as_str(), second.name.as_str()),
-                ("call_2", "get_scores")
-            );
+            assert_eq!((second.id.as_str(), second.name.as_str()), ("call_2", "get_scores"));
             assert_eq!(second.input_json, r#"{"league":"nfl"}"#);
         }
     }
