@@ -1,5 +1,5 @@
 # This repo's released tools, for `runner tools search`; built into runner.
-# Written by `runner tools catalog` from the released files (README
+# Written by `runner tools catalog` from the released files (docs/tools.md,
 # "Publishing one"). Each `manifest` is a copy of the one inside the wasm, so
 # search can show what a tool asks for without downloading it. It grants
 # nothing: `runner tools add` reads the one in the file itself.

@@ -1,0 +1,297 @@
+# Configuration
+
+Building runner, and what goes in `runner.toml`.
+
+## Setup
+
+```bash
+rustup target add wasm32-wasip2
+```
+
+## Build and run
+
+From the repository root, build the CLI, all Rust components, and the Python
+tool in release mode:
+
+```bash
+./build.sh
+```
+
+The script prints the server and chat commands when the build finishes. It
+builds everything without running tests or starting the server. Install the
+`wasm32-wasip2` target first (see [Setup](#setup)).
+
+In one terminal, start the server using the base config, which needs only an
+Anthropic key:
+
+```bash
+export ANTHROPIC_API_KEY='your-api-key'
+cargo run --release -p runner -- serve --config runner.toml
+```
+
+In another terminal, from the same repository, start an interactive client:
+
+```bash
+cargo run --release -p runner -- chat
+```
+
+To use another provider or enable more tools, edit `runner.toml` and run
+`runner config reload`. Set any credentials that config references in the
+server's terminal; a new one needs a restart, since the server's environment is
+fixed when it starts.
+Add enabled tools to `[agents.default].tools` to make them available in chat.
+
+Type `exit` or `quit`, or send EOF (Ctrl-D), to end the client session.
+The daemon continues running.
+
+Note: if `target/` lives on a filesystem that doesn't support `mmap` for
+rlib archiving (e.g. a virtiofs-mounted directory on macOS-hosted sandboxes),
+set `CARGO_TARGET_DIR` to a path on a native filesystem before building, and
+adjust the paths in your TOML config to match.
+
+Sample session:
+
+```
+session: <id> · type exit or quit, or Ctrl-D, to leave
+
+> My name is Ada, remember it.
+Got it, Ada.
+
+> What's the weather in Seattle?
+⚙ get_weather(location: "Seattle") ✓ 0.7s · 49 B
+Current weather in Seattle: 14.2°C, wind 9.1 km/h
+
+> Did the Seahawks win last night?
+⚙ get_scores(league: "nfl", team: "Seahawks") ✓ 0.4s · 96 B
+Yes — the Seahawks beat the 49ers 24–17.
+
+> quit
+```
+
+The CLI displays reply text and tool activity from the daemon's event stream.
+Terminal styling lives in the client; the agent emits no terminal output.
+
+## The config file
+
+The daemon takes a TOML config file with `runner serve --config PATH`
+(default `runner.toml`). `runner.toml` is gitignored so your changes stay
+local; `./build.sh` creates it from the checked-in `runner.example.toml` if it
+doesn't exist, or copy it yourself:
+
+```bash
+cp runner.example.toml runner.toml
+```
+
+There are two examples:
+
+- `runner.example.toml` is the base: only a plain default agent and the Anthropic
+  provider it runs on. It needs `ANTHROPIC_API_KEY`.
+- `runner.full.example.toml` has worked examples of every provider, most bundled
+  tools and many agents, to copy from or use whole. It needs `OPENAI_API_KEY`,
+  `ANTHROPIC_API_KEY` and `TAVILY_API_KEY`, and says which directories to make.
+
+Tables look like this:
+
+```toml
+[providers.anthropic]
+path = "target/wasm32-wasip2/release/anthropic.wasm"
+model = "claude-sonnet-5"
+allowed_hosts = ["api.anthropic.com"]
+headers = { x-api-key = { value = "${ANTHROPIC_API_KEY}", hosts = ["api.anthropic.com"] } }
+
+[tools.get_weather]
+path = "target/wasm32-wasip2/release/weather.wasm"
+allowed_hosts = ["api.open-meteo.com", "geocoding-api.open-meteo.com"]
+
+[tools.get_scores]
+path = "target/wasm32-wasip2/release/sports.wasm"
+allowed_hosts = ["site.api.espn.com"]
+
+[tools.web_search]
+path = "target/wasm32-wasip2/release/search.wasm"
+allowed_hosts = ["api.tavily.com"]
+headers = { authorization = { value = "Bearer ${TAVILY_API_KEY}", hosts = ["api.tavily.com"] } }
+
+[agents.default]
+provider = "anthropic"
+tools = ["get_weather", "get_scores", "web_search"]
+```
+
+Providers are named the same way: each `[providers.<name>]` table is a provider
+component with its default `model`, and every agent definition picks one with
+`provider = "<name>"`, optionally overriding its `model`. Several providers can
+be configured at once, and different agents can use different ones. Each
+configured provider's credentials must be set when the daemon starts, so
+leave unused ones out or commented out.
+
+Tool table keys are the names the model sees and agent definitions select. For
+example, `[tools.read_file]` is selected with `tools = ["read_file"]`. Names must
+contain 1–64 ASCII letters, digits, underscores, or hyphens. The component's
+`describe` supplies its description and input schema; its legacy name is ignored.
+To migrate an existing config, replace each `[[tools]]` header with
+`[tools.<name>]` and use that name in agent definitions. All other tool settings
+stay in that table. The same component may appear under several names with
+different directories or permissions.
+
+An agent definition may set `system_prompt` to replace the default ("You are a
+helpful assistant."), `max_tokens` to cap each model reply (default 16384,
+hidden reasoning included), and `max_model_calls` to cap the model requests in
+one turn; a turn that hits either limit fails without being saved.
+
+With `include_date = true`, each prompt the model gets starts with a line like
+"Today is Tuesday, 2026-12-22." The daemon reads the date when the turn starts,
+in its own time zone, and saves it with the turn, so a session resumed days
+later shows the model when each turn was. It's part of the agent's version, so
+turning it on pauses schedules pinned to that agent until you approve them.
+
+`runner.full.example.toml` also defines agents you can copy into `runner.toml`,
+with the tools they use, such as these two:
+
+```bash
+runner chat --agent reader       # read_file only, using the default model
+runner chat --agent researcher   # web_search only, gpt-5-mini, its own system prompt
+```
+
+All workspace members (`host`, `runner`, `providers/*`, `tools/*`) share a single
+`target/` directory at the repo root — that's plain Cargo workspace
+behavior, not specific to this project — so every `.wasm` ends up under
+`target/wasm32-wasip2/release/`, never under e.g. `tools/weather/target/`.
+
+`headers` (on the provider or any tool) are added by the host to that
+component's HTTPS requests, overwriting any same-named header the component
+set itself. `${NAME}` in a value is replaced with env var `NAME` when the
+host starts. That's how credentials stay out of both the components and
+this file — a config file like this is the kind of thing that ends up
+checked into source control.
+
+Two rules keep a header from going further than intended:
+
+- **Explicit hosts.** Every header names the hosts it's sent to, which must
+  also be in `allowed_hosts` — even when that just repeats the entry's one
+  allowed host. Adding a host to `allowed_hosts` later never starts sending
+  it credentials by itself.
+- **HTTPS only.** A plain-`http://` request to an allowed host still goes
+  through, but without the configured headers (the host logs `not sending
+  header ... over plain http`), so a component can't send a credential in
+  the clear.
+
+Only the keys the config actually uses need to be set — each configured
+provider's, plus `TAVILY_API_KEY` if the search tool is configured. The host only reads
+the env vars the config's `headers` reference, and fails at startup with
+`environment variable ... is not set` if one is missing.
+
+## Switching provider or adding tools
+
+Edit the TOML, no recompiling needed — the same tool binaries work against any
+provider/model the config points them at:
+
+```toml
+[providers.openai]
+path = "target/wasm32-wasip2/release/openai.wasm"
+model = "gpt-5"
+allowed_hosts = ["api.openai.com"]
+headers = { authorization = { value = "Bearer ${OPENAI_API_KEY}", hosts = ["api.openai.com"] } }
+
+[tools.get_weather]
+path = "target/wasm32-wasip2/release/weather.wasm"
+allowed_hosts = ["api.open-meteo.com", "geocoding-api.open-meteo.com"]
+
+[agents.default]
+provider = "openai"
+tools = ["get_weather"]
+```
+
+A new tool is a new `[tools.<name>]` table pointing at its own component, with
+its own allow-list — the host's code never changes. A new provider is a
+new component exporting `provider-api` — the host's code never changes.
+
+## Local models with Ollama
+
+The Ollama provider streams from `http://localhost:11434/api/chat`, on the
+same machine as the runner daemon. Start Ollama and download a model:
+
+```bash
+ollama serve
+# In another terminal:
+ollama pull qwen3:8b
+```
+
+`./build.sh` builds the Ollama component with the other providers.
+`runner.full.example.toml` includes a `local` agent; with it as your
+`runner.toml` and the runner daemon started, use
+`runner chat --agent local`. Choose a model that supports tools when enabling
+tools on that agent. Change `providers.ollama.model` to use another downloaded
+model, then run `runner config reload`.
+
+For a minimal configuration without cloud credentials:
+
+```toml
+[providers.ollama]
+path = "target/wasm32-wasip2/release/ollama.wasm"
+model = "qwen3:8b"
+allowed_hosts = ["localhost"]
+
+[agents.default]
+provider = "ollama"
+```
+
+No API key or injected headers are needed. The endpoint is fixed to the local
+Ollama default port, and the host still enforces `allowed_hosts`. The adapter
+supports streaming text, tool calls and results, prompt token counts, and
+reply token limits (`options.num_predict`). Ollama does not report separate
+reasoning or cache token counts through this adapter.
+
+## Adding an agent
+
+`runner agents add` adds an `[agents.<name>]` table from flags, after showing
+everything the agent could reach and asking:
+
+```bash
+runner agents add notes --provider anthropic --tool read_file,web_search \
+  --max-model-calls 20 --system-prompt-file notes.txt
+```
+
+What it shows comes from the config with the new agent in it and the components
+it names, never from the flags' or prompt's words: its model and what the
+provider reaches, each tool's hosts, headers (names only) and files. It ends
+with everything they reach together. The config is checked as the daemon would
+check it, so an unknown tool or provider, or a component that doesn't match its
+pinned SHA-256, is refused before anything is written.
+
+It works without the daemon and keeps your comments and layout; nothing is
+saved if you say no. `--yes` skips the question, for scripts. `runner config
+reload` loads the agent. Other flags: `--model`, `--include-date`, `--max-tokens`,
+`--system-prompt TEXT` and
+`--config` (default `runner.toml`).
+
+## Reloading the config
+
+`runner config reload` has the daemon load the config it was started with
+again, without stopping anything:
+
+```bash
+$ runner config reload
+Reloaded runner.toml at 2026-12-23 09:14:02
+  added    notes (5f0c1a9e2b7d)
+  changed  researcher: max_model_calls, tools (91d2e0c4aa13 -> 0b7f66e1c2d9)
+  paused   schedules morning-news, until `runner schedules approve`
+New runs use it; runs already going finish on the config they started with.
+```
+
+- It's checked as at startup: every component is read, checked against its
+  pinned SHA-256 and compiled, env vars are resolved and directories checked.
+  If anything fails, the reload is refused with the reason and the daemon keeps
+  the config it had. Env vars come from the daemon's environment, which is fixed
+  when it starts, so a config that needs a new one needs a restart.
+- Runs already going finish on the config they started with. New runs, and sessions' next turns, use the new one. A
+  session's tool and provider instances start fresh on it, as after a restart.
+- Schedules whose agent changed are paused until you approve them, as at startup.
+- Its new agent versions are stored before anything uses them, so every run's
+  audit trail names a version `runner agents version ID` can show, and a paused
+  schedule's `schedules show` says why. The reload itself isn't kept; the
+  daemon logs what it changed.
+- An open `runner tui` picks up the new agents within a second, in its Ctrl-A
+  picker too; no need to reopen it.
+
+Nothing reloads by itself, so a half-saved edit never goes live: run it once
+the config is how you want it.

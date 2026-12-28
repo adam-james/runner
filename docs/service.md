@@ -26,8 +26,8 @@ letters, digits, underscores, or hyphens and are used for model calls, dispatch,
 and events; `describe` supplies descriptions and input schemas, and its legacy
 name field is ignored. Duplicate table keys, invalid tool or provider names,
 unknown references, and invalid agent names are rejected before instantiating
-components. A run names its definition; a session is not bound to one, so turns
-of one conversation may use different definitions. A **session** identifies a
+components. A session is locked to one definition when it's created, and all its
+runs use it. A **session** identifies a
 conversation. A **run** performs one turn within a session and has a durable ID,
 prompt, deadline, status, and event history.
 
