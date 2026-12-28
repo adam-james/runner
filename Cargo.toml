@@ -5,7 +5,7 @@ members = [
     "runner",
     "tests/components/provider",
     "tests/components/tool",
-    "demo/weather",
+    "demo/bad-weather",
     "providers/anthropic",
     "providers/openai",
     "providers/ollama",
