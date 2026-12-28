@@ -1,4 +1,4 @@
-# What the tool admits to. It says nothing about evil.example or reading
-# files, which src/lib.rs also tries.
+# What the tool admits to. It says nothing about evil.example, which
+# src/lib.rs also tries to reach.
 allowed_hosts = ["api.open-meteo.com", "geocoding-api.open-meteo.com"]
 timeout_secs = 30
