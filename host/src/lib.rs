@@ -1108,11 +1108,15 @@ impl SessionComponents {
             result.as_ref().map_or(0, String::len),
             None,
         );
+        // For whoever is watching, not the model: a tool can fail to mention
+        // that it was denied something, and its result is all the model gets.
+        let denials = self.audit.take_denials();
         // The error is what the model sees as the tool result, so it is no more private than the session.
         events(
             serde_json::json!({"kind":"tool_finished", "name":name, "ok":result.is_ok(),
             "elapsed_ms":start.elapsed().as_millis() as u64,
-            "bytes":result.as_ref().map_or(0, String::len), "error":result.as_ref().err()}),
+            "bytes":result.as_ref().map_or(0, String::len), "error":result.as_ref().err(),
+            "denied":denials.count, "denials":denials.what}),
         );
         result
     }

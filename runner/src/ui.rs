@@ -13,6 +13,7 @@ use tokio::task::JoinHandle;
 const BOLD: &str = "\x1b[1m";
 const DIM: &str = "\x1b[2m";
 const RED: &str = "\x1b[31m";
+const YELLOW: &str = "\x1b[33m";
 const CYAN: &str = "\x1b[36m";
 const RESET: &str = "\x1b[0m";
 /// Back to the start of the line, then clear it.
@@ -154,6 +155,9 @@ impl Ui {
                             &format!(" ✗ {}", truncate(error, ARGS_LIMIT))
                         )
                     );
+                }
+                if let Some(line) = denials_line(data) {
+                    println!("{}", style(self.stdout_tty, YELLOW, &line));
                 }
                 self.start_thinking(true);
             }
@@ -415,6 +419,22 @@ fn style(tty: bool, code: &str, text: &str) -> String {
     } else {
         text.to_string()
     }
+}
+
+/// What the host denied a tool during the call a `tool_finished` event ends,
+/// if anything. On its own line, so nothing the tool returns can crowd it out.
+pub(crate) fn denials_line(data: &Value) -> Option<String> {
+    let count = data["denied"].as_u64().filter(|&count| count > 0)?;
+    let what: Vec<_> = data["denials"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    Some(format!(
+        "  ⚠ runner blocked {count} {}: {}",
+        if count == 1 { "action" } else { "actions" },
+        what.join(", ")
+    ))
 }
 
 pub(crate) fn name(data: &Value) -> &str {

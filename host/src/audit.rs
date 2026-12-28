@@ -73,6 +73,47 @@ struct TurnAudit {
     reserved: u64,
     /// Actions refused because the turn had no slots left.
     refused: u64,
+    /// What tools were denied since `take_denials` was last called.
+    denials: Denials,
+}
+
+/// What the host denied a tool during one call, to show beside its result: a
+/// tool can hide a denial from its result, but not from here.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Denials {
+    pub count: u64,
+    /// The first few different ones, in words. The tool chose any names in
+    /// them, so those are bounded and quoted.
+    pub what: Vec<String>,
+}
+
+/// The most different denials one tool call describes; the rest only count.
+const MAX_DENIALS_DESCRIBED: usize = 3;
+
+impl Denials {
+    fn add(&mut self, what: String) {
+        self.count += 1;
+        if self.what.len() < MAX_DENIALS_DESCRIBED && !self.what.contains(&what) {
+            self.what.push(what);
+        }
+    }
+}
+
+/// A denied action in words, from its audit record's fields.
+fn describe(action: &str, outcome: &str, fields: &Map<String, Value>) -> String {
+    let field = |key: &str| fields.get(key).and_then(Value::as_str).unwrap_or_default();
+    match (action, outcome) {
+        ("http.request", _) => format!("request to {:?}", field("host")),
+        ("filesystem.denied", "read_only") => "write to a read-only directory".into(),
+        ("filesystem.denied", "outside_dir") => "file outside its directory".into(),
+        ("filesystem.denied", _) => "file operation".into(),
+        ("capability.denied", _) if field("interface").starts_with("wasi:filesystem/") => {
+            "access to files".into()
+        }
+        ("capability.denied", _) => format!("use of {:?}", field("interface")),
+        ("limit.memory", _) => "memory over its limit".into(),
+        _ => action.to_string(),
+    }
 }
 
 impl TurnAudit {
@@ -121,6 +162,7 @@ impl AuditCell {
             seq: 0,
             reserved: 0,
             refused: 0,
+            denials: Denials::default(),
         };
         turn.write(
             "turn.started",
@@ -159,6 +201,9 @@ impl AuditCell {
                     );
                 }
                 turn.refused += 1;
+                if component.kind == "tool" {
+                    turn.denials.add("action past the audit log's limit".into());
+                }
                 return None;
             }
         };
@@ -185,6 +230,14 @@ impl AuditCell {
             ticket.fields = fields;
             ticket.finish(decision, outcome);
         }
+    }
+
+    /// What tools were denied since the last call. A turn's tool calls run one
+    /// at a time, so taking them as each ends gives that call's.
+    pub(crate) fn take_denials(&self) -> Denials {
+        let mut cell = self.0.lock().unwrap();
+        cell.as_mut()
+            .map_or_else(Denials::default, |turn| std::mem::take(&mut turn.denials))
     }
 
     fn finish_turn(&self, outcome: &'static str) {
@@ -273,6 +326,8 @@ impl Ticket {
             return;
         };
         let mut record = std::mem::take(&mut self.fields);
+        let denied = (matches!(decision, Some(Decision::Denied)) && self.component.kind == "tool")
+            .then(|| describe(self.action, outcome, &record));
         record.insert(
             "decision".into(),
             decision.map_or(Value::Null, |d| d.as_str().into()),
@@ -282,6 +337,9 @@ impl Ticket {
         // its record then has nowhere to go and is dropped with the old turn.
         if let Some(turn) = cell.0.lock().unwrap().as_mut() {
             turn.write(self.action, Some(&self.component), record);
+            if let Some(what) = denied {
+                turn.denials.add(what);
+            }
         }
     }
 }
@@ -310,6 +368,43 @@ mod tests {
             name: "weather".into(),
             digest: Some("sha256:00".into()),
         })
+    }
+
+    #[test]
+    fn denials_are_kept_for_the_tool_call_they_happened_in() {
+        let (sink, _records) = capture();
+        let cell = AuditCell::default();
+        let _turn = cell.begin("default", "s1", "sha256:00", sink);
+        let request = |component: &Arc<ComponentId>, host: &str, decision| {
+            let mut ticket = cell.reserve(component, "http.request").unwrap();
+            ticket.field("host", host);
+            ticket.finish(decision, "x");
+        };
+        let provider = Arc::new(ComponentId {
+            kind: "provider",
+            name: "p".into(),
+            digest: None,
+        });
+        request(&tool(), "fine.example", Decision::Allowed);
+        request(&provider, "provider.example", Decision::Denied);
+        assert_eq!(cell.take_denials(), Denials::default());
+
+        // Repeats and those past the first few only count.
+        for host in ["a\u{1b}[2J", "b", "b", "c", "d"] {
+            request(&tool(), host, Decision::Denied);
+        }
+        assert_eq!(
+            cell.take_denials(),
+            Denials {
+                count: 5,
+                what: vec![
+                    r#"request to "a\u{1b}[2J""#.into(),
+                    r#"request to "b""#.into(),
+                    r#"request to "c""#.into(),
+                ],
+            }
+        );
+        assert_eq!(cell.take_denials(), Denials::default());
     }
 
     #[test]

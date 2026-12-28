@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use crate::db::{Event, Notification, Run, Session};
 use crate::notify;
-use crate::ui::{ARGS_LIMIT, name, token_usage_line, tool_call, truncate};
+use crate::ui::{ARGS_LIMIT, denials_line, name, token_usage_line, tool_call, truncate};
 
 /// How far PgUp/PgDn scroll the conversation.
 const PAGE: u16 = 10;
@@ -137,6 +137,8 @@ pub enum Block {
         call: String,
         outcome: Outcome,
     },
+    /// What the host denied the tool call above it.
+    Warning(String),
     /// Usage notes.
     Dim(String),
 }
@@ -202,6 +204,9 @@ impl Turn {
                         call: tool_call(name(data), ""),
                         outcome: finished,
                     }),
+                }
+                if let Some(line) = denials_line(data) {
+                    self.blocks.push(Block::Warning(line));
                 }
             }
             _ => {}
@@ -1048,7 +1053,8 @@ mod tests {
     fn a_replay_tolerates_a_missing_tool_start() {
         let mut turn = Turn::new(run("r", "completed"));
         for data in [
-            json!({"kind":"tool_finished","name":"search","ok":false,"error":"boom"}),
+            json!({"kind":"tool_finished","name":"search","ok":false,"error":"boom",
+                "denied":2,"denials":[r#"request to "evil.example""#]}),
             // From when agents could start runs of others.
             json!({"kind":"delegated","agent":"helper","run_id":"c1"}),
             json!({"kind":"text","text":"done"}),
@@ -1062,6 +1068,7 @@ mod tests {
                     call: "⚙ search()".into(),
                     outcome: Outcome::Failed("boom".into()),
                 },
+                Block::Warning(r#"  ⚠ runner blocked 2 actions: request to "evil.example""#.into()),
                 Block::Text("done".into()),
             ]
         );
