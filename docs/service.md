@@ -172,7 +172,9 @@ new connection descriptor.
 Other event kinds are `status`, `usage`, `tool_started`, `tool_finished`,
 `turn_saved`, and `cancellation_requested`. Tool-start events contain name and
 input; tool-finish events contain name, success, `elapsed_ms`, output `bytes`,
-and the tool's `error` (the same text the model receives). These records may
+the tool's `error` (the same text the model receives), and what the host denied
+it during the call: `denied`, how many actions, and `denials`, the first few
+different ones in words. The model isn't told about those. These records may
 contain private task data, so they are stored inside the private service
 directory.
 

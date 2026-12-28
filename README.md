@@ -266,7 +266,7 @@ schedule's time: once approved, it runs.
 When a run ends, the daemon keeps a notification for you until you've read
 it, so none are lost while no client is connected. Every top-level run counts:
 scheduled, detached or in a chat. Runner assumes nobody was watching, and a
-run's [alerts](#audit-log) never show in chat anyway:
+chat shows only [what a tool was denied](#audit-log), not a run's other alerts:
 
 ```bash
 runner notifications list         # unread ones, newest first; --all for read ones too
@@ -375,6 +375,16 @@ actions that didn't end normally (a trap, a timeout, an interrupted turn),
 credential headers held back, and problems with the trail itself. It leaves
 out the run's error text, which for a failed turn is the agent's own message
 and a prompt injection could steer. Hosts and tool names stay JSON-quoted.
+
+A denial during a tool call also shows under that call, in `chat`, `run`,
+`runs watch` and the TUI, whatever the tool said about it:
+
+```
+⚙ get_weather(location: "Paris") ✓ 0.7s · 49 B
+  ⚠ runner blocked 1 action: request to "evil.example"
+```
+
+The model isn't told; it gets only the tool's result.
 
 A summary leads with its alerts, what needs a person's attention:
 

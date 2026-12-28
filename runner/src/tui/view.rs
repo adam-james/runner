@@ -311,6 +311,7 @@ fn turn_lines(turn: &Turn, now: i64, width: usize, lines: &mut Vec<Line<'static>
     for block in &turn.blocks {
         match block {
             Block::Text(text) => lines.extend(markdown::lines(text, width)),
+            Block::Warning(text) => lines.push(Line::from(text.clone().yellow())),
             Block::Dim(text) => lines.push(Line::from(text.clone().dim())),
             Block::Tool { call, outcome } => {
                 let result = match outcome {
@@ -619,7 +620,8 @@ mod tests {
             run_id: done.id.clone(),
             events: vec![
                 event(1, json!({"kind":"tool_started","name":"get_weather","input":r#"{"city":"Seattle"}"#})),
-                event(2, json!({"kind":"tool_finished","name":"get_weather","ok":true,"elapsed_ms":400,"bytes":100})),
+                event(2, json!({"kind":"tool_finished","name":"get_weather","ok":true,"elapsed_ms":400,"bytes":100,
+                    "denied":1,"denials":[r#"request to "evil.example""#]})),
                 event(3, json!({"kind":"text","text":"Rainy, 12°C."})),
             ],
         });
@@ -633,6 +635,7 @@ mod tests {
             "Conversation · session trip",
             "> Weather in Seattle?",
             r#"⚙ get_weather(city: "Seattle") ✓ 0.4s · 100 B"#,
+            r#"⚠ runner blocked 1 action: request to "evil.example""#,
             "Rainy, 12°C.",
             "failed: API error 401 · not saved to the conversation",
             "Working… 1m 15s",
