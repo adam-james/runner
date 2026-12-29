@@ -56,7 +56,7 @@ use provider_guest::local::agent::types::{ChatError, ChatRequest, ChatResponse, 
 
 #[derive(Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RunnerConfig {
+struct ZaunConfig {
     /// Model providers by name; agent definitions pick one with `provider`.
     #[serde(default)]
     providers: BTreeMap<String, ProviderConfig>,
@@ -148,7 +148,7 @@ fn validate_table_key(kind: &str, name: &str) -> Result<()> {
 }
 
 /// Resolve agents' provider and tool selections using the names declared in the config.
-fn resolve_agents(config: &RunnerConfig) -> Result<BTreeMap<String, AgentDefinition>> {
+fn resolve_agents(config: &ZaunConfig) -> Result<BTreeMap<String, AgentDefinition>> {
     for name in config.tools.keys() {
         validate_table_key("tool", name)?;
     }
@@ -273,10 +273,10 @@ struct HeaderConfig {
     hosts: Vec<String>,
 }
 
-fn load_config(path: &str) -> Result<RunnerConfig> {
+fn load_config(path: &str) -> Result<ZaunConfig> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| Error::msg(format!("reading config {path}: {e}")))?;
-    let mut config: RunnerConfig =
+    let mut config: ZaunConfig =
         toml::from_str(&text).map_err(|e| Error::msg(format!("parsing config {path}: {e}")))?;
     // Resolve credentials once; runs use the daemon's startup configuration.
     for component in config
@@ -1272,7 +1272,7 @@ impl<T: Lift + Send + Sync + 'static, D> FutureConsumer<D> for OneshotConsumer<T
 #[derive(Clone)]
 pub struct Runtime {
     engine: Engine,
-    config: Arc<RunnerConfig>,
+    config: Arc<ZaunConfig>,
     agents: Arc<BTreeMap<String, AgentDefinition>>,
     components: Arc<HashMap<String, Component>>,
     /// Every configured provider, then every tool, each sorted by name.
@@ -1305,7 +1305,7 @@ impl Runtime {
         Self::from_config(load_config(path)?).await
     }
 
-    async fn from_config(config: RunnerConfig) -> Result<Self> {
+    async fn from_config(config: ZaunConfig) -> Result<Self> {
         let agents = resolve_agents(&config)?;
         for component in sandboxed_components(&config) {
             SandboxHooks::new(component)?;
@@ -1626,7 +1626,7 @@ fn check_sha256(component: &ComponentConfig, actual: &str) -> Result<()> {
 }
 
 /// Every sandboxed component `config` declares: providers and tools.
-fn sandboxed_components(config: &RunnerConfig) -> impl Iterator<Item = &ComponentConfig> {
+fn sandboxed_components(config: &ZaunConfig) -> impl Iterator<Item = &ComponentConfig> {
     config
         .providers
         .values()
@@ -1634,7 +1634,7 @@ fn sandboxed_components(config: &RunnerConfig) -> impl Iterator<Item = &Componen
         .chain(config.tools.values())
 }
 
-fn dirs_exclude(config: &RunnerConfig, protected: &std::path::Path) -> Result<()> {
+fn dirs_exclude(config: &ZaunConfig, protected: &std::path::Path) -> Result<()> {
     let Ok(protected) = protected.canonicalize() else {
         return Ok(());
     };
@@ -1646,7 +1646,7 @@ fn dirs_exclude(config: &RunnerConfig, protected: &std::path::Path) -> Result<()
         };
         if protected.starts_with(&dir) || dir.starts_with(&protected) {
             bail!(
-                "dir for {}: {} would give it the runner's data directory {}; \
+                "dir for {}: {} would give it zaun's data directory {}; \
                  use a dedicated directory",
                 component.path,
                 dir.display(),
@@ -1659,7 +1659,7 @@ fn dirs_exclude(config: &RunnerConfig, protected: &std::path::Path) -> Result<()
 
 /// Strips configured credentials out of a message headed for run storage
 /// and the user, in case a server reflected one back in an error.
-fn redact(config: &RunnerConfig, message: &str) -> String {
+fn redact(config: &ZaunConfig, message: &str) -> String {
     let mut secrets: Vec<&str> = sandboxed_components(config)
         .flat_map(|component| component.headers.values())
         // The whole value, and its parts, e.g. the token in "Bearer <token>".
@@ -1964,7 +1964,7 @@ mod tests {
 
     #[test]
     fn turn_errors_redact_configured_credentials() {
-        let config: RunnerConfig = toml::from_str(
+        let config: ZaunConfig = toml::from_str(
             r#"
             [providers.main]
             path = "provider.wasm"
@@ -1974,7 +1974,7 @@ mod tests {
             [tools.tool]
             path = "tool.wasm"
             allowed_hosts = ["tool.example.com"]
-            headers = { x-key = { value = "tool-key-abcdef", hosts = ["tool.example.com"] }, x-client = { value = "runner", hosts = ["tool.example.com"] } }
+            headers = { x-key = { value = "tool-key-abcdef", hosts = ["tool.example.com"] }, x-client = { value = "zaun", hosts = ["tool.example.com"] } }
             "#,
         )
         .unwrap();
@@ -1986,8 +1986,8 @@ mod tests {
             redact(&config, "token sk-live-12345 and tool-key-abcdef rejected"),
             "token [redacted] and [redacted] rejected"
         );
-        // Short values like "runner" would mangle ordinary words.
-        assert_eq!(redact(&config, "runner failed"), "runner failed");
+        // Short values like "zaun" would mangle ordinary words.
+        assert_eq!(redact(&config, "zaun failed"), "zaun failed");
         let long = redact(&config, &"x".repeat(2000));
         assert_eq!(long.chars().count(), MAX_ERROR_CHARS);
         assert!(long.ends_with('…'));
@@ -1996,7 +1996,7 @@ mod tests {
     const CONFIG: &str = r#"
         path = "tool.wasm"
         allowed_hosts = ["api.example.com", "CDN.example.com"]
-        headers = { authorization = { value = "Bearer secret", hosts = ["api.example.com"] }, x-client = { value = "runner", hosts = ["api.example.com", "cdn.example.com"] } }
+        headers = { authorization = { value = "Bearer secret", hosts = ["api.example.com"] }, x-client = { value = "zaun", hosts = ["api.example.com", "cdn.example.com"] } }
     "#;
 
     #[test]
@@ -2006,12 +2006,12 @@ mod tests {
             sent(&hooks, "https://api.example.com/search"),
             [
                 ("authorization".to_string(), "Bearer secret".to_string()),
-                ("x-client".to_string(), "runner".to_string()),
+                ("x-client".to_string(), "zaun".to_string()),
             ]
         );
         assert_eq!(
             sent(&hooks, "https://cdn.example.com/x"),
-            [("x-client".to_string(), "runner".to_string())]
+            [("x-client".to_string(), "zaun".to_string())]
         );
     }
 
@@ -2051,7 +2051,7 @@ mod tests {
     #[tokio::test]
     async fn component_load_errors_name_the_file() {
         let load = async |tool: &str| {
-            let config: RunnerConfig = toml::from_str(&format!(
+            let config: ZaunConfig = toml::from_str(&format!(
                 "[providers.p]\npath = {tool:?}\nmodel = \"m\"\n\
                  [agents.default]\nprovider = \"p\""
             ))
@@ -2059,7 +2059,7 @@ mod tests {
             format!("{:#}", Runtime::from_config(config).await.err().unwrap())
         };
 
-        let missing = env::temp_dir().join(format!("runner-missing-{}.wasm", std::process::id()));
+        let missing = env::temp_dir().join(format!("zaun-missing-{}.wasm", std::process::id()));
         let missing = missing.to_string_lossy().into_owned();
         let err = load(&missing).await;
         assert!(
@@ -2068,7 +2068,7 @@ mod tests {
         );
 
         // Wasmtime's own error for a corrupt binary doesn't mention the file.
-        let corrupt = env::temp_dir().join(format!("runner-corrupt-{}.wasm", std::process::id()));
+        let corrupt = env::temp_dir().join(format!("zaun-corrupt-{}.wasm", std::process::id()));
         std::fs::write(&corrupt, b"\0asm\x0d\0\x01\0garbage").unwrap();
         let corrupt_path = corrupt.to_string_lossy().into_owned();
         let err = load(&corrupt_path).await;
@@ -2106,7 +2106,7 @@ mod tests {
     #[test]
     fn load_config_expands_env_vars_once() {
         let home = env::var("HOME").unwrap();
-        let path = env::temp_dir().join(format!("runner-config-{}.toml", std::process::id()));
+        let path = env::temp_dir().join(format!("zaun-config-{}.toml", std::process::id()));
         let write = |key: &str| {
             std::fs::write(
                 &path,
@@ -2137,7 +2137,7 @@ mod tests {
             Some(&*format!("{home}/data"))
         );
 
-        write("RUNNER_TEST_UNSET_VAR");
+        write("ZAUN_TEST_UNSET_VAR");
         let err = load_config(path.to_str().unwrap())
             .err()
             .unwrap()
@@ -2147,7 +2147,7 @@ mod tests {
             err.contains("header 'x-api-key' for provider.wasm"),
             "{err}"
         );
-        assert!(err.contains("RUNNER_TEST_UNSET_VAR is not set"), "{err}");
+        assert!(err.contains("ZAUN_TEST_UNSET_VAR is not set"), "{err}");
     }
 
     #[test]
@@ -2167,7 +2167,7 @@ mod tests {
     /// `extra` added to a config with two providers (`main`, with a default
     /// model, and `other`, without) and two tools, and no agents of its own.
     fn agents(extra: &str, tools: &[&str]) -> Result<BTreeMap<String, AgentDefinition>> {
-        let config: RunnerConfig = toml::from_str(&format!(
+        let config: ZaunConfig = toml::from_str(&format!(
             r#"
             [providers.main]
             path = "provider.wasm"
@@ -2204,7 +2204,7 @@ mod tests {
             ("search_tools", "true"),
         ] {
             let config = format!("[agents.default]\nprovider = \"main\"\n{key} = {value}");
-            let error = toml::from_str::<RunnerConfig>(&config).err().unwrap();
+            let error = toml::from_str::<ZaunConfig>(&config).err().unwrap();
             let expected = format!("unknown field `{key}`");
             assert!(error.to_string().contains(&expected), "{error}");
         }
@@ -2343,7 +2343,7 @@ mod tests {
 
     #[test]
     fn tool_names_are_validated_from_config() {
-        let mut config: RunnerConfig = toml::from_str(
+        let mut config: ZaunConfig = toml::from_str(
             r#"
             [providers.main]
             path = "provider.wasm"
@@ -2406,11 +2406,11 @@ mod tests {
             &HashMap::new(),
         );
         // The JSON's field order, so the id, depends on whether another crate
-        // in the build turns on serde_json's `preserve_order`, as runner's do.
-        let runner = "sha256:57fb59ee58c20c09c763669e23a9a276f925c453e1869c463e8d6aa59f17550a";
+        // in the build turns on serde_json's `preserve_order`, as zaun's do.
+        let zaun = "sha256:57fb59ee58c20c09c763669e23a9a276f925c453e1869c463e8d6aa59f17550a";
         let host_alone = "sha256:ab53affc67f6536c20d9f3ed9ba91113381ad3f675d84be0a249837a625267f1";
         let id = versions["default"].id.as_str();
-        assert!([runner, host_alone].contains(&id), "{id}");
+        assert!([zaun, host_alone].contains(&id), "{id}");
     }
 
     #[test]
@@ -2421,8 +2421,8 @@ mod tests {
 
     #[test]
     fn full_example_config_has_valid_named_tools_and_agents() {
-        let config: RunnerConfig =
-            toml::from_str(include_str!("../../runner.full.example.toml")).unwrap();
+        let config: ZaunConfig =
+            toml::from_str(include_str!("../../zaun.full.example.toml")).unwrap();
         let agents = resolve_agents(&config).unwrap();
         assert_eq!(agents["researcher"].provider_name, "openai");
         assert_eq!(agents["researcher"].model(), "gpt-5-mini");
@@ -2462,7 +2462,7 @@ mod tests {
 
     #[test]
     fn base_example_config_has_only_a_plain_default_agent() {
-        let base: RunnerConfig = toml::from_str(include_str!("../../runner.example.toml")).unwrap();
+        let base: ZaunConfig = toml::from_str(include_str!("../../zaun.example.toml")).unwrap();
         assert_eq!(base.providers.keys().collect::<Vec<_>>(), ["anthropic"]);
         assert!(base.tools.is_empty());
         assert_eq!(base.agents.keys().collect::<Vec<_>>(), ["default"]);
@@ -2471,7 +2471,7 @@ mod tests {
 
     #[test]
     fn every_providers_credentials_are_redacted() {
-        let config: RunnerConfig = toml::from_str(
+        let config: ZaunConfig = toml::from_str(
             r#"
             [providers.main]
             path = "provider.wasm"
@@ -2492,7 +2492,7 @@ mod tests {
 
     #[test]
     fn retired_desktop_settings_are_rejected() {
-        let error = toml::from_str::<RunnerConfig>("[notifications]\ndesktop = false")
+        let error = toml::from_str::<ZaunConfig>("[notifications]\ndesktop = false")
             .err()
             .unwrap();
         assert!(
@@ -2504,7 +2504,7 @@ mod tests {
     #[test]
     fn session_store_config_is_rejected() {
         // Conversations are kept by the service now, not a component.
-        let stale = toml::from_str::<RunnerConfig>(
+        let stale = toml::from_str::<ZaunConfig>(
             "[session_store]\npath = \"fs_store.wasm\"\ndir = \"sessions\"",
         );
         let error = stale.err().unwrap().to_string();
@@ -2514,7 +2514,7 @@ mod tests {
     #[test]
     fn agent_component_config_is_rejected() {
         // The turn loop is native now; a config naming an agent component is stale.
-        let stale = toml::from_str::<RunnerConfig>(
+        let stale = toml::from_str::<ZaunConfig>(
             "agent = \"agent.wasm\"\n[providers.p]\npath = \"p.wasm\"\nmodel = \"m\"",
         );
         assert!(
@@ -2605,14 +2605,14 @@ mod tests {
 
     #[test]
     fn dirs_must_not_expose_the_data_directory() {
-        let root = std::env::temp_dir().join(format!("runner-dirs-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("zaun-dirs-{}", std::process::id()));
         let data = root.join("service");
         let inside = data.join("sub");
         let sibling = root.join("notes");
         for dir in [&inside, &sibling] {
             std::fs::create_dir_all(dir).unwrap();
         }
-        let config = |dir: &std::path::Path| -> RunnerConfig {
+        let config = |dir: &std::path::Path| -> ZaunConfig {
             toml::from_str(&format!(
                 "[tools.read_file]\npath = \"files.wasm\"\ndir = {:?}\n",
                 dir.to_str().unwrap()
@@ -2647,7 +2647,7 @@ mod tests {
         assert!(perms.write_not_permitted());
 
         // A read-only dir isn't created, so a missing one is an error...
-        let missing = env::temp_dir().join(format!("runner-test-{}", std::process::id()));
+        let missing = env::temp_dir().join(format!("zaun-test-{}", std::process::id()));
         let missing = missing.to_string_lossy().into_owned();
         let ro_missing = config(&format!("path = \"python.wasm\"\ndir = {missing:?}"));
         let err = mounted_dir(&ro_missing).unwrap_err().to_string();
@@ -2668,7 +2668,7 @@ mod tests {
 
     #[test]
     fn a_read_only_tool_can_share_a_writable_tools_new_dir() {
-        let dir = env::temp_dir().join(format!("runner-shared-dir-{}", std::process::id()));
+        let dir = env::temp_dir().join(format!("zaun-shared-dir-{}", std::process::id()));
         // The read-only tool sorts, and so loads, first.
         let tools: BTreeMap<String, ComponentConfig> = toml::from_str(&format!(
             "[a_read]\npath = \"files.wasm\"\ndir = {dir:?}\n\

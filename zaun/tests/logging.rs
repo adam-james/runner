@@ -1,8 +1,8 @@
 mod support;
 
 use axum::{body::Body, http::Request};
-use runner::{db::Database, service::Service};
 use tower::ServiceExt;
+use zaun::{db::Database, service::Service};
 
 #[tokio::test]
 async fn api_logs_include_auth_rejections_and_templates_without_secrets() {

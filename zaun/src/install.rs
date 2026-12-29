@@ -1,7 +1,7 @@
-//! `runner tools add`: download a tool component, show what the manifest
+//! `zaun tools add`: download a tool component, show what the manifest
 //! inside it asks for, and add it to the config with what was approved.
-//! `runner tools pack` puts the manifest there. Both work without the
-//! daemon, which loads the tool on `runner config reload`.
+//! `zaun tools pack` puts the manifest there. Both work without the
+//! daemon, which loads the tool on `zaun config reload`.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, IsTerminal, Write};
@@ -35,9 +35,9 @@ pub struct Add {
     pub allow_dir: Vec<String>,
 }
 
-/// `~/.runner/components`, where installed components are kept by digest.
+/// `~/.zaun/components`, where installed components are kept by digest.
 pub fn default_store() -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| ".".into())).join(".runner/components")
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| ".".into())).join(".zaun/components")
 }
 
 pub async fn add(add: Add) -> Result<()> {
@@ -100,7 +100,7 @@ pub async fn add(add: Add) -> Result<()> {
     std::fs::write(&add.config, text).with_context(|| format!("writing config {config}"))?;
     println!(
         "Added [tools.{}] to {config}. Add it to an agent's `tools` to use it, then load it with \
-         `runner config reload`.",
+         `zaun config reload`.",
         add.name,
     );
     let env: std::collections::BTreeSet<_> = approved.iter().flat_map(env_of).collect();
@@ -209,7 +209,7 @@ pub(crate) fn access(allowed_hosts: &[String], grants: &[Grant]) -> String {
     )
 }
 
-/// `runner tools pack`: writes `component` with `manifest` inside it.
+/// `zaun tools pack`: writes `component` with `manifest` inside it.
 pub fn pack(component: &Path, manifest: &Path, out: &Path) -> Result<()> {
     let bytes = std::fs::read(component)
         .with_context(|| format!("reading component {}", component.display()))?;

@@ -1424,7 +1424,7 @@ pub async fn serve(config: &str, data_dir: &Path, concurrency: usize) -> Result<
     let worker = worker(db, executor, concurrency, worker_stop);
     let http =
         axum::serve(listener, service.router()).with_graceful_shutdown(http_stop.cancelled_owned());
-    tracing::info!(port = info.port, "runner listening on loopback");
+    tracing::info!(port = info.port, "zaun listening on loopback");
     tokio::pin!(worker);
     let http = http.into_future();
     tokio::pin!(http);

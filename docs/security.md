@@ -16,9 +16,9 @@ compromised, or tricked by a prompt injection, has no key to leak.
 To see what a component can do before relying on it:
 
 ```bash
-runner tools list
-runner tools inspect web_search          # add --json for the same as JSON
-runner providers inspect anthropic
+zaun tools list
+zaun tools inspect web_search          # add --json for the same as JSON
+zaun providers inspect anthropic
 ```
 
 ```
@@ -44,10 +44,10 @@ Every run keeps a security audit trail: what its provider and tools did, and
 what the host allowed or denied. Read it with:
 
 ```bash
-runner runs audit RUN_ID          # a table, one line per record
-runner runs audit RUN_ID --json   # one JSON record per line
-runner sessions audit SESSION_ID  # every run in the session, a run at a time
-runner runs summary RUN_ID        # what the run did, at a glance
+zaun runs audit RUN_ID          # a table, one line per record
+zaun runs audit RUN_ID --json   # one JSON record per line
+zaun sessions audit SESSION_ID  # every run in the session, a run at a time
+zaun runs summary RUN_ID        # what the run did, at a glance
 ```
 
 ```
@@ -112,7 +112,7 @@ A denial during a tool call also shows under that call, in `chat`, `run`,
 
 ```
 ⚙ get_weather(location: "Paris") ✓ 0.7s · 49 B
-  ⚠ runner blocked 1 action: request to "evil.example"
+  ⚠ zaun blocked 1 action: request to "evil.example"
 ```
 
 The model isn't told; it gets only the tool's result.
@@ -160,7 +160,7 @@ audit` warns on stderr when something's missing: a gap in the sequence, or
 no `turn.finished` because the daemon stopped mid-run.
 
 `turn.started` also names the run's agent version: a snapshot of what the
-agent was allowed when the run started, kept after `runner.toml` changes. It
+agent was allowed when the run started, kept after `zaun.toml` changes. It
 holds the provider and model, each tool's allowed hosts, header names and the
 hosts they go to (never values), directory, limits and component digest, plus
 limits and a hash of the system prompt. Its id is the
@@ -169,7 +169,7 @@ new version. `agents list` shows each agent's current one, and
 [schedules](usage.md#schedules) are pinned to them.
 
 ```bash
-runner agents version sha256:3f9a…   # what runs of that version were allowed, as JSON
+zaun agents version sha256:3f9a…   # what runs of that version were allowed, as JSON
 ```
 
 Limits and failures:
@@ -209,5 +209,5 @@ link it for any component: each use is refused and recorded as
 sockets.
 
 The daemon also refuses to start if any component's `dir` contains its data
-directory (`~/.runner/service` by default, with the local API token and
+directory (`~/.zaun/service` by default, with the local API token and
 database) or sits inside it.

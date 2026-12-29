@@ -164,13 +164,13 @@ const MAX_BODY: usize = 300;
 pub fn posts(notes: &[&Note]) -> Vec<(String, String)> {
     if notes.len() > MAX_POSTED {
         return vec![(
-            format!("runner: {} new notifications", notes.len()),
-            "Run `runner notifications` to see them.".into(),
+            format!("zaun: {} new notifications", notes.len()),
+            "Run `zaun notifications` to see them.".into(),
         )];
     }
     notes
         .iter()
-        .map(|note| (format!("runner: {}", title(note)), body(note)))
+        .map(|note| (format!("zaun: {}", title(note)), body(note)))
         .collect()
 }
 
@@ -356,8 +356,8 @@ mod tests {
         assert_eq!(
             posts(&[&note; MAX_POSTED + 1]),
             [(
-                format!("runner: {} new notifications", MAX_POSTED + 1),
-                "Run `runner notifications` to see them.".to_string()
+                format!("zaun: {} new notifications", MAX_POSTED + 1),
+                "Run `zaun notifications` to see them.".to_string()
             )]
         );
     }
@@ -365,11 +365,8 @@ mod tests {
     #[test]
     fn terminal_posts_are_one_line_with_no_control_characters() {
         assert_eq!(
-            osc9(
-                "runner: run (agent a): failed",
-                "denied: \"x\"\ntrail_gap: y"
-            ),
-            "\x1b]9;runner: run (agent a): failed · denied: \"x\" · trail_gap: y\x07"
+            osc9("zaun: run (agent a): failed", "denied: \"x\"\ntrail_gap: y"),
+            "\x1b]9;zaun: run (agent a): failed · denied: \"x\" · trail_gap: y\x07"
         );
         // An ESC, BEL or C1 terminator in the text can't end the sequence.
         let text = osc9("t\x07\x1b]9;fake\x1b\\", "b\u{9c}\r\n\n");

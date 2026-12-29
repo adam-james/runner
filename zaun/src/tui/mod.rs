@@ -1,4 +1,4 @@
-//! `runner tui`: a full-screen client for the daemon. Sessions and their runs
+//! `zaun tui`: a full-screen client for the daemon. Sessions and their runs
 //! on one side, the selected session's conversation and a prompt on the
 //! other. Like `chat`, it only watches and submits; runs keep going after it
 //! quits, and reopening a session shows all of them again.

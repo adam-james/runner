@@ -3,7 +3,7 @@
 Direction: the agent runtime you can safely hand untrusted tools and untrusted
 prompts. Every tool and provider is a WASM component that never sees an API key
 and can only reach what its config allows. Make that visible, enforceable, and
-the reason to pick runner.
+the reason to pick zaun.
 
 Focus: background agents that are secure and auditable. Nobody is watching a
 background run, so what it may do is fixed before it starts, and the audit log

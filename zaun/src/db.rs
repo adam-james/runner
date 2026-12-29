@@ -434,7 +434,7 @@ impl Database {
     fn from_connection(conn: Connection) -> Result<Self> {
         let version = conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?;
         if version > 13 {
-            bail!("service database was created by a newer runner version");
+            bail!("service database was created by a newer zaun version");
         }
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(

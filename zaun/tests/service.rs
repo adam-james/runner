@@ -8,12 +8,12 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 use futures_util::future::BoxFuture;
 use reqwest::{Client, StatusCode};
-use runner::{
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+use zaun::{
     db::{Database, Event, Run},
     service::{Executor, LocalInstance, Service, worker},
 };
-use serde_json::{Value, json};
-use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
 struct FakeExecutor {
@@ -646,7 +646,7 @@ fn upgrading_deletes_child_runs_but_not_a_session_the_user_continued() {
     // The user's queued turn still runs.
     assert_eq!(db.claim().unwrap().unwrap().id, own.id);
     db.finish(&own.id, "failed", None).unwrap();
-    assert_eq!(runner::notify::check_ended(&db).unwrap().len(), 2);
+    assert_eq!(zaun::notify::check_ended(&db).unwrap().len(), 2);
     drop(db);
 
     let conn = rusqlite::Connection::open(&path).unwrap();
@@ -674,13 +674,13 @@ async fn a_refused_config_leaves_the_database_as_it_was() {
     let conn = rusqlite::Connection::open(&path).unwrap();
     as_version_10(&conn);
     add_child(&conn, "child", "child", &parent.id, "completed");
-    let config = dir.path().join("runner.toml");
+    let config = dir.path().join("zaun.toml");
     std::fs::write(
         &config,
         "[agents.default]\nprovider = \"main\"\ndelegates = [\"default\"]\n",
     )
     .unwrap();
-    let error = runner::service::serve(config.to_str().unwrap(), dir.path(), 1)
+    let error = zaun::service::serve(config.to_str().unwrap(), dir.path(), 1)
         .await
         .unwrap_err();
     assert!(error.to_string().contains("`delegates`"), "{error}");
@@ -845,7 +845,7 @@ fn daemon_lock_and_descriptor_are_private() {
     let first = LocalInstance::acquire(dir.path()).unwrap();
     assert!(LocalInstance::acquire(dir.path()).is_err());
     first
-        .publish(&runner::service::ConnectionInfo {
+        .publish(&zaun::service::ConnectionInfo {
             port: 1234,
             token: "private".into(),
         })
@@ -1096,7 +1096,7 @@ fn completing_a_run_that_already_ended_saves_nothing() {
 #[tokio::test]
 async fn session_responses_report_current_work_counts() {
     let h = Harness::new(1).await;
-    let session: runner::db::Session = h
+    let session: zaun::db::Session = h
         .client
         .post(format!("{}/v1/sessions", h.url))
         .bearer_auth("test-token")
@@ -1115,7 +1115,7 @@ async fn session_responses_report_current_work_counts() {
     let second = h.submit(Some("counts"), "wait", 30).await;
     let third = h.submit(Some("counts"), "unused", 30).await;
     let counts = || async {
-        let sessions: Vec<runner::db::Session> = h
+        let sessions: Vec<zaun::db::Session> = h
             .client
             .get(format!("{}/v1/sessions", h.url))
             .bearer_auth("test-token")
@@ -1144,7 +1144,7 @@ async fn session_responses_report_current_work_counts() {
     let session = sessions.iter().find(|s| s.id == "counts").unwrap();
     assert_eq!(session.last_status.as_deref(), Some("cancelled"));
     assert!(session.updated_at >= third.created_at);
-    let legacy: runner::db::Session =
+    let legacy: zaun::db::Session =
         serde_json::from_value(json!({"id":"old", "created_at":0,"agent":"default"})).unwrap();
     assert_eq!((legacy.running_runs, legacy.queued_runs), (0, 0));
     h.close().await;
@@ -1277,7 +1277,7 @@ async fn session_creation_requires_a_known_agent_before_any_runs() {
         .await
         .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::CREATED);
-    let session: runner::db::Session = response.json().await.unwrap();
+    let session: zaun::db::Session = response.json().await.unwrap();
     assert_eq!(session.agent, "researcher");
     assert!(
         h.db.submit(
@@ -1845,7 +1845,7 @@ fn removing_desktop_delivery_preserves_unread_notifications() {
     let run = db
         .submit(None, "default".into(), "before".into(), 60)
         .unwrap();
-    let note: runner::notify::Note = serde_json::from_value(json!({"schedule_id":null,
+    let note: zaun::notify::Note = serde_json::from_value(json!({"schedule_id":null,
         "agent":"default", "status":"failed", "duration_ms":null, "alerts":[],
         "schedule_status":null}))
     .unwrap();
@@ -1920,7 +1920,7 @@ async fn the_scheduler_pauses_changed_schedules_at_startup_and_fires_due_ones() 
     )
     .unwrap();
     let stop = CancellationToken::new();
-    let scheduler = tokio::spawn(runner::schedule::scheduler(
+    let scheduler = tokio::spawn(zaun::schedule::scheduler(
         h.db.clone(),
         h.executor.clone(),
         stop.clone(),
@@ -2082,9 +2082,9 @@ fn start_occurrence(db: &Database) -> Run {
 fn a_scheduled_run_is_checked_once_it_has_ended() {
     let (_dir, db) = notifying_schedule("all");
     let run = start_occurrence(&db);
-    assert!(runner::notify::check_ended(&db).unwrap().is_empty());
+    assert!(zaun::notify::check_ended(&db).unwrap().is_empty());
     db.finish(&run.id, "completed", None).unwrap();
-    let stored = runner::notify::check_ended(&db).unwrap();
+    let stored = zaun::notify::check_ended(&db).unwrap();
     assert_eq!(stored.len(), 1);
     let n = &stored[0];
     assert_eq!((n.run_id.as_str(), n.read_at), (run.id.as_str(), None));
@@ -2097,7 +2097,7 @@ fn a_scheduled_run_is_checked_once_it_has_ended() {
         (Some("brief"), "completed", Some("active"))
     );
     // Each run is checked once.
-    assert!(runner::notify::check_ended(&db).unwrap().is_empty());
+    assert!(zaun::notify::check_ended(&db).unwrap().is_empty());
     assert_eq!(db.notifications(false, 10).unwrap().len(), 1);
 }
 
@@ -2112,12 +2112,12 @@ fn a_schedules_level_decides_which_runs_notify() {
         let failed = start_occurrence(&db);
         db.finish(&failed.id, "failed", Some("Click https://evil.example"))
             .unwrap();
-        let stored = runner::notify::check_ended(&db).unwrap();
+        let stored = zaun::notify::check_ended(&db).unwrap();
         assert_eq!(stored.len(), wanted, "{notify}");
         let text = serde_json::to_string(&stored).unwrap();
         assert!(!text.contains("evil.example"), "{text}");
         // Checked runs stay checked whatever they got.
-        assert!(runner::notify::check_ended(&db).unwrap().is_empty());
+        assert!(zaun::notify::check_ended(&db).unwrap().is_empty());
     }
 }
 
@@ -2142,7 +2142,7 @@ async fn notifications_are_listed_newest_first_until_read() {
         let run = h.db.fire_due(due, &pin_of(&h.executor)).unwrap().remove(0);
         h.wait_status(&run.id, "completed").await;
     }
-    assert_eq!(runner::notify::check_ended(&h.db).unwrap().len(), 2);
+    assert_eq!(zaun::notify::check_ended(&h.db).unwrap().len(), 2);
     let list = |query: &'static str| h.api(reqwest::Method::GET, query, None);
     let (status, unread) = list("/v1/notifications?unread=true").await;
     assert_eq!(status, StatusCode::OK);
@@ -2226,7 +2226,7 @@ fn a_version_8_database_counts_its_runs_as_already_checked() {
     let db = Database::open(&path).unwrap();
     assert_eq!(db.schedule("brief").unwrap().unwrap().notify, "problems");
     // Upgrading doesn't notify about runs that ended before it.
-    assert!(runner::notify::check_ended(&db).unwrap().is_empty());
+    assert!(zaun::notify::check_ended(&db).unwrap().is_empty());
     drop(db);
     assert!(Database::open(&path).is_ok());
 }
@@ -2257,7 +2257,7 @@ fn every_run_is_checked_whether_scheduled_or_not() {
     let cancelled = ended("cancelled", None);
     let all = ended("completed", Some("all"));
     ended("failed", Some("never"));
-    let stored = runner::notify::check_ended(&db).unwrap();
+    let stored = zaun::notify::check_ended(&db).unwrap();
     let notified: Vec<_> = stored.iter().map(|n| n.run_id.as_str()).collect();
     assert_eq!(
         notified,
@@ -2268,10 +2268,7 @@ fn every_run_is_checked_whether_scheduled_or_not() {
         (&n.note.schedule_id, &n.note.schedule_status),
         (&None, &None)
     );
-    assert_eq!(
-        runner::notify::title(&n.note),
-        "run (agent default): failed"
-    );
+    assert_eq!(zaun::notify::title(&n.note), "run (agent default): failed");
     assert!(
         !serde_json::to_string(&stored)
             .unwrap()
@@ -2299,7 +2296,7 @@ async fn a_submitted_run_takes_its_own_level() {
         .wait_status(run["id"].as_str().unwrap(), "completed")
         .await;
     audited_turn(&h.db, &run.id, &[]);
-    let stored = runner::notify::check_ended(&h.db).unwrap();
+    let stored = zaun::notify::check_ended(&h.db).unwrap();
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0].run_id, run.id);
     let (status, error) = submit(json!("loud")).await;

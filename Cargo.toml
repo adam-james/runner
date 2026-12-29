@@ -2,7 +2,7 @@
 resolver = "2"
 members = [
     "host",
-    "runner",
+    "zaun",
     "tests/components/provider",
     "tests/components/tool",
     "demo/bad-weather",

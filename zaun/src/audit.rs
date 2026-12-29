@@ -1,4 +1,4 @@
-//! `runner runs audit` and `runner sessions audit`: a run's or a session's
+//! `zaun runs audit` and `zaun sessions audit`: a run's or a session's
 //! security audit records as a table, and checks that none of them went
 //! missing.
 use serde_json::Value;

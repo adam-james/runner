@@ -1,5 +1,5 @@
-# What this tool asks for when someone installs it with `runner tools add`.
+# What this tool asks for when someone installs it with `zaun tools add`.
 # Edits files under dir only, which it sees as `/`, and can change anything
 # there. Created if missing.
-dir = "${HOME}/.runner/files"
+dir = "${HOME}/.zaun/files"
 dir_writable = true

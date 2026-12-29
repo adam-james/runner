@@ -4,13 +4,13 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use runner::{
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+use zaun::{
     client::Client,
     db::{Database, Run},
     service::{WasmExecutor, worker},
 };
-use serde_json::{Value, json};
-use tokio_util::sync::CancellationToken;
 
 struct Fixture {
     dir: tempfile::TempDir,
@@ -48,7 +48,7 @@ impl Fixture {
         std::fs::write(tools.join("allowed.txt"), "allowed").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink("/etc/passwd", tools.join("escape")).unwrap();
-        let config = dir.path().join("runner.toml");
+        let config = dir.path().join("zaun.toml");
         let quote = |path: PathBuf| serde_json::to_string(path.to_str().unwrap()).unwrap();
         std::fs::write(
             &config,
@@ -624,7 +624,7 @@ fn start(fixture: &Fixture, data: &std::path::Path) -> Daemon {
 
 fn start_with(fixture: &Fixture, data: &std::path::Path, concurrency: usize) -> Daemon {
     Daemon(
-        Command::new(env!("CARGO_BIN_EXE_runner"))
+        Command::new(env!("CARGO_BIN_EXE_zaun"))
             .arg("--data-dir")
             .arg(data)
             .arg("serve")
@@ -661,7 +661,7 @@ async fn daemon_cli_and_crash_recovery_work_end_to_end() {
     let data = fixture.dir.path().join("service");
     let daemon = start(&fixture, &data);
     let client = connect(&data).await;
-    let output = Command::new(env!("CARGO_BIN_EXE_runner"))
+    let output = Command::new(env!("CARGO_BIN_EXE_zaun"))
         .arg("--data-dir")
         .arg(&data)
         .args(["run", "hello", "--detach"])
@@ -680,7 +680,7 @@ async fn daemon_cli_and_crash_recovery_work_end_to_end() {
         "{stderr}"
     );
     client.watch(&id, 0, false).await.unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_runner"))
+    let output = Command::new(env!("CARGO_BIN_EXE_zaun"))
         .arg("--data-dir")
         .arg(&data)
         .args(["runs", "watch", &id, "--json"])
@@ -715,10 +715,10 @@ async fn daemon_cli_and_crash_recovery_work_end_to_end() {
     assert_eq!(client.run(&id).await.unwrap().status, "completed");
 }
 
-/// `runner chat` with `input` piped in, so its output is plain text.
+/// `zaun chat` with `input` piped in, so its output is plain text.
 fn chat(data: &std::path::Path, args: &[&str], input: &str) -> String {
     use std::io::Write;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_runner"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_zaun"))
         .arg("--data-dir")
         .arg(data)
         .arg("chat")
@@ -754,7 +754,7 @@ async fn reconnecting_to_a_chat_replays_its_saved_turns() {
     assert!(first.contains("turn 1: hello"), "{first}");
     // Ending a chat says how to resume it, with the whole session ID.
     assert!(
-        first.ends_with("\nresume with: runner chat --session trip\n"),
+        first.ends_with("\nresume with: zaun chat --session trip\n"),
         "{first}"
     );
     let resumed = chat(&data, &["--session", "trip"], "");
@@ -782,7 +782,7 @@ async fn reconnecting_to_a_chat_replays_its_saved_turns() {
         .unwrap();
     assert_eq!(id.len(), 36, "{fresh}");
     assert!(
-        fresh.ends_with(&format!("resume with: runner chat --session {id}\n")),
+        fresh.ends_with(&format!("resume with: zaun chat --session {id}\n")),
         "{fresh}"
     );
 }
@@ -794,7 +794,7 @@ async fn chat_names_its_agent_and_rejects_unknown_ones() {
     let data = fixture.dir.path().join("service");
     let _daemon = start(&fixture, &data);
     let client = connect(&data).await;
-    let created = Command::new(env!("CARGO_BIN_EXE_runner"))
+    let created = Command::new(env!("CARGO_BIN_EXE_zaun"))
         .arg("--data-dir")
         .arg(&data)
         .args(["sessions", "create", "preselected", "--agent", "notools"])
@@ -805,14 +805,14 @@ async fn chat_names_its_agent_and_rejects_unknown_ones() {
         "{}",
         String::from_utf8_lossy(&created.stderr)
     );
-    let session: runner::db::Session = serde_json::from_slice(&created.stdout).unwrap();
+    let session: zaun::db::Session = serde_json::from_slice(&created.stdout).unwrap();
     assert_eq!(session.agent, "notools");
     assert!(client.runs(Some("preselected")).await.unwrap().is_empty());
     let resumed_empty = chat(&data, &["--session", "preselected"], "");
-    assert!(resumed_empty.starts_with("runner · agent notools · session preselected · "));
+    assert!(resumed_empty.starts_with("zaun · agent notools · session preselected · "));
     let named = chat(&data, &["--session", "a", "--agent", "notools"], "hi\n");
     assert!(
-        named.starts_with("runner · agent notools · session a · "),
+        named.starts_with("zaun · agent notools · session a · "),
         "{named}"
     );
     // The agent's provider, model (here its own override) and tools follow.
@@ -822,7 +822,7 @@ async fn chat_names_its_agent_and_rejects_unknown_ones() {
     );
     let default = chat(&data, &["--session", "b"], "");
     assert!(
-        default.starts_with("runner · agent default · session b · "),
+        default.starts_with("zaun · agent default · session b · "),
         "{default}"
     );
     assert_eq!(
@@ -843,9 +843,9 @@ async fn chat_names_its_agent_and_rejects_unknown_ones() {
     let run = client.runs(Some("a")).await.unwrap();
     assert_eq!(run[0].agent, "notools");
     let resumed = chat(&data, &["--session", "a"], "");
-    assert!(resumed.starts_with("runner · agent notools · session a · "));
+    assert!(resumed.starts_with("zaun · agent notools · session a · "));
     for command in ["chat", "run"] {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_runner"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_zaun"));
         cmd.arg("--data-dir")
             .arg(&data)
             .args([command, "--session", "a", "--agent", "default"]);
@@ -858,7 +858,7 @@ async fn chat_names_its_agent_and_rejects_unknown_ones() {
     }
     assert_eq!(client.runs(Some("a")).await.unwrap().len(), 1);
 
-    let output = Command::new(env!("CARGO_BIN_EXE_runner"))
+    let output = Command::new(env!("CARGO_BIN_EXE_zaun"))
         .arg("--data-dir")
         .arg(&data)
         .args(["chat", "--session", "c", "--agent", "nope"])
@@ -918,7 +918,7 @@ async fn capabilities_come_from_imports_and_config_without_secrets() {
     let _daemon = start(&fixture, &data);
     connect(&data).await;
     let cli = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_runner"))
+        Command::new(env!("CARGO_BIN_EXE_zaun"))
             .arg("--data-dir")
             .arg(&data)
             .args(args)
@@ -970,7 +970,7 @@ async fn ctrl_c_at_the_prompt_ends_the_chat() {
     let _daemon = start(&fixture, &data);
     connect(&data).await;
     // Stdin stays open with nothing typed, like a terminal waiting at the prompt.
-    let mut child = Command::new(env!("CARGO_BIN_EXE_runner"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_zaun"))
         .arg("--data-dir")
         .arg(&data)
         .args(["chat", "--session", "interrupted"])
@@ -1012,7 +1012,7 @@ async fn ctrl_c_at_the_prompt_ends_the_chat() {
         "chat didn't exit within 5s of Ctrl-C: {rest}"
     );
     assert!(
-        rest.contains("resume with: runner chat --session interrupted"),
+        rest.contains("resume with: zaun chat --session interrupted"),
         "{rest}"
     );
 }
@@ -1516,7 +1516,7 @@ struct LiveChat {
 impl LiveChat {
     fn new(data: &std::path::Path, args: &[&str]) -> Self {
         use std::io::Read;
-        let mut child = Command::new(env!("CARGO_BIN_EXE_runner"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_zaun"))
             .arg("--data-dir")
             .arg(data)
             .args(args)
@@ -1719,11 +1719,11 @@ async fn ctrl_c_detaches_chat_and_watch_successfully_without_cancelling_work() {
         let (text, errors) = chat.finish();
         assert!(errors.contains("detached; run "), "{errors}");
         assert!(errors.contains(id), "{errors}");
-        assert!(errors.contains("runner chat --session detach"), "{errors}");
+        assert!(errors.contains("zaun chat --session detach"), "{errors}");
         assert!(!errors.contains("Error:"), "{errors}");
         if args[0] == "chat" {
             assert!(
-                text.ends_with("resume with: runner chat --session detach\n"),
+                text.ends_with("resume with: zaun chat --session detach\n"),
                 "{text}"
             );
         }
@@ -1760,7 +1760,7 @@ async fn connection_failure_during_catch_up_does_not_offer_an_idle_prompt() {
     assert_eq!(text.matches("\n> ").count(), 1, "{text}");
     assert!(errors.contains("Error:"), "{errors}");
     assert!(
-        text.ends_with("resume with: runner chat --session lost\n"),
+        text.ends_with("resume with: zaun chat --session lost\n"),
         "{text}"
     );
 }
@@ -1790,7 +1790,7 @@ async fn runs_keep_a_metadata_only_audit_trail_shown_by_the_cli() {
         runs.push(run.id);
     }
     let audit_of = |of: &str, id: &str, json: bool| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_runner"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_zaun"));
         command.arg("--data-dir").arg(&data).args([of, "audit", id]);
         if json {
             command.arg("--json");
@@ -2089,9 +2089,9 @@ async fn a_packed_tool_installs_with_only_what_was_allowed() {
     let home = dir.join("home");
     std::fs::create_dir_all(home.join("notes")).unwrap();
     let run = |args: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_runner"))
+        let output = Command::new(env!("CARGO_BIN_EXE_zaun"))
             .env("HOME", &home)
-            .env_remove("RUNNER_DATA_DIR")
+            .env_remove("ZAUN_DATA_DIR")
             .args(["tools"])
             .args(args)
             .stdin(Stdio::null())
@@ -2123,7 +2123,7 @@ async fn a_packed_tool_installs_with_only_what_was_allowed() {
         let (ok, text) = run(&[&["add", "new", &url, "--config", config], &args[..]].concat());
         assert!(!ok && text.contains(want), "{args:?}: {text}");
         assert_eq!(std::fs::read_to_string(&fixture.config).unwrap(), original);
-        assert!(!home.join(".runner/components").exists());
+        assert!(!home.join(".zaun/components").exists());
     }
 
     let add = ["--config", config, "--yes", "--sha256", &digest];
@@ -2177,9 +2177,9 @@ async fn a_catalog_written_from_a_tool_finds_it_until_it_is_installed() {
     let manifest = dir.join("manifest.toml");
     std::fs::write(&manifest, "allowed_hosts = [\"api.example.com\"]\n").unwrap();
     let run = |args: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_runner"))
+        let output = Command::new(env!("CARGO_BIN_EXE_zaun"))
             .env("HOME", dir.join("home"))
-            .env_remove("RUNNER_DATA_DIR")
+            .env_remove("ZAUN_DATA_DIR")
             .args(["tools"])
             .args(args)
             .stdin(Stdio::null())
@@ -2234,7 +2234,7 @@ async fn an_agent_is_added_only_as_reviewed_and_the_daemon_loads_it() {
     let config = fixture.config.to_str().unwrap();
     let original = std::fs::read_to_string(config).unwrap();
     let run = |args: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_runner"))
+        let output = Command::new(env!("CARGO_BIN_EXE_zaun"))
             .args(["agents", "add"])
             .args(args)
             .args(["--config", config])
@@ -2305,7 +2305,7 @@ async fn the_config_reloads_without_stopping_runs_and_a_bad_one_changes_nothing(
     let _daemon = start_with(&fixture, &data, 2);
     let client = connect(&data).await;
     let cli = |args: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_runner"))
+        let output = Command::new(env!("CARGO_BIN_EXE_zaun"))
             .arg("--data-dir")
             .arg(&data)
             .args(args)
@@ -2340,7 +2340,7 @@ async fn the_config_reloads_without_stopping_runs_and_a_bad_one_changes_nothing(
         config,
         "--yes",
     ]);
-    assert!(ok && text.contains("runner config reload"), "{text}");
+    assert!(ok && text.contains("zaun config reload"), "{text}");
     assert!(!names(client.agents().await.unwrap()).contains(&"helper".into()));
     let (ok, text) = cli(&["config", "reload"]);
     assert!(ok, "{text}");

@@ -4,12 +4,12 @@ type Interrupt = Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>>;
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
-use runner::{
+use tokio::sync::mpsc;
+use zaun::{
     client::{Client, RunFailed},
     service,
     ui::{self, Ui},
 };
-use tokio::sync::mpsc;
 
 #[derive(Parser)]
 #[command(about = "Run sandboxed agents through a local service")]
@@ -21,11 +21,11 @@ struct Args {
 }
 
 fn default_data_dir() -> PathBuf {
-    std::env::var_os("RUNNER_DATA_DIR")
+    std::env::var_os("ZAUN_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| ".".into()))
-                .join(".runner/service")
+                .join(".zaun/service")
         })
 }
 
@@ -33,7 +33,7 @@ fn default_data_dir() -> PathBuf {
 enum Command {
     /// Start the daemon in the foreground. Keep it running for detached jobs.
     Serve {
-        #[arg(long, default_value = "runner.toml")]
+        #[arg(long, default_value = "zaun.toml")]
         config: String,
         #[arg(long, default_value_t = 4)]
         concurrency: usize,
@@ -52,7 +52,7 @@ enum Command {
         deadline_secs: u64,
         /// When it notifies once it ends: all, problems (the default:
         /// failed, interrupted or cancelled, or with alerts) or never.
-        #[arg(long, value_parser = runner::notify::LEVELS.to_vec())]
+        #[arg(long, value_parser = zaun::notify::LEVELS.to_vec())]
         notify: Option<String>,
     },
     /// Start or continue an interactive conversation.
@@ -146,10 +146,10 @@ enum Tools {
         /// Without it, the file you approve is the one that's pinned.
         #[arg(long)]
         sha256: Option<String>,
-        #[arg(long, default_value = "runner.toml")]
+        #[arg(long, default_value = "zaun.toml")]
         config: PathBuf,
         /// Where installed components are kept, named by digest.
-        #[arg(long, default_value_os_t = runner::install::default_store())]
+        #[arg(long, default_value_os_t = zaun::install::default_store())]
         store: PathBuf,
         /// Add it without asking. Headers and directories are left out
         /// unless --allow-env and --allow-dir name them.
@@ -169,7 +169,7 @@ enum Tools {
         /// Words that must all be in a tool's name, description or hosts;
         /// without any, every tool.
         query: Vec<String>,
-        #[arg(long, default_value = "runner.toml")]
+        #[arg(long, default_value = "zaun.toml")]
         config: PathBuf,
         /// Search this catalog file instead of the built-in one.
         #[arg(long, value_name = "PATH")]
@@ -234,7 +234,7 @@ enum Agents {
         max_tokens: Option<u32>,
         #[arg(long)]
         max_model_calls: Option<u32>,
-        #[arg(long, default_value = "runner.toml")]
+        #[arg(long, default_value = "zaun.toml")]
         config: PathBuf,
         /// Add it without asking.
         #[arg(long)]
@@ -264,7 +264,7 @@ enum Schedules {
         #[arg(long)]
         at: Option<String>,
         /// How long from now instead, e.g. 2s, 5m or 1h30m.
-        #[arg(long = "in", value_name = "DELAY", value_parser = runner::schedule::parse_delay)]
+        #[arg(long = "in", value_name = "DELAY", value_parser = zaun::schedule::parse_delay)]
         delay: Option<u64>,
         /// Recur on a cron expression instead, e.g. "0 7 * * MON-FRI":
         /// minute, hour, day of month, month, day of week, in --tz.
@@ -281,7 +281,7 @@ enum Schedules {
         deadline_secs: u64,
         /// When its runs notify: all of them, only problems (failed,
         /// interrupted or cancelled, or with alerts), or never.
-        #[arg(long, default_value = "problems", value_parser = runner::notify::LEVELS.to_vec())]
+        #[arg(long, default_value = "problems", value_parser = zaun::notify::LEVELS.to_vec())]
         notify: String,
     },
     List,
@@ -308,7 +308,7 @@ enum Schedules {
     /// Change when a schedule's runs notify: all, problems or never.
     Notify {
         id: String,
-        #[arg(value_parser = runner::notify::LEVELS.to_vec())]
+        #[arg(value_parser = zaun::notify::LEVELS.to_vec())]
         level: String,
     },
 }
@@ -397,7 +397,7 @@ async fn main() -> Result<()> {
         tracing_subscriber::fmt()
             .with_env_filter(
                 EnvFilter::try_from_default_env()
-                    .unwrap_or_else(|_| EnvFilter::new("warn,host=info,runner=info")),
+                    .unwrap_or_else(|_| EnvFilter::new("warn,host=info,zaun=info")),
             )
             .with_ansi(std::io::stderr().is_terminal())
             .with_writer(writer)
@@ -418,7 +418,7 @@ async fn main() -> Result<()> {
             },
     } = args.command
     {
-        return runner::install::add(runner::install::Add {
+        return zaun::install::add(zaun::install::Add {
             name,
             url,
             sha256,
@@ -440,7 +440,7 @@ async fn main() -> Result<()> {
             },
     } = &args.command
     {
-        return runner::install::pack(component, manifest, out);
+        return zaun::install::pack(component, manifest, out);
     }
     if let Command::Tools {
         command:
@@ -452,13 +452,13 @@ async fn main() -> Result<()> {
             },
     } = &args.command
     {
-        return runner::catalog::search(&query.join(" "), config, catalog.as_deref(), *json).await;
+        return zaun::catalog::search(&query.join(" "), config, catalog.as_deref(), *json).await;
     }
     if let Command::Tools {
         command: Tools::Catalog { name, url, catalog },
     } = &args.command
     {
-        return runner::catalog::update(name, url, catalog, &args.data_dir).await;
+        return zaun::catalog::update(name, url, catalog, &args.data_dir).await;
     }
     if let Command::Agents {
         command:
@@ -484,7 +484,7 @@ async fn main() -> Result<()> {
             ),
             None => system_prompt,
         };
-        return runner::agents::add(runner::agents::Add {
+        return zaun::agents::add(zaun::agents::Add {
             name,
             provider,
             model,
@@ -571,7 +571,7 @@ async fn main() -> Result<()> {
                 Some(id) => Some(open_session(&client, Some(id), &agent).await?.0),
                 None => None,
             };
-            let session = runner::tui::run(client, agents, agent, session, deadline_secs).await?;
+            let session = zaun::tui::run(client, agents, agent, session, deadline_secs).await?;
             ui::goodbye_tui(session.as_deref());
         }
         Command::Runs { command } => match command {
@@ -592,7 +592,7 @@ async fn main() -> Result<()> {
                 if json {
                     println!("{}", serde_json::to_string_pretty(&summary)?);
                 } else {
-                    print!("{}", runner::summary::render(&summary));
+                    print!("{}", zaun::summary::render(&summary));
                 }
             }
             Runs::Watch { id, after, json } => {
@@ -633,7 +633,7 @@ async fn main() -> Result<()> {
                 } else if notifications.is_empty() {
                     eprintln!("no {}notifications", if all { "" } else { "unread " });
                 } else {
-                    print!("{}", runner::notify::render(&notifications));
+                    print!("{}", zaun::notify::render(&notifications));
                 }
             }
             Notifications::Read { id, .. } => {
@@ -727,7 +727,7 @@ async fn schedules(client: &Client, command: Schedules) -> Result<()> {
 }
 
 /// A reload and the agents it changed, a line each.
-fn render_reload(reload: &runner::service::ConfigReload) -> String {
+fn render_reload(reload: &zaun::service::ConfigReload) -> String {
     let at = chrono::DateTime::from_timestamp_millis(reload.at)
         .map(|at| {
             at.with_timezone(&chrono::Local)
@@ -762,7 +762,7 @@ fn render_reload(reload: &runner::service::ConfigReload) -> String {
     }
     if !reload.paused_schedules.is_empty() {
         out += &format!(
-            "  paused   schedules {}, until `runner schedules approve`\n",
+            "  paused   schedules {}, until `zaun schedules approve`\n",
             reload.paused_schedules.join(", ")
         );
     }
@@ -805,15 +805,15 @@ async fn session_agent(
 /// wait for the first prompt to fail.
 /// Audit records as a table, or one JSON record per line, then a warning on
 /// stderr for each sign the trail is incomplete.
-fn print_audit(records: &[runner::db::Event], json: bool) -> Result<()> {
+fn print_audit(records: &[zaun::db::Event], json: bool) -> Result<()> {
     if json {
         for record in records {
             println!("{}", serde_json::to_string(&record.data)?);
         }
     } else {
-        print!("{}", runner::audit::render(records));
+        print!("{}", zaun::audit::render(records));
     }
-    for problem in runner::audit::check(records) {
+    for problem in zaun::audit::check(records) {
         eprintln!("warning: {problem}");
     }
     Ok(())
@@ -900,7 +900,7 @@ async fn open_session(
 
 /// Prints a run's agent, with the provider, model and tools the daemon has
 /// configured for it, and its session.
-async fn header(client: &Client, run: &runner::db::Run) -> Result<()> {
+async fn header(client: &Client, run: &zaun::db::Run) -> Result<()> {
     let agents = client.agents().await?;
     let details = agents.iter().find(|known| known.name == run.agent);
     ui::run_header(&run.agent, details, &run.session_id);
