@@ -291,6 +291,33 @@ file, which is also the prompt to use in a schedule. It works from search
 snippets and titles, not whole articles, so follow the links for anything that
 matters. To change the topics, edit its `system_prompt`.
 
+## Email
+
+The `send_email` tool sends one email through [Resend](https://resend.com),
+which needs an API key with Sending access:
+
+```toml
+[tools.send_email]
+path = "target/wasm32-wasip2/release/email.wasm"
+allowed_hosts = ["api.resend.com"]
+timeout_secs = 30
+headers = { authorization = { value = "Bearer ${RESEND_API_KEY}", hosts = ["api.resend.com"] } }
+fixed_input = { from = "Zaun <onboarding@resend.dev>", to = "me@example.com" }
+```
+
+Always set `to` with [`fixed_input`](configuration.md#fixing-a-tools-input).
+Without it the model chooses, so a web page the agent reads could have it
+email your data to a stranger. Until you verify a domain with Resend, use the
+`from` above; it delivers only to your Resend account's own address.
+
+The body is Markdown, sent as both plain text and HTML. HTML in it is shown as
+text and images as their descriptions, so opening the email loads nothing.
+What it says is still up to the model, and through it to whatever it read.
+
+Sending exactly the same email again within a day does nothing, so a retry is
+safe. There's no other limit on how many an agent sends, so say in its
+`system_prompt` when it should.
+
 ## Rust docs
 
 The `rust_docs` tool looks up Rust documentation, so the model can check

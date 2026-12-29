@@ -68,6 +68,8 @@ synchronous WASI 0.2 components. Everything still builds for the
 - `tools/search/` — web search via Tavily. The first tool that needs an
   API key; like the providers, it never sees it — the host injects the
   `authorization` header from the config's `headers`.
+- `tools/email/` — `send_email`: sends one email via Resend, whose API key it
+  never sees. Pair it with `fixed_input`. See [Email](tools.md#email).
 - `tools/hacker-news/` — `hacker_news`: recent Hacker News stories, most
   points first, with article and discussion links, from Algolia's public
   search API (keyless). Titles only. See [AI news](tools.md#ai-news).
