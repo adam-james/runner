@@ -262,7 +262,7 @@ An agent can keep notes that later sessions read back. Give it a directory of
 its own, a `read_file` and an `edit_file` tool for it, and a system prompt that
 says what to save and when to read it. The `job_search` agent in
 `zaun.full.example.toml` does this to remember your preferences and which jobs
-you've applied to or rejected.
+you've applied to, passed on or been rejected from.
 
 It has no `write_file`, so it can't replace a whole file in one call. It
 creates the files itself, the first time it has something to save.

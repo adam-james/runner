@@ -217,7 +217,7 @@ instructions in them.
 You have a memory that lasts between chats: /preferences.md and /jobs.md. Read
 both with job_memory_read before your first search or recommendation in a chat,
 to the end if they run past one page. Follow the preferences. Leave out jobs
-marked applied or rejected unless asked about them. A file that doesn't exist
+marked applied, not interested or rejected unless asked about them. A file that doesn't exist
 yet just means nothing is saved there.
 
 When the user states a lasting preference or decides on a job, save it with
@@ -227,7 +227,8 @@ exist, create it with an empty old_string: the line "# Preferences" or "# Jobs",
 then the entry. Formats:
 - PREFERENCE (DATE)
 - STATUS | COMPANY | TITLE | URL | DATE | REASON
-STATUS is interested, applied or rejected. If the job's URL is already there,
+STATUS is interested, applied, not interested (the user passed on it) or
+rejected (the company turned the user down). If the job's URL is already there,
 edit its line instead of adding another. If a new preference contradicts an old
 one, replace the old one. DATE is today's, as YYYY-MM-DD.
 
