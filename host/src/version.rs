@@ -1,5 +1,5 @@
 //! Agent versions: what an agent definition allowed, kept so an audit trail
-//! can be checked against it after `runner.toml` has changed.
+//! can be checked against it after `zaun.toml` has changed.
 //!
 //! A version is a snapshot of the resolved definition: its provider and
 //! model, every tool's capabilities and component digest, its

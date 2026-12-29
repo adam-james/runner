@@ -1,6 +1,6 @@
 # Configuration
 
-Building runner, and what goes in `runner.toml`.
+Building zaun, and what goes in `zaun.toml`.
 
 ## Setup
 
@@ -26,17 +26,17 @@ Anthropic key:
 
 ```bash
 export ANTHROPIC_API_KEY='your-api-key'
-cargo run --release -p runner -- serve --config runner.toml
+cargo run --release -p zaun -- serve --config zaun.toml
 ```
 
 In another terminal, from the same repository, start an interactive client:
 
 ```bash
-cargo run --release -p runner -- chat
+cargo run --release -p zaun -- chat
 ```
 
-To use another provider or enable more tools, edit `runner.toml` and run
-`runner config reload`. Set any credentials that config references in the
+To use another provider or enable more tools, edit `zaun.toml` and run
+`zaun config reload`. Set any credentials that config references in the
 server's terminal; a new one needs a restart, since the server's environment is
 fixed when it starts.
 Add enabled tools to `[agents.default].tools` to make them available in chat.
@@ -73,20 +73,20 @@ Terminal styling lives in the client; the agent emits no terminal output.
 
 ## The config file
 
-The daemon takes a TOML config file with `runner serve --config PATH`
-(default `runner.toml`). `runner.toml` is gitignored so your changes stay
-local; `./build.sh` creates it from the checked-in `runner.example.toml` if it
+The daemon takes a TOML config file with `zaun serve --config PATH`
+(default `zaun.toml`). `zaun.toml` is gitignored so your changes stay
+local; `./build.sh` creates it from the checked-in `zaun.example.toml` if it
 doesn't exist, or copy it yourself:
 
 ```bash
-cp runner.example.toml runner.toml
+cp zaun.example.toml zaun.toml
 ```
 
 There are two examples:
 
-- `runner.example.toml` is the base: only a plain default agent and the Anthropic
+- `zaun.example.toml` is the base: only a plain default agent and the Anthropic
   provider it runs on. It needs `ANTHROPIC_API_KEY`.
-- `runner.full.example.toml` has worked examples of every provider, most bundled
+- `zaun.full.example.toml` has worked examples of every provider, most bundled
   tools and many agents, to copy from or use whole. It needs `OPENAI_API_KEY`,
   `ANTHROPIC_API_KEY` and `TAVILY_API_KEY`, and says which directories to make.
 
@@ -144,15 +144,15 @@ in its own time zone, and saves it with the turn, so a session resumed days
 later shows the model when each turn was. It's part of the agent's version, so
 turning it on pauses schedules pinned to that agent until you approve them.
 
-`runner.full.example.toml` also defines agents you can copy into `runner.toml`,
+`zaun.full.example.toml` also defines agents you can copy into `zaun.toml`,
 with the tools they use, such as these two:
 
 ```bash
-runner chat --agent reader       # read_file only, using the default model
-runner chat --agent researcher   # web_search only, gpt-5-mini, its own system prompt
+zaun chat --agent reader       # read_file only, using the default model
+zaun chat --agent researcher   # web_search only, gpt-5-mini, its own system prompt
 ```
 
-All workspace members (`host`, `runner`, `providers/*`, `tools/*`) share a single
+All workspace members (`host`, `zaun`, `providers/*`, `tools/*`) share a single
 `target/` directory at the repo root — that's plain Cargo workspace
 behavior, not specific to this project — so every `.wasm` ends up under
 `target/wasm32-wasip2/release/`, never under e.g. `tools/weather/target/`.
@@ -208,7 +208,7 @@ new component exporting `provider-api` — the host's code never changes.
 ## Local models with Ollama
 
 The Ollama provider streams from `http://localhost:11434/api/chat`, on the
-same machine as the runner daemon. Start Ollama and download a model:
+same machine as the zaun daemon. Start Ollama and download a model:
 
 ```bash
 ollama serve
@@ -217,11 +217,11 @@ ollama pull qwen3:8b
 ```
 
 `./build.sh` builds the Ollama component with the other providers.
-`runner.full.example.toml` includes a `local` agent; with it as your
-`runner.toml` and the runner daemon started, use
-`runner chat --agent local`. Choose a model that supports tools when enabling
+`zaun.full.example.toml` includes a `local` agent; with it as your
+`zaun.toml` and the zaun daemon started, use
+`zaun chat --agent local`. Choose a model that supports tools when enabling
 tools on that agent. Change `providers.ollama.model` to use another downloaded
-model, then run `runner config reload`.
+model, then run `zaun config reload`.
 
 For a minimal configuration without cloud credentials:
 
@@ -243,11 +243,11 @@ reasoning or cache token counts through this adapter.
 
 ## Adding an agent
 
-`runner agents add` adds an `[agents.<name>]` table from flags, after showing
+`zaun agents add` adds an `[agents.<name>]` table from flags, after showing
 everything the agent could reach and asking:
 
 ```bash
-runner agents add notes --provider anthropic --tool read_file,web_search \
+zaun agents add notes --provider anthropic --tool read_file,web_search \
   --max-model-calls 20 --system-prompt-file notes.txt
 ```
 
@@ -259,22 +259,22 @@ check it, so an unknown tool or provider, or a component that doesn't match its
 pinned SHA-256, is refused before anything is written.
 
 It works without the daemon and keeps your comments and layout; nothing is
-saved if you say no. `--yes` skips the question, for scripts. `runner config
+saved if you say no. `--yes` skips the question, for scripts. `zaun config
 reload` loads the agent. Other flags: `--model`, `--include-date`, `--max-tokens`,
 `--system-prompt TEXT` and
-`--config` (default `runner.toml`).
+`--config` (default `zaun.toml`).
 
 ## Reloading the config
 
-`runner config reload` has the daemon load the config it was started with
+`zaun config reload` has the daemon load the config it was started with
 again, without stopping anything:
 
 ```bash
-$ runner config reload
-Reloaded runner.toml at 2026-12-23 09:14:02
+$ zaun config reload
+Reloaded zaun.toml at 2026-12-23 09:14:02
   added    notes (5f0c1a9e2b7d)
   changed  researcher: max_model_calls, tools (91d2e0c4aa13 -> 0b7f66e1c2d9)
-  paused   schedules morning-news, until `runner schedules approve`
+  paused   schedules morning-news, until `zaun schedules approve`
 New runs use it; runs already going finish on the config they started with.
 ```
 
@@ -287,10 +287,10 @@ New runs use it; runs already going finish on the config they started with.
   session's tool and provider instances start fresh on it, as after a restart.
 - Schedules whose agent changed are paused until you approve them, as at startup.
 - Its new agent versions are stored before anything uses them, so every run's
-  audit trail names a version `runner agents version ID` can show, and a paused
+  audit trail names a version `zaun agents version ID` can show, and a paused
   schedule's `schedules show` says why. The reload itself isn't kept; the
   daemon logs what it changed.
-- An open `runner tui` picks up the new agents within a second, in its Ctrl-A
+- An open `zaun tui` picks up the new agents within a second, in its Ctrl-A
   picker too; no need to reopen it.
 
 Nothing reloads by itself, so a half-saved edit never goes live: run it once

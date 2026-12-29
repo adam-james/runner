@@ -1,4 +1,4 @@
-//! `runner runs summary`: what a run did, worked out by the host from its
+//! `zaun runs summary`: what a run did, worked out by the host from its
 //! audit records with no model involved,
 //! so a background run that nobody watched can be checked at a glance.
 //!

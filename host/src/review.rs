@@ -1,5 +1,5 @@
-//! What the config's tools are, for `runner tools search`, and what an
-//! agent definition could reach, for `runner agents add` to show
+//! What the config's tools are, for `zaun tools search`, and what an
+//! agent definition could reach, for `zaun agents add` to show
 //! before the definition is saved: its provider and tools, from the config and
 //! its components' imports. Like `inspect`, for people to read, never for
 //! enforcement.
@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use wasmtime::{Error, Result};
 
 use crate::inspect::{Capabilities, ComponentKind};
-use crate::{AgentDefinition, ComponentConfig, RunnerConfig};
+use crate::{AgentDefinition, ComponentConfig, ZaunConfig};
 
 /// The most of a system prompt shown, in characters.
 const MAX_PROMPT: usize = 200;
@@ -18,7 +18,7 @@ const MAX_PROMPT: usize = 200;
 /// compiling anything, and describes what `agent` could reach. Component
 /// files are read, and must match their pinned SHA-256.
 pub async fn agent(text: &str, agent: &str) -> Result<String> {
-    let config: RunnerConfig =
+    let config: ZaunConfig =
         toml::from_str(text).map_err(|e| Error::msg(format!("parsing config: {e}")))?;
     let agents = crate::resolve_agents(&config)?;
     let definition = agents
@@ -94,7 +94,7 @@ pub struct Installed {
 /// Every tool the config `text` declares. One whose component is missing or
 /// has changed is still listed, with the problem.
 pub async fn tools(text: &str) -> Result<Vec<Installed>> {
-    let config: RunnerConfig =
+    let config: ZaunConfig =
         toml::from_str(text).map_err(|e| Error::msg(format!("parsing config: {e}")))?;
     let mut tools = Vec::new();
     for (name, component) in &config.tools {

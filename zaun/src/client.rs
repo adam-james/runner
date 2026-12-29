@@ -35,7 +35,7 @@ impl Client {
     pub fn connect(dir: &Path) -> Result<Self> {
         let info: ConnectionInfo = serde_json::from_slice(
             &std::fs::read(dir.join("connection.json"))
-                .context("daemon unavailable; start `runner serve` first")?,
+                .context("daemon unavailable; start `zaun serve` first")?,
         )?;
         Ok(Self {
             http: HttpClient::builder()
@@ -58,7 +58,7 @@ impl Client {
         let response = request
             .send()
             .await
-            .context("cannot reach daemon; start `runner serve` first")?;
+            .context("cannot reach daemon; start `zaun serve` first")?;
         if !response.status().is_success() {
             let status = response.status();
             let message = response.json::<Value>().await.unwrap_or_default();

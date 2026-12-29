@@ -1,7 +1,7 @@
-//! `runner tools search`: find a tool among the config's own, then in a
+//! `zaun tools search`: find a tool among the config's own, then in a
 //! catalog of published ones. A catalog entry copies what a component says
-//! and asks for, so it's only a hint: `runner tools add` reads the component
-//! itself, checks its SHA-256 and asks. `runner tools catalog` writes
+//! and asks for, so it's only a hint: `zaun tools add` reads the component
+//! itself, checks its SHA-256 and asks. `zaun tools catalog` writes
 //! entries from the components, so none is written by hand.
 
 use std::path::Path;
@@ -70,7 +70,7 @@ fn entry(name: &str, raw: RawEntry) -> Result<Entry> {
         host::install::listed(&raw.manifest).map_err(|e| anyhow::anyhow!("{e}"))?;
     let hex = sha256.trim_start_matches("sha256:");
     Ok(Entry {
-        add: format!("runner tools add {name} {url} --sha256 {hex}"),
+        add: format!("zaun tools add {name} {url} --sha256 {hex}"),
         name: name.to_string(),
         description: raw.description,
         url,
@@ -256,7 +256,7 @@ fn report(installed: &[Installed], entries: &[Entry], taken: &[String]) -> Strin
     printable(&out)
 }
 
-/// `runner tools catalog`: writes the entry for the component at `url`.
+/// `zaun tools catalog`: writes the entry for the component at `url`.
 pub async fn update(name: &str, url: &str, catalog: &Path, data_dir: &Path) -> Result<()> {
     check_name(name)?;
     let text = match std::fs::read_to_string(catalog) {

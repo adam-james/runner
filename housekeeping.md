@@ -1,6 +1,6 @@
 # Housekeeping
 
-- move runner code to host
+- move zaun code to host
 - report a `dir` that fails to mount: a missing read-only `dir` isn't created (on purpose: an empty read-only mount hides a typo), but the reason reaches no one: `sandbox.create` ends `interrupted` and the client sees "agent execution failed"
   - check each component's `dir` when the daemon starts and refuse to start with the reason, like a missing env var
   - log why a component failed to load on the daemon's stderr (host-made errors: paths, not guest output)

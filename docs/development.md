@@ -44,7 +44,7 @@ synchronous WASI 0.2 components. Everything still builds for the
   (name, description, JSON input schema) and `call(input-json)`. The host
   calls `describe()` once at startup to learn what's available and to build
   the provider's native tool-calling schema; `call()` runs it.
-- `runner/` — local daemon, durable run queue, HTTP/SSE API, and CLI client.
+- `zaun/` — local daemon, durable run queue, HTTP/SSE API, and CLI client.
 - `host/` — runtime library. Loads the providers and tools from a TOML config
   file, restricts each provider/tool's outbound
   `wasi:http` to its own allow-list, injects configured headers
@@ -97,10 +97,10 @@ runtime tests use the real turn loop and SQLite transcripts with a fixture
 provider and tool, and also exercise CLI/daemon processes and crash recovery:
 
 ```bash
-cargo test -p host -p runner
+cargo test -p host -p zaun
 cargo build -p test-provider -p test-tool --target wasm32-wasip2
-cargo test -p runner --test runtime -- --ignored
-cargo clippy -p host -p runner --all-targets -- -D warnings
+cargo test -p zaun --test runtime -- --ignored
+cargo clippy -p host -p zaun --all-targets -- -D warnings
 ```
 
 Fixtures are test components and should not be included in normal configs.

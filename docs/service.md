@@ -5,7 +5,7 @@ persisted events; they never own agent lifetimes or receive provider
 credentials. Providers and tools are WASM components with the existing
 capability restrictions; the agent's turn loop is native host code, and
 conversations are kept in the service's SQLite database. The CLI contains the
-service's terminal UI. Interactive use goes through `runner chat`.
+service's terminal UI. Interactive use goes through `zaun chat`.
 
 ## Execution and persistence
 
@@ -105,7 +105,7 @@ WASM stack. Runs and events are retained until the data directory is removed.
 
 Sessions are registered in SQLite when created; a transcript is written for a
 session after its first completed turn. Each data directory has its own sessions
-and transcripts. `runner config reload` (`POST /v1/config/reload`) loads the
+and transcripts. `zaun config reload` (`POST /v1/config/reload`) loads the
 daemon's config again without a restart; queued work uses the config active
 when it starts.
 
@@ -192,7 +192,7 @@ separate grant system. Each milestone ships something usable on its own;
    and component digest, plus flags, and a hash of the system
    prompt. The snapshot's hash is the agent version. The service stores each
    distinct version once and records it on the run and in its audit trail, so
-   a run can be checked against what it was allowed after `runner.toml` has
+   a run can be checked against what it was allowed after `zaun.toml` has
    changed. Sessions stay locked to the agent name; each run records its
    version.
 2. **Schedules pinned to an agent version:** done; see
@@ -253,7 +253,7 @@ so a change to them needs a rebuild.
 
 A schedule is pinned to its agent's version (`host::version::pin`). The daemon stores every agent's current
 version when it starts, so both what a schedule was approved for and what it
-would run with now can be read with `runner agents version`, even after the
+would run with now can be read with `zaun agents version`, even after the
 config changes. Because the config only changes when the daemon starts or
 reloads it, the pin is checked:
 
@@ -317,8 +317,8 @@ tmux it is swallowed unless passed through.
 
 ## Host activity logs
 
-`runner serve` writes timestamped, readable diagnostic logs to stderr. The default
-filter is `warn,host=info,runner=info`; set `RUST_LOG` to change it. Terminal output
+`zaun serve` writes timestamped, readable diagnostic logs to stderr. The default
+filter is `warn,host=info,zaun=info`; set `RUST_LOG` to change it. Terminal output
 uses color. Client and chat commands do not install a logging subscriber.
 
 Run spans identify the run, session, and agent. Tool records identify the
@@ -345,13 +345,13 @@ or log-viewing command.
 
 ## Reattaching to session work
 
-`runner chat --session SESSION` replays completed history, then shows and follows
+`zaun chat --session SESSION` replays completed history, then shows and follows
 pending turns in submission order before accepting input. Catch-up refreshes the
 run list after each batch, including work submitted while attached. A followed
 turn that fails or is cancelled is reported and catch-up continues; connection
 errors stop catch-up rather than showing an idle prompt.
 
-Chat remains turn-by-turn: use `runner run --session SESSION "prompt" --detach`
+Chat remains turn-by-turn: use `zaun run --session SESSION "prompt" --detach`
 to queue additional work from another terminal. It does not continuously monitor
 other clients' submissions while idle at the prompt. If new work arrives before
 your next submission, the daemon serializes it and the watcher displays the queue
@@ -359,7 +359,7 @@ wait separately from thinking time. Indicator timings measure the local watch,
 not historical execution.
 
 Ctrl-C while following a run exits successfully without cancellation and prints
-a normal detach notice and resume command. Use `runner runs cancel RUN_ID` to
+a normal detach notice and resume command. Use `zaun runs cancel RUN_ID` to
 cancel work. Session create/list responses retain `id` and `created_at` and add
 numeric `running_runs` and `queued_runs` fields; creation returns zero counts.
 List counts come from one database snapshot. No schema migration is required.

@@ -198,7 +198,7 @@ impl Capabilities {
         parts.join("; ")
     }
 
-    /// The full description `runner tools inspect` prints, one field per
+    /// The full description `zaun tools inspect` prints, one field per
     /// line.
     pub fn describe(&self) -> String {
         let mut lines = vec![

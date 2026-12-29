@@ -1,10 +1,10 @@
 // Exercise reconnect/cursor behavior through the real CLI against a controlled SSE server.
 use axum::{Json, Router, extract::Query, routing::get};
-use runner::db::Run;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
 };
+use zaun::db::Run;
 
 #[tokio::test]
 async fn watcher_reconnects_from_its_cursor_and_ignores_duplicate_events() {
@@ -92,7 +92,7 @@ async fn watcher_reconnects_from_its_cursor_and_ignores_duplicate_events() {
     });
     let path = dir.path().to_owned();
     let output = tokio::task::spawn_blocking(move || {
-        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_runner"))
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_zaun"))
             .arg("--data-dir")
             .arg(path)
             .args(["runs", "watch", "fixture", "--json"])

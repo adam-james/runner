@@ -4,38 +4,38 @@ Finding, installing and publishing tools, and the bundled ones that need explain
 
 ## Finding a tool
 
-`runner tools search` looks through the config's own tools, then a catalog of
+`zaun tools search` looks through the config's own tools, then a catalog of
 published ones:
 
 ```bash
-runner tools search write files
+zaun tools search write files
 ```
 
 Every word has to start a word in the tool's name, description or hosts;
 without any, it lists every tool. Each result shows what the tool says it does
-and what it may reach, and one from the catalog has the `runner tools add`
+and what it may reach, and one from the catalog has the `zaun tools add`
 command that installs it. A catalog tool the config already has, going by its
 SHA-256, isn't listed twice. It needs neither the daemon nor the network, and
 `--json` prints the results for a program.
 
 The catalog, `tools/catalog.toml`, has this repo's released tools and is built
-into `runner`; `--catalog PATH` searches another file instead. It's only a
+into `zaun`; `--catalog PATH` searches another file instead. It's only a
 hint: `tools add` checks the download against the SHA-256, reads what the tool
 asks for from the file itself, and asks you.
 
 ## Installing a tool from a URL
 
-`runner tools add` downloads a tool someone else built, shows what it asks to
+`zaun tools add` downloads a tool someone else built, shows what it asks to
 be allowed to do, and adds it with what you approve:
 
 ```bash
-runner tools add forecast https://example.com/releases/v1/forecast.wasm
+zaun tools add forecast https://example.com/releases/v1/forecast.wasm
 ```
 
 1. It downloads the component, over HTTPS or plain HTTP to `localhost`. A
    remote server can't redirect it to plain HTTP, even on `localhost`.
-2. It refuses a component this runner can't load, or a request that would stop
-   the daemon from starting, like a `dir` that holds the runner's own data.
+2. It refuses a component zaun can't load, or a request that would stop
+   the daemon from starting, like a `dir` that holds zaun's own data.
 3. It prints a short summary: what the tool says it does (its own words, so
    don't rely on them), the hosts it would reach, the secrets and files it
    wants, and its SHA-256.
@@ -44,12 +44,12 @@ runner tools add forecast https://example.com/releases/v1/forecast.wasm
    about access to a directory. Anything you decline is left out of the config;
    the tool may not fully work without it.
 5. It shows the exact `[tools.<name>]` table and asks before adding it to the
-   config (`--config`, default `runner.toml`), keeping your comments and
-   layout. The component is kept as `~/.runner/components/sha256-<hex>.wasm`
+   config (`--config`, default `zaun.toml`), keeping your comments and
+   layout. The component is kept as `~/.zaun/components/sha256-<hex>.wasm`
    (`--store DIR` to change that). Nothing is saved if you say no.
 
 The tool isn't added to any agent: put it in an agent's `tools` to use it, then
-run `runner config reload`.
+run `zaun config reload`.
 
 The config pins the SHA-256 of the file you approved, so it can't change later
 without the daemon refusing it. That doesn't vouch for the first download: if
@@ -61,8 +61,8 @@ In a script, `--yes` skips the questions. It needs `--sha256`, and leaves out
 secrets and directories unless you name them:
 
 ```bash
-runner tools add forecast https://example.com/releases/v1/forecast.wasm \
-  --sha256 HEX --yes --allow-env EXAMPLE_API_KEY --allow-dir '${HOME}/.runner/example'
+zaun tools add forecast https://example.com/releases/v1/forecast.wasm \
+  --sha256 HEX --yes --allow-env EXAMPLE_API_KEY --allow-dir '${HOME}/.zaun/example'
 ```
 
 ### Publishing one
@@ -76,7 +76,7 @@ allowed_hosts = ["api.example.com"]
 timeout_secs = 30
 max_memory_mb = 128
 fresh_per_call = false
-dir = "${HOME}/.runner/example"   # optional; dir_writable = true to allow changes
+dir = "${HOME}/.zaun/example"   # optional; dir_writable = true to allow changes
 
 [headers.authorization]
 value = "Bearer ${EXAMPLE_API_KEY}"  # must name an env var, never hold a key
@@ -86,11 +86,12 @@ hosts = ["api.example.com"]
 then put it in, which also prints the digest to publish:
 
 ```bash
-runner tools pack forecast.wasm manifest.toml --out dist/forecast.wasm
+zaun tools pack forecast.wasm manifest.toml --out dist/forecast.wasm
 ```
 
-It's stored in a custom section named `runner:manifest`. A component without
-one can still be installed, with no hosts, headers or files.
+It's stored in a custom section named `zaun:manifest`; `runner:manifest`, from
+before zaun was renamed, is still read. A component without one can still be
+installed, with no hosts, headers or files.
 
 To release one of this repo's tools on GitHub, give it a
 `tools/<name>/manifest.toml`, set its version in `Cargo.toml`, and once that's
@@ -115,11 +116,11 @@ done
 If a release fails before it's published, fix it on `main`, then delete the
 tag (`git push origin --delete TAG`), tag again and push.
 
-Once it's published, add it to the catalog `runner tools search` uses, or
+Once it's published, add it to the catalog `zaun tools search` uses, or
 update its entry, and commit that. The entry comes from the released file:
 
 ```bash
-runner tools catalog weather \
+zaun tools catalog weather \
   https://github.com/adam-james/runner/releases/download/weather-v0.1.0/weather.wasm \
   --catalog tools/catalog.toml
 ```
@@ -260,7 +261,7 @@ outside it.
 An agent can keep notes that later sessions read back. Give it a directory of
 its own, a `read_file` and an `edit_file` tool for it, and a system prompt that
 says what to save and when to read it. The `job_search` agent in
-`runner.full.example.toml` does this to remember your preferences and which jobs
+`zaun.full.example.toml` does this to remember your preferences and which jobs
 you've applied to or rejected.
 
 It has no `write_file`, so it can't replace a whole file in one call. It
@@ -274,16 +275,16 @@ wary of giving memory to an agent that runs unattended.
 
 ## AI news
 
-The `ai_news` agent in `runner.full.example.toml` writes a summary of the day's AI
+The `ai_news` agent in `zaun.full.example.toml` writes a summary of the day's AI
 news, on developer tools and on business and policy, with a link for every
 story:
 
 ```bash
-runner run --agent ai_news "Today's AI news"
+zaun run --agent ai_news "Today's AI news"
 ```
 
 It searches the web and Hacker News, replies with the summary, and saves it as
-`~/.runner/ai-news/YYYY-MM-DD.md`. It reads recent summaries first, so it
+`~/.zaun/ai-news/YYYY-MM-DD.md`. It reads recent summaries first, so it
 doesn't repeat stories; asking again the same day updates that day's file. It
 works from search snippets and titles, not whole articles, so follow the links
 for anything that matters. To change the topics, edit its `system_prompt`.

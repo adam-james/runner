@@ -909,7 +909,7 @@ mod tests {
                 notification(1, "a", true),
             ])),
             vec![Action::Post(vec![(
-                "runner: run (agent default): completed".into(),
+                "zaun: run (agent default): completed".into(),
                 "took 1.200s, no alerts".into()
             )])]
         );
@@ -1068,7 +1068,7 @@ mod tests {
                     call: "⚙ search()".into(),
                     outcome: Outcome::Failed("boom".into()),
                 },
-                Block::Warning(r#"  ⚠ runner blocked 2 actions: request to "evil.example""#.into()),
+                Block::Warning(r#"  ⚠ zaun blocked 2 actions: request to "evil.example""#.into()),
                 Block::Text("done".into()),
             ]
         );

@@ -21,7 +21,7 @@ actual=$(sed -nE 's/^version = "(.*)"$/\1/p' "tools/$tool/Cargo.toml" | head -n 
 target=${CARGO_TARGET_DIR:-target}
 cargo build --locked --release --target wasm32-wasip2 -p "$tool"
 mkdir -p dist
-packed=$(cargo run --locked --quiet -p runner -- tools pack \
+packed=$(cargo run --locked --quiet -p zaun -- tools pack \
     "$target/wasm32-wasip2/release/${tool//-/_}.wasm" "$manifest" --out "dist/$tool.wasm")
 digest=${packed%% *}
 digest=${digest#sha256:}
@@ -30,7 +30,7 @@ digest=${digest#sha256:}
 repo=${GITHUB_REPOSITORY:-adam-james/runner}
 cat > dist/notes.md <<NOTES
 \`\`\`bash
-runner tools add $tool \\
+zaun tools add $tool \\
   https://github.com/$repo/releases/download/$tag/$tool.wasm \\
   --sha256 $digest
 \`\`\`

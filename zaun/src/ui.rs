@@ -1,4 +1,4 @@
-//! Everything `runner chat` and `runner run` print, apart from the model's own text.
+//! Everything `zaun chat` and `zaun run` print, apart from the model's own text.
 //!
 //! Styling (ANSI colors, and the indicators that redraw a line in place)
 //! only happens when the output is a terminal, so piped output stays plain.
@@ -245,7 +245,7 @@ pub fn banner(agent: &host::AgentInfo, session: &str) {
     let tty = io::stdout().is_terminal();
     println!(
         "{}{}",
-        style(tty, BOLD, "runner"),
+        style(tty, BOLD, "zaun"),
         style(
             tty,
             DIM,
@@ -337,7 +337,7 @@ pub fn goodbye(session: &str) {
         style(
             tty,
             DIM,
-            &format!("resume with: runner chat --session {session}")
+            &format!("resume with: zaun chat --session {session}")
         )
     );
 }
@@ -346,8 +346,8 @@ pub fn goodbye(session: &str) {
 pub fn goodbye_tui(session: Option<&str>) {
     let tty = io::stdout().is_terminal();
     let line = match session {
-        Some(session) => format!("runs keep going · reopen with: runner tui --session {session}"),
-        None => "runs keep going · reopen with: runner tui".to_string(),
+        Some(session) => format!("runs keep going · reopen with: zaun tui --session {session}"),
+        None => "runs keep going · reopen with: zaun tui".to_string(),
     };
     println!("{}", style(tty, DIM, &line));
 }
@@ -391,7 +391,7 @@ pub fn detached(run: &crate::db::Run) {
             tty,
             DIM,
             &format!(
-                "detached; run {} continues. Resume with: runner chat --session {}",
+                "detached; run {} continues. Resume with: zaun chat --session {}",
                 run.id, run.session_id
             )
         )
@@ -431,7 +431,7 @@ pub(crate) fn denials_line(data: &Value) -> Option<String> {
         .filter_map(Value::as_str)
         .collect();
     Some(format!(
-        "  ⚠ runner blocked {count} {}: {}",
+        "  ⚠ zaun blocked {count} {}: {}",
         if count == 1 { "action" } else { "actions" },
         what.join(", ")
     ))

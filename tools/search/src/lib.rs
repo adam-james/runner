@@ -60,7 +60,7 @@ async fn run(input_json: String) -> anyhow::Result<String> {
     let (query, body) = request_body(&input)?;
 
     // No credentials here -- the host adds `authorization` to this request on
-    // its way out, per this tool's `headers` in the runner config.
+    // its way out, per this tool's `headers` in the zaun config.
     let results = post_json("https://api.tavily.com/search", &body).await?;
 
     Ok(format_results(query, &results))

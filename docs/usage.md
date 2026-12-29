@@ -1,10 +1,10 @@
-# Using runner
+# Using zaun
 
 Running the daemon, the CLI and TUI, sessions, schedules and notifications.
 
 ## Local service and CLI
 
-Runner runs as a persistent local daemon. The daemon owns execution;
+Zaun runs as a persistent local daemon. The daemon owns execution;
 closing a client leaves its runs going. CLI and future desktop clients use the
 same authenticated local API. The host emits structured events; the CLI owns
 terminal input and rendering.
@@ -12,8 +12,8 @@ terminal input and rendering.
 [Build the components](configuration.md#build-and-run), then install the CLI:
 
 ```bash
-cargo install --path runner
-runner serve --config runner.toml
+cargo install --path zaun
+zaun serve --config zaun.toml
 ```
 
 Keep `serve` running in a separate terminal (or under your system's service
@@ -21,20 +21,20 @@ manager). Configuration paths are relative to the daemon's working directory.
 The daemon requires an `[agents.default]` table listing the tools runs may use. Provider credentials come from the daemon's environment; clients do not need them.
 
 ```bash
-runner chat                         # new conversation
-runner chat --session research       # create or resume a named conversation
-runner run "Summarize today's news" --detach
-runner runs list
-runner runs inspect RUN_ID
-runner runs watch RUN_ID
-runner runs watch RUN_ID --after EVENT_ID --json
-runner runs cancel RUN_ID
-runner sessions list
-runner sessions create trip
-runner run --session trip "Plan a weekend in Seattle"
-runner agents list
-runner tools inspect web_search
-runner run --agent researcher "What changed in the latest Rust release?"
+zaun chat                         # new conversation
+zaun chat --session research       # create or resume a named conversation
+zaun run "Summarize today's news" --detach
+zaun runs list
+zaun runs inspect RUN_ID
+zaun runs watch RUN_ID
+zaun runs watch RUN_ID --after EVENT_ID --json
+zaun runs cancel RUN_ID
+zaun sessions list
+zaun sessions create trip
+zaun run --session trip "Plan a weekend in Seattle"
+zaun agents list
+zaun tools inspect web_search
+zaun run --agent researcher "What changed in the latest Rust release?"
 ```
 
 `run` and `runs watch` print the run's agent and session ID on stderr, followed
@@ -53,7 +53,7 @@ earlier history aren't replayed, since they weren't saved to the conversation;
 failures encountered while following pending work are displayed before continuing.
 Ctrl-C while following exits chat normally and prints a resume command.
 
-`runner tui` is a full-screen client for the same daemon. The left side lists
+`zaun tui` is a full-screen client for the same daemon. The left side lists
 sessions, most recently active first, by their first prompt: ▶ running,
 ⏸ queued, ✓ or ✗ for how the latest run ended. Below that are the open
 session's runs. The right side shows the session's conversation, streaming as
@@ -89,12 +89,12 @@ Enter to send. The TUI leaves mouse selection to the terminal; use ↑/↓ or
 PgUp/PgDn to scroll the conversation.
 
 Queue additional turns while detached with
-`runner run --session SESSION "next prompt" --detach`. A watcher shows
-"Queued — waiting to run" until execution starts. `runner sessions list` includes
+`zaun run --session SESSION "next prompt" --detach`. A watcher shows
+"Queued — waiting to run" until execution starts. `zaun sessions list` includes
 `running_runs` and `queued_runs` counts for each session.
 `--session` on `run` requires an existing session. `--agent` on `run` and `chat`
 picks a named agent definition from the config's `[agents.<name>]` tables (see
-`runner.toml`); without it, existing sessions use their locked agent and new sessions use `default`.
+`zaun.toml`); without it, existing sessions use their locked agent and new sessions use `default`.
 
 The daemon runs up to four tasks concurrently (`serve --concurrency N`), while
 serializing turns within a session. Runs have a ten-minute deadline by default;
@@ -102,15 +102,15 @@ set `run --deadline-secs N` or `chat --deadline-secs N` (1–86400 seconds). The
 deadline starts when execution starts, excluding queue time. Text, usage, tool
 activity, and status events are saved and replayable.
 
-Service state lives in `~/.runner/service` by default. Override it with
-`--data-dir PATH` on any command or `RUNNER_DATA_DIR`. The directory is private
+Service state lives in `~/.zaun/service` by default. Override it with
+`--data-dir PATH` on any command or `ZAUN_DATA_DIR`. The directory is private
 on macOS/Linux and contains SQLite state, a daemon lock, and a private connection
 file with a generated local API token. Only one daemon can use a data directory.
 The service registers sessions in SQLite when they are created, and keeps each
 session's conversation history there too.
 
 Queued work survives daemon restarts. Work that was running becomes
-`interrupted`; Runner never automatically retries it, because a tool may already
+`interrupted`; Zaun never automatically retries it, because a tool may already
 have changed external state. A turn is saved to its session's conversation only
 together with its run's completion, so an interrupted, failed, or cancelled run
 leaves the conversation as it was. Local background work requires the machine to
@@ -125,13 +125,13 @@ Each session's conversation is saved in the daemon's SQLite database after
 every completed turn, and can be picked up later:
 
 ```bash
-runner chat                          # new session
-runner sessions list                 # list saved sessions
-runner chat --session trip           # create or resume a named session
+zaun chat                          # new session
+zaun sessions list                 # list saved sessions
+zaun chat --session trip           # create or resume a named session
 ```
 
 Sessions lock to an agent at creation, before any runs are submitted.
-`runner sessions create NAME --agent AGENT` chooses that agent (default: `default`).
+`zaun sessions create NAME --agent AGENT` chooses that agent (default: `default`).
 The session creation API requires an `agent` field. Later turns cannot change agents: an explicit mismatch returns
 an error with a hint to create a new session. Omitting `--agent` resumes the
 session's agent. TUI Ctrl-A starts a fresh session with the selected agent.
@@ -164,14 +164,14 @@ A schedule runs a prompt once at a local time, or on a cron schedule, each
 time in a fresh session, with nobody watching:
 
 ```bash
-runner schedules add --agent researcher --at 2026-10-29T07:00 --tz Europe/Warsaw "Morning brief"
-runner schedules add --agent researcher --cron "0 7 * * MON-FRI" --tz Europe/Warsaw "Morning brief"
-runner schedules add --in 2s "Say hello"   # or 5m, 1h30m: handy for testing
-runner schedules list
-runner schedules show ID      # the schedule and its history: what was done to it and what it ran
-runner schedules pause ID
-runner schedules resume ID
-runner schedules rm ID
+zaun schedules add --agent researcher --at 2026-10-29T07:00 --tz Europe/Warsaw "Morning brief"
+zaun schedules add --agent researcher --cron "0 7 * * MON-FRI" --tz Europe/Warsaw "Morning brief"
+zaun schedules add --in 2s "Say hello"   # or 5m, 1h30m: handy for testing
+zaun schedules list
+zaun schedules show ID      # the schedule and its history: what was done to it and what it ran
+zaun schedules pause ID
+zaun schedules resume ID
+zaun schedules rm ID
 ```
 
 `--tz` is an IANA time zone and defaults to this system's. A one-off time
@@ -187,20 +187,20 @@ passes of a repeat. A recurring schedule never makes up for lost time: an
 occurrence more than a minute late, e.g. because the daemon was stopped or the
 machine slept, is skipped, and so is one whose previous run hasn't finished.
 Skips are recorded in `schedules show`. Time zone rules are built into
-runner, so a change to a zone's rules needs a new build.
+zaun, so a change to a zone's rules needs a new build.
 
 A schedule is pinned to the [agent version](security.md#audit-log) it was approved for. If
-`runner.toml` or a component changes it, the schedule pauses instead of running, so an edit made for chat can't
+`zaun.toml` or a component changes it, the schedule pauses instead of running, so an edit made for chat can't
 quietly widen what an unattended run can do. The check happens when the
 daemon starts or [reloads its config](configuration.md#reloading-the-config), when the schedule
 falls due, and again just before its run starts, so a run queued before a
 restart or reload can't start under the new config.
-`list` and `show` name the changed agents. `runner agents list` shows each
-agent's current version, and `runner agents version ID` shows what any version
+`list` and `show` name the changed agents. `zaun agents list` shows each
+agent's current version, and `zaun agents version ID` shows what any version
 allows, old or current, so you can compare the two before approving:
 
 ```bash
-runner schedules approve ID   # pin it to the current versions and make it active
+zaun schedules approve ID   # pin it to the current versions and make it active
 ```
 
 A run that was refused because its agent changed doesn't use up the
@@ -210,12 +210,12 @@ schedule's time: once approved, it runs.
 
 When a run ends, the daemon keeps a notification for you until you've read
 it, so none are lost while no client is connected. Every top-level run counts:
-scheduled, detached or in a chat. Runner assumes nobody was watching, and a
+scheduled, detached or in a chat. Zaun assumes nobody was watching, and a
 chat shows only [what a tool was denied](security.md#audit-log), not a run's other alerts:
 
 ```bash
-runner notifications list         # unread ones, newest first; --all for read ones too
-runner notifications read 12      # or --all
+zaun notifications list         # unread ones, newest first; --all for read ones too
+zaun notifications read 12      # or --all
 ```
 
 ```
@@ -227,11 +227,11 @@ Which runs notify is a level: `all`, `problems` (the default: a run that
 didn't complete, because it failed, was interrupted or was cancelled, or
 that raised an alert) or `never`. So a clean chat turn stays quiet, and one with a
 denied request doesn't. A schedule sets the level for its runs with `--notify`, changed with
-`runner schedules notify ID LEVEL`, and a single run can set its own with
-`runner run --notify LEVEL`, e.g. `all` for a long detached job:
+`zaun schedules notify ID LEVEL`, and a single run can set its own with
+`zaun run --notify LEVEL`, e.g. `all` for a long detached job:
 
 ```bash
-runner run --detach --notify all "Summarize this week's issues"
+zaun run --detach --notify all "Summarize this week's issues"
 ```
 
 The host writes every notification itself, from the run's status, duration
@@ -246,7 +246,7 @@ Upgrade the CLI and daemon together. Older clients send a retired query
 parameter when listing notifications. The database upgrade to version 13
 preserves notifications and read status. Older daemons cannot open it.
 
-`runner tui` shows how many are unread in its status bar, says when a new one
+`zaun tui` shows how many are unread in its status bar, says when a new one
 arrives, and lists the newest 100 with Ctrl-G. It also posts each new one
 through its terminal (OSC 9), so in Ghostty, iTerm2, kitty or WezTerm,
 clicking it goes to that window and tab. Other terminals ignore it. Enter on

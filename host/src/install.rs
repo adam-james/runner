@@ -16,7 +16,11 @@ use crate::{ComponentConfig, HeaderConfig, SandboxHooks};
 const TOOL_EXPORT: &str = "local:agent/tool-api@";
 
 /// The custom section of the outer component that holds the manifest.
-const SECTION: &str = "runner:manifest";
+const SECTION: &str = "zaun:manifest";
+
+/// The section's name when zaun was called runner. Tools released then still
+/// use it, and a published file never changes, so it's read but not written.
+const OLD_SECTION: &str = "runner:manifest";
 
 /// The largest manifest accepted.
 const MAX_MANIFEST: usize = 64 * 1024;
@@ -173,7 +177,7 @@ pub async fn inspect(name: &str, path: &Path, bytes: Vec<u8>, data_dir: &Path) -
                 let resolved = Path::new(resolved);
                 if overlaps(resolved, data_dir) {
                     bail!(
-                        "it asks for the directory {}, which would give it the runner's data \
+                        "it asks for the directory {}, which would give it zaun's data \
                          directory {}; the daemon wouldn't start",
                         printable(&resolved.to_string_lossy()),
                         data_dir.display()
@@ -251,7 +255,9 @@ fn manifest(bytes: &[u8]) -> Result<Option<String>> {
         match payload.map_err(|e| Error::msg(format!("parsing component: {e}")))? {
             Payload::Version { .. } => depth += 1,
             Payload::End(_) => depth -= 1,
-            Payload::CustomSection(section) if depth == 1 && section.name() == SECTION => {
+            Payload::CustomSection(section)
+                if depth == 1 && [SECTION, OLD_SECTION].contains(&section.name()) =>
+            {
                 if found.is_some() {
                     bail!("the component has more than one manifest");
                 }
@@ -418,7 +424,7 @@ fn resolve(path: &Path) -> PathBuf {
 
 /// Compiles and links the component as the daemon and a session would.
 fn check_loads(bytes: &[u8], config: &ComponentConfig) -> Result<()> {
-    let refuse = |e: Error| Error::msg(printable(&format!("this runner can't load it: {e:#}")));
+    let refuse = |e: Error| Error::msg(printable(&format!("zaun can't load it: {e:#}")));
     let engine = crate::new_engine()?;
     let component = wasmtime::component::Component::new(&engine, bytes).map_err(refuse)?;
     let mut linker = wasmtime::component::Linker::new(&engine);
@@ -462,7 +468,7 @@ fn check_tool(bytes: &[u8]) -> Result<()> {
         }
     }
     if !tool {
-        bail!("it isn't a runner tool: it doesn't export {TOOL_EXPORT}*");
+        bail!("it isn't a zaun tool: it doesn't export {TOOL_EXPORT}*");
     }
     Ok(())
 }
@@ -596,37 +602,45 @@ mod tests {
     #[test]
     fn directories_overlap_even_before_they_exist() {
         let root = std::env::temp_dir();
-        let data = root.join("runner-no-such-dir/service");
+        let data = root.join("zaun-no-such-dir/service");
         assert!(overlaps(&root, &data));
         assert!(overlaps(&data.join("x"), &data));
         assert!(overlaps(&data, &data));
-        assert!(!overlaps(&root.join("runner-no-such-dir/other"), &data));
+        assert!(!overlaps(&root.join("zaun-no-such-dir/other"), &data));
     }
 
     #[test]
     fn the_manifest_is_read_from_the_outer_component_only() {
         let nested =
-            wat::parse_str(r#"(component (core module (@custom "runner:manifest" "dir = '/'")))"#)
+            wat::parse_str(r#"(component (core module (@custom "zaun:manifest" "dir = '/'")))"#)
                 .unwrap();
         assert_eq!(manifest(&nested).unwrap(), None);
-        let outer = wat::parse_str(r#"(component (@custom "runner:manifest" "x"))"#).unwrap();
+        let outer = wat::parse_str(r#"(component (@custom "zaun:manifest" "x"))"#).unwrap();
         assert_eq!(manifest(&outer).unwrap().as_deref(), Some("x"));
         let two = wat::parse_str(
-            r#"(component (@custom "runner:manifest" "x") (@custom "runner:manifest" "y"))"#,
+            r#"(component (@custom "zaun:manifest" "x") (@custom "zaun:manifest" "y"))"#,
         )
         .unwrap();
         assert!(error(manifest(&two)).contains("more than one"));
+        // Under the old name too, but not one of each.
+        let old = wat::parse_str(r#"(component (@custom "runner:manifest" "x"))"#).unwrap();
+        assert_eq!(manifest(&old).unwrap().as_deref(), Some("x"));
+        let both = wat::parse_str(
+            r#"(component (@custom "runner:manifest" "x") (@custom "zaun:manifest" "y"))"#,
+        )
+        .unwrap();
+        assert!(error(manifest(&both)).contains("more than one"));
     }
 
     #[tokio::test]
-    async fn components_the_runner_cannot_load_are_refused() {
+    async fn components_the_zaun_cannot_load_are_refused() {
         let inspect = |bytes| inspect("t", Path::new("/t.wasm"), bytes, Path::new("/no/data"));
         let not_a_tool = wat::parse_str("(component)").unwrap();
-        assert!(error(inspect(not_a_tool).await).contains("isn't a runner tool"));
+        assert!(error(inspect(not_a_tool).await).contains("isn't a zaun tool"));
         // The right name, with nothing behind it or at another version.
         for version in ["0.1.0", "0.9.0"] {
             let error = error(inspect(hollow_tool(version)).await);
-            assert!(error.contains("this runner can't load it"), "{error}");
+            assert!(error.contains("zaun can't load it"), "{error}");
         }
     }
 }

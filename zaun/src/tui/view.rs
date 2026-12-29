@@ -635,7 +635,7 @@ mod tests {
             "Conversation · session trip",
             "> Weather in Seattle?",
             r#"⚙ get_weather(city: "Seattle") ✓ 0.4s · 100 B"#,
-            r#"⚠ runner blocked 1 action: request to "evil.example""#,
+            r#"⚠ zaun blocked 1 action: request to "evil.example""#,
             "Rainy, 12°C.",
             "failed: API error 401 · not saved to the conversation",
             "Working… 1m 15s",

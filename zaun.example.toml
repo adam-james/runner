@@ -1,9 +1,9 @@
 # The base config: one plain agent and what it needs to run. `./build.sh`
-# copies this to runner.toml, which is yours to change. For worked examples of
-# tools and agents, see runner.full.example.toml.
+# copies this to zaun.toml, which is yours to change. For worked examples of
+# tools and agents, see zaun.full.example.toml.
 #
 # The daemon needs ANTHROPIC_API_KEY set when it starts. To use another
-# provider instead, copy its table from runner.full.example.toml and name it in
+# provider instead, copy its table from zaun.full.example.toml and name it in
 # [agents.default].
 [providers.anthropic]
 path = "target/wasm32-wasip2/release/anthropic.wasm"
@@ -14,7 +14,7 @@ headers = { x-api-key = { value = "${ANTHROPIC_API_KEY}", hosts = [
 ] } }
 
 # The agent runs use unless they name another. It has no tools: find some with
-# `runner tools search`, and add more agents with `runner agents add`.
-# Try: runner chat
+# `zaun tools search`, and add more agents with `zaun agents add`.
+# Try: zaun chat
 [agents.default]
 provider = "anthropic"
