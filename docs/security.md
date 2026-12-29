@@ -13,6 +13,11 @@ The component can't read them, can't send them anywhere else, and can't
 reach hosts outside its `allowed_hosts` at all. A component that's
 compromised, or tricked by a prompt injection, has no key to leak.
 
+A provider or tool with a [`base_url`](configuration.md#sending-requests-through-a-gateway)
+has its requests sent there instead. The component still names its allowed
+host, and that's what the allow-list checks; the audit log records both, the
+second as `sent_to`.
+
 To see what a component can do before relying on it:
 
 ```bash
@@ -161,7 +166,7 @@ no `turn.finished` because the daemon stopped mid-run.
 
 `turn.started` also names the run's agent version: a snapshot of what the
 agent was allowed when the run started, kept after `zaun.toml` changes. It
-holds the provider and model, each tool's allowed hosts, header names and the
+holds the provider and model, each tool's allowed hosts, any `base_url`, header names and the
 hosts they go to (never values), directory, limits and component digest, plus
 limits and a hash of the system prompt. Its id is the
 snapshot's SHA-256, so any change to the config or a component's bytes makes a
