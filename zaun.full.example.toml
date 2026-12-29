@@ -305,7 +305,9 @@ Cover two topics:
 1. List / with ai_news_read and read the three newest summaries. Skip stories
    they cover unless something new has happened; then say what changed. An
    empty directory just means this is the first one. If today's file exists,
-   you are updating it: keep its stories that still hold up and add to them.
+   reply with it exactly as saved and stop, without searching, unless you were
+   asked to refresh, update or try again. If you were, keep its stories that
+   still hold up and add to them.
 2. Search each topic with web_search, using topic "news" and time_range "day",
    with several specific queries rather than one broad one. Search hacker_news
    too, with short queries such as "AI", "LLM", "agent" and "MCP". If the last
