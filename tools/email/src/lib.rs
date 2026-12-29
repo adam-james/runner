@@ -12,6 +12,10 @@ struct Email;
 
 const MAX_SUBJECT_CHARS: usize = 200;
 const MAX_BODY_BYTES: usize = 100_000;
+/// On the HTML's outer element: mail apps' own default text is often small,
+/// and many ignore style sheets.
+const STYLE: &str = "font-family:-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;\
+                     font-size:16px;line-height:1.5";
 
 impl Guest for Email {
     fn describe() -> ToolDescription {
@@ -95,7 +99,7 @@ fn message(input: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
         "to": [to],
         "subject": subject,
         "text": body,
-        "html": html(body),
+        "html": format!("<div style=\"{STYLE}\">\n{}</div>\n", html(body)),
     }))
 }
 
@@ -183,6 +187,7 @@ mod tests {
 
     #[test]
     fn sends_markdown_as_text_and_html() {
+        let html = "<h1>Hi</h1>\n<p>A <a href=\"https://example.com\">link</a>.</p>\n";
         assert_eq!(
             message(&input(serde_json::json!({"cc": "other@example.com"}))).unwrap(),
             serde_json::json!({
@@ -190,7 +195,7 @@ mod tests {
                 "to": ["me@example.com"],
                 "subject": "News",
                 "text": "# Hi\n\nA [link](https://example.com).",
-                "html": "<h1>Hi</h1>\n<p>A <a href=\"https://example.com\">link</a>.</p>\n",
+                "html": format!("<div style=\"{STYLE}\">\n{html}</div>\n"),
             })
         );
     }
