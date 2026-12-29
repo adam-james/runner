@@ -44,6 +44,11 @@ pub struct Capabilities {
     /// `wasi:http/outgoing-handler@0.2.6`, sorted.
     pub imports: Vec<String>,
     pub allowed_hosts: Vec<String>,
+    /// Where requests to its allowed host are sent instead, if anywhere.
+    /// Left out when unset, so agent versions from before it existed stay
+    /// the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
     pub headers: Vec<HeaderGrant>,
     pub dir: Option<String>,
     pub dir_writable: bool,
@@ -85,6 +90,7 @@ impl Capabilities {
             path: config.path.clone(),
             imports,
             allowed_hosts: config.allowed_hosts.clone(),
+            base_url: config.base_url.clone(),
             headers: config
                 .headers
                 .iter()
@@ -114,10 +120,21 @@ impl Capabilities {
         !self.allowed_hosts.is_empty() && self.imports_interface("wasi:http")
     }
 
+    /// Its allowed hosts, and where requests to them go if that's elsewhere.
+    pub fn destinations(&self) -> Vec<String> {
+        self.allowed_hosts
+            .iter()
+            .map(|host| match &self.base_url {
+                Some(url) => format!("{host} (sent to {url})"),
+                None => host.clone(),
+            })
+            .collect()
+    }
+
     /// The hosts it can reach, in plain words.
     pub fn network(&self) -> String {
         if self.has_network() {
-            format!("can reach {}", self.allowed_hosts.join(", "))
+            format!("can reach {}", self.destinations().join(", "))
         } else if !self.allowed_hosts.is_empty() {
             "no network access (hosts are allowed, but it doesn't import wasi:http)".into()
         } else {
@@ -211,7 +228,7 @@ impl Capabilities {
                 if self.allowed_hosts.is_empty() {
                     "none".to_string()
                 } else {
-                    self.allowed_hosts.join(", ")
+                    self.destinations().join(", ")
                 }
             ),
         ];
@@ -262,6 +279,7 @@ mod tests {
                 "wasi:io/streams@0.2.6".into(),
             ],
             allowed_hosts: vec!["api.tavily.com".into()],
+            base_url: None,
             headers: vec![HeaderGrant {
                 name: "authorization".into(),
                 hosts: vec!["api.tavily.com".into()],
@@ -280,6 +298,25 @@ mod tests {
         assert_eq!(
             search().summary(),
             "can reach api.tavily.com; gets an authorization header there; no filesystem access"
+        );
+    }
+
+    #[test]
+    fn base_url_is_shown_and_only_serialized_when_set() {
+        let mut caps = search();
+        // Otherwise every agent version would change, pausing schedules.
+        let json = serde_json::to_value(&caps).unwrap();
+        assert!(json.get("base_url").is_none(), "{json}");
+        assert_eq!(serde_json::from_value::<Capabilities>(json).unwrap(), caps);
+
+        caps.headers.clear();
+        caps.base_url = Some("http://gateway.internal/tavily".into());
+        let json = serde_json::to_value(&caps).unwrap();
+        assert_eq!(json["base_url"], "http://gateway.internal/tavily");
+        assert_eq!(
+            caps.summary(),
+            "can reach api.tavily.com (sent to http://gateway.internal/tavily); \
+             no filesystem access"
         );
     }
 

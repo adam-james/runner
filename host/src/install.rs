@@ -306,6 +306,8 @@ fn parse(text: &str) -> Result<(ComponentConfig, toml::Table)> {
         path: String::new(),
         sha256: None,
         allowed_hosts: manifest.allowed_hosts,
+        // Where requests really go is for the user's config to say.
+        base_url: None,
         headers: manifest.headers,
         dir: manifest.dir,
         dir_writable: manifest.dir_writable,

@@ -47,7 +47,7 @@ pub async fn agent(text: &str, agent: &str) -> Result<String> {
     let hosts: BTreeSet<_> = all
         .iter()
         .filter(|caps| caps.has_network())
-        .flat_map(|caps| &caps.allowed_hosts)
+        .flat_map(|caps| caps.destinations())
         .collect();
     let headers: BTreeSet<_> = all
         .iter()
@@ -69,7 +69,7 @@ pub async fn agent(text: &str, agent: &str) -> Result<String> {
     };
     out += &format!(
         "\nIn all:\n  Network: {}\n  Headers: {}\n  Files:   {}\n",
-        list(hosts.into_iter().cloned().collect()),
+        list(hosts.into_iter().collect()),
         list(headers.into_iter().collect()),
         list(files.into_iter().collect()),
     );

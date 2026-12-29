@@ -180,6 +180,36 @@ provider's, plus `TAVILY_API_KEY` if the search tool is configured. The host onl
 the env vars the config's `headers` reference, and fails at startup with
 `environment variable ... is not set` if one is missing.
 
+## Sending requests through a gateway
+
+Set `base_url` on a provider or tool to send its requests somewhere other than
+its allowed host, such as a gateway that adds the API key itself:
+
+```toml
+[providers.anthropic]
+path = "target/wasm32-wasip2/release/anthropic.wasm"
+model = "claude-sonnet-5"
+allowed_hosts = ["api.anthropic.com"]
+base_url = "http://gateway.internal/anthropic"
+```
+
+The component still asks for `https://api.anthropic.com/v1/messages`; the host
+sends that request to `http://gateway.internal/anthropic/v1/messages`. No key
+is needed here, so there's no `headers` entry.
+
+- **`allowed_hosts` stays the API's own host**, and must name exactly one.
+  Don't add the gateway's: a component could then reach everything on it, not
+  just what's under `base_url`.
+- **Requests can't leave `base_url`'s path.** One whose path has a `.` or `..`
+  segment, encoded or not, is denied.
+- **Headers must name the gateway.** If it needs a credential, use an `https`
+  `base_url` and put its host in the header's `hosts`. Headers for the
+  original host are refused at startup rather than sent to the gateway.
+- **Plain `http` isn't encrypted**, prompts and replies included. Use it only
+  for a gateway on the same machine or a network you trust.
+- **It's part of the agent's version**, so changing it pauses schedules pinned
+  to that agent until you approve them.
+
 ## Switching provider or adding tools
 
 Edit the TOML, no recompiling needed — the same tool binaries work against any

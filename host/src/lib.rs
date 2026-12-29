@@ -235,6 +235,10 @@ struct ComponentConfig {
     sha256: Option<String>,
     #[serde(default)]
     allowed_hosts: Vec<String>,
+    /// Where the host sends this component's requests instead of to its one
+    /// allowed host, e.g. a gateway that holds the API key. The component
+    /// isn't told, and can only reach paths under this URL's.
+    base_url: Option<String>,
     /// Headers the host adds to this component's outbound HTTPS requests,
     /// e.g. credentials. Values may reference env vars as `${NAME}`, which
     /// are resolved by the host -- the component itself never sees them.
@@ -339,6 +343,94 @@ fn cap_tool_output(mut output: String) -> String {
     output
 }
 
+/// A component's parsed `base_url`.
+struct BaseUrl {
+    scheme: http::uri::Scheme,
+    authority: http::uri::Authority,
+    /// Without a trailing slash, so a request's path can follow it.
+    path: String,
+}
+
+impl BaseUrl {
+    fn parse(url: &str) -> Result<Self> {
+        let invalid = |why: &str| Error::msg(format!("base_url '{url}' {why}"));
+        let uri: http::Uri = url
+            .parse()
+            .map_err(|e| invalid(&format!("isn't a URL: {e}")))?;
+        let parts = uri.into_parts();
+        let (Some(scheme), Some(authority)) = (parts.scheme, parts.authority) else {
+            return Err(invalid("must start with http:// or https:// and a host"));
+        };
+        // It's shown to clients and kept in agent versions, so don't let it
+        // hold a password. The message leaves it out for the same reason.
+        if authority.as_str().contains('@') {
+            bail!("base_url must not contain a username or password");
+        }
+        if scheme != http::uri::Scheme::HTTP && scheme != http::uri::Scheme::HTTPS {
+            return Err(invalid("must be http or https"));
+        }
+        if url.contains(['?', '#']) {
+            return Err(invalid("must not have a query or fragment"));
+        }
+        let path = parts.path_and_query.map_or(String::new(), |path| {
+            path.path().trim_end_matches('/').to_string()
+        });
+        if has_dot_segment(&path) {
+            return Err(invalid("must not have '.' or '..' in its path"));
+        }
+        Ok(Self {
+            scheme,
+            authority,
+            path,
+        })
+    }
+
+    fn host(&self) -> String {
+        self.authority.host().to_lowercase()
+    }
+
+    /// Points `request` at the same path and query under this URL. Fails if
+    /// its path could lead back out from under it.
+    fn redirect<B>(&self, request: &mut http::Request<B>) -> Result<()> {
+        let uri = request.uri();
+        if has_dot_segment(uri.path()) {
+            bail!("the path has a '.' or '..' segment");
+        }
+        let target = uri.path_and_query().map_or("/", |path| path.as_str());
+        // A path can be empty before its query, as in `https://host?q`.
+        let slash = if target.starts_with('/') { "" } else { "/" };
+        let uri = http::Uri::builder()
+            .scheme(self.scheme.clone())
+            .authority(self.authority.clone())
+            .path_and_query(format!("{}{slash}{target}", self.path))
+            .build()?;
+        let host = http::HeaderValue::from_str(self.authority.as_str())?;
+        *request.uri_mut() = uri;
+        request.headers_mut().insert(http::header::HOST, host);
+        Ok(())
+    }
+}
+
+/// Whether a server could read `path` as having a `.` or `..` segment,
+/// counting backslashes as slashes and undoing percent-encoding, however
+/// many times it was applied.
+fn has_dot_segment(path: &str) -> bool {
+    let mut path = path.to_ascii_lowercase();
+    loop {
+        let decoded = path
+            .replace("%2e", ".")
+            .replace("%2f", "/")
+            .replace("%5c", "\\")
+            .replace("%25", "%");
+        if decoded == path {
+            break;
+        }
+        path = decoded;
+    }
+    path.split(['/', '\\'])
+        .any(|segment| segment == "." || segment == "..")
+}
+
 struct InjectedHeader {
     name: http::HeaderName,
     value: http::HeaderValue,
@@ -351,6 +443,7 @@ struct InjectedHeader {
 struct SandboxHooks {
     component: String,
     allowed_hosts: HashSet<String>,
+    base_url: Option<BaseUrl>,
     headers: Vec<InjectedHeader>,
     audit: SandboxAudit,
 }
@@ -389,6 +482,20 @@ impl SandboxHooks {
             .map(|h| h.to_lowercase())
             .collect();
 
+        let base_url = config
+            .base_url
+            .as_deref()
+            .map(BaseUrl::parse)
+            .transpose()
+            .map_err(|e| Error::msg(format!("{}: {e}", config.path)))?;
+        // With more, requests to different hosts would end up at one.
+        if base_url.is_some() && allowed_hosts.len() != 1 {
+            return Err(Error::msg(format!(
+                "{}: base_url needs exactly one host in allowed_hosts",
+                config.path
+            )));
+        }
+
         let mut headers = Vec::new();
         for (name, header) in &config.headers {
             let context = |e: &dyn std::fmt::Display| {
@@ -399,7 +506,18 @@ impl SandboxHooks {
             if hosts.is_empty() {
                 return Err(context(&"`hosts` is empty"));
             }
-            if let Some(host) = hosts.iter().find(|h| !allowed_hosts.contains(*h)) {
+            if let Some(base) = &base_url {
+                // Requests go to `base_url`, so a header has to name its host:
+                // setting `base_url` never redirects a credential by itself.
+                if let Some(host) = hosts.iter().find(|h| **h != base.host()) {
+                    return Err(context(&format!(
+                        "host '{host}' is not base_url's host, where requests are sent"
+                    )));
+                }
+                if base.scheme != http::uri::Scheme::HTTPS {
+                    return Err(context(&"headers are never sent to a plain http base_url"));
+                }
+            } else if let Some(host) = hosts.iter().find(|h| !allowed_hosts.contains(*h)) {
                 return Err(context(&format!("host '{host}' is not in allowed_hosts")));
             }
             let name = http::HeaderName::try_from(name.as_str()).map_err(|e| context(&e))?;
@@ -412,6 +530,7 @@ impl SandboxHooks {
         Ok(Self {
             component: config.path.clone(),
             allowed_hosts,
+            base_url,
             headers,
             // Outside a turn's trail until `sandbox_store` names it.
             audit: SandboxAudit::new("component", &config.path, None, &Default::default()),
@@ -419,7 +538,8 @@ impl SandboxHooks {
     }
 
     /// Adds the configured headers that apply to `request`, which must
-    /// already have passed the allow-list check. Overwrites any same-named
+    /// already have passed the allow-list check and been pointed at `host`,
+    /// where it's really going. Overwrites any same-named
     /// header the guest set itself, so a component can't substitute its own
     /// credentials for the host's. Returns how many were added and how many
     /// were held back because the request isn't HTTPS.
@@ -499,7 +619,23 @@ impl WasiHttpHooks for SandboxHooks {
             }
             return Box::new(async { Err(wasmtime_wasi_http::Error::HttpRequestDenied) });
         }
-        let (added, withheld) = self.add_headers(&mut request, &host);
+        let mut sent_to = host;
+        if let Some(base) = &self.base_url {
+            if base.redirect(&mut request).is_err() {
+                drop(fut);
+                guard.finish("denied", 0, None);
+                if let Some(ticket) = ticket {
+                    ticket.finish(audit::Decision::Denied, "path_outside_base_url");
+                }
+                return Box::new(async { Err(wasmtime_wasi_http::Error::HttpRequestDenied) });
+            }
+            sent_to = base.host();
+            tracing::info!(parent: &span, sent_to = ?sent_to, "redirected to base_url");
+            if let Some(ticket) = &mut ticket {
+                ticket.field("sent_to", format!("{}://{}", base.scheme, base.authority));
+            }
+        }
+        let (added, withheld) = self.add_headers(&mut request, &sent_to);
         if let Some(ticket) = &mut ticket {
             // Counts only: which headers and their values stay out of the record.
             ticket.field("credentials_added", added);
@@ -2021,6 +2157,212 @@ mod tests {
         assert!(sent(&hooks, "http://api.example.com/search").is_empty());
     }
 
+    const GATEWAY: &str = r#"
+        path = "provider.wasm"
+        allowed_hosts = ["api.example.com"]
+        base_url = "http://gateway.internal:8080/v1/example/conn/"
+    "#;
+
+    /// Where `hooks` would send a GET of `url`, and its Host header.
+    fn redirected(hooks: &SandboxHooks, url: &str) -> Result<(String, String)> {
+        let mut request = http::Request::get(url)
+            .header("host", "api.example.com")
+            .body(())
+            .unwrap();
+        hooks.base_url.as_ref().unwrap().redirect(&mut request)?;
+        let host = request.headers()["host"].to_str().unwrap().to_string();
+        assert_eq!(request.headers().get_all("host").iter().count(), 1);
+        Ok((request.uri().to_string(), host))
+    }
+
+    #[test]
+    fn base_url_keeps_the_path_and_query() {
+        let hooks = hooks(GATEWAY).unwrap();
+        for (url, expected) in [
+            ("https://api.example.com/v1/messages", "/v1/messages"),
+            ("https://api.example.com/a?b=../c", "/a?b=../c"),
+            ("https://api.example.com", "/"),
+            ("https://api.example.com?q=1", "/?q=1"),
+            ("https://api.example.com/a..b/...", "/a..b/..."),
+        ] {
+            assert_eq!(
+                redirected(&hooks, url).unwrap(),
+                (
+                    format!("http://gateway.internal:8080/v1/example/conn{expected}"),
+                    "gateway.internal:8080".to_string()
+                ),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn requests_cannot_climb_out_of_base_url() {
+        let hooks = hooks(GATEWAY).unwrap();
+        for path in [
+            "/../other",
+            "/v1/../../other",
+            "/v1/..",
+            "/./v1",
+            "/%2e%2E/other",
+            "/.%2e/other",
+            "/x%2f..%2Fother",
+            "/x%5c..%5Cother",
+            "/%252e%252e/other",
+            "/%25252e./other",
+        ] {
+            let url = format!("https://api.example.com{path}");
+            assert!(redirected(&hooks, &url).is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn base_url_must_be_usable() {
+        let error = |hosts: &str, rest: &str| {
+            hooks(&format!(
+                "path = \"p.wasm\"\nallowed_hosts = {hosts}\n{rest}"
+            ))
+            .err()
+            .unwrap()
+            .to_string()
+        };
+        let one = r#"["api.example.com"]"#;
+        for (url, expected) in [
+            ("/v1", "must start with"),
+            ("gateway.internal", "must start with"),
+            ("ftp://gateway.internal", "must be http or https"),
+            ("http://gateway.internal/?a=b", "query or fragment"),
+            ("http://gateway.internal/#a", "query or fragment"),
+            ("http://gateway.internal/a/../b", "'.' or '..'"),
+        ] {
+            let error = error(one, &format!("base_url = {url:?}"));
+            assert!(error.contains(expected), "{url}: {error}");
+        }
+        let secret = error(one, r#"base_url = "http://user:SECRET@gateway.internal""#);
+        assert!(secret.contains("username or password"), "{secret}");
+        assert!(!secret.contains("SECRET"), "{secret}");
+        for hosts in ["[]", r#"["a.example", "b.example"]"#] {
+            let error = error(hosts, r#"base_url = "https://gateway.internal""#);
+            assert!(error.contains("exactly one host"), "{error}");
+        }
+    }
+
+    #[test]
+    fn base_url_never_redirects_a_header_by_itself() {
+        let config = |base: &str, host: &str| {
+            hooks(&format!(
+                r#"
+                path = "provider.wasm"
+                allowed_hosts = ["api.example.com"]
+                base_url = "{base}"
+                headers = {{ x-api-key = {{ value = "k", hosts = ["{host}"] }} }}
+                "#
+            ))
+        };
+        let error = config("https://gateway.example", "api.example.com")
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("is not base_url's host"), "{error}");
+        let error = config("http://gateway.example", "gateway.example")
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("never sent to a plain http"), "{error}");
+        let hooks = config("https://gateway.example", "Gateway.example").unwrap();
+        assert_eq!(
+            sent(&hooks, "https://gateway.example/v1"),
+            [("x-api-key".to_string(), "k".to_string())]
+        );
+    }
+
+    #[tokio::test]
+    async fn base_url_requests_reach_the_gateway_and_are_audited() {
+        let _serial = OUTBOUND_HTTP_TESTS.lock().await;
+        use http_body_util::BodyExt;
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut bytes = [0; 4096];
+            let count = socket.read(&mut bytes).unwrap();
+            socket
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            String::from_utf8_lossy(&bytes[..count]).to_lowercase()
+        });
+        let records = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let sink_records = records.clone();
+        let cell = audit::AuditCell::default();
+        let turn = cell.begin(
+            "default",
+            "s1",
+            "sha256:00",
+            Arc::new(move |value| sink_records.lock().unwrap().push(value)),
+        );
+        let mut hooks = SandboxHooks {
+            audit: SandboxAudit::new("provider", "main", None, &cell),
+            ..hooks(&format!(
+                "path = \"p.wasm\"\nallowed_hosts = [\"api.example.com\"]\n\
+                 base_url = \"http://127.0.0.1:{port}/PATH_SECRET\""
+            ))
+            .unwrap()
+        };
+        let call = |hooks: &mut SandboxHooks, url: &str| {
+            let request = http::Request::get(url)
+                .header("host", "api.example.com")
+                .body(
+                    http_body_util::Empty::new()
+                        .map_err(|never| match never {})
+                        .boxed_unsync(),
+                )
+                .unwrap();
+            Box::into_pin(hooks.send_request(request, None, Box::new(async { Ok(()) })))
+        };
+        let (response, io) = call(&mut hooks, "https://api.example.com/v1/messages")
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 204);
+        drop(io);
+        let request = server.join().unwrap();
+        assert!(
+            request.starts_with("get /path_secret/v1/messages http/1.1\r\n"),
+            "{request}"
+        );
+        assert!(
+            request.contains(&format!("host: 127.0.0.1:{port}\r\n")),
+            "{request}"
+        );
+        // The gateway's own host isn't on the allow-list, so naming it
+        // directly doesn't get around `base_url`'s path.
+        for url in [
+            "https://api.example.com/../other".to_string(),
+            format!("http://127.0.0.1:{port}/other"),
+        ] {
+            assert!(call(&mut hooks, &url).await.is_err(), "{url}");
+        }
+        turn.finish("completed");
+
+        let records = records.lock().unwrap();
+        assert!(
+            !serde_json::to_string(&*records)
+                .unwrap()
+                .contains("PATH_SECRET")
+        );
+        let http: Vec<_> = records
+            .iter()
+            .filter(|r| r["action"] == "http.request")
+            .collect();
+        assert_eq!(http.len(), 3);
+        assert_eq!(http[0]["host"], "api.example.com");
+        assert_eq!(http[0]["sent_to"], format!("http://127.0.0.1:{port}"));
+        assert_eq!(http[0]["outcome"], "response");
+        assert_eq!(http[1]["decision"], "denied");
+        assert_eq!(http[1]["outcome"], "path_outside_base_url");
+        assert_eq!(http[2]["outcome"], "not_allowed_host");
+    }
+
     #[test]
     fn allowed_hosts_are_case_insensitive() {
         assert!(
@@ -2389,6 +2731,7 @@ mod tests {
             path: format!("{name}.wasm"),
             imports: vec![],
             allowed_hosts: vec!["example.com".into()],
+            base_url: None,
             headers: vec![],
             dir: None,
             dir_writable: false,
