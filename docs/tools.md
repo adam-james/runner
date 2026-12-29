@@ -314,9 +314,10 @@ The body is Markdown, sent as both plain text and HTML. HTML in it is shown as
 text and images as their descriptions, so opening the email loads nothing.
 What it says is still up to the model, and through it to whatever it read.
 
-Sending exactly the same email again within a day does nothing, so a retry is
-safe. There's no other limit on how many an agent sends, so say in its
-`system_prompt` when it should.
+If a send is retried, you won't get the email twice: Resend ignores an
+identical email sent again within a day. Different emails aren't limited, so
+use the agent's `system_prompt` to tell it when to send one, such as "only when
+asked, and only once".
 
 ## Rust docs
 
