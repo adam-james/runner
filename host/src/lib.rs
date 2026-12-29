@@ -283,19 +283,23 @@ fn load_config(path: &str) -> Result<ZaunConfig> {
     let mut config: ZaunConfig =
         toml::from_str(&text).map_err(|e| Error::msg(format!("parsing config {path}: {e}")))?;
     // Resolve credentials once; runs use the daemon's startup configuration.
-    for component in config
+    for (entry, component) in config
         .providers
-        .values_mut()
-        .map(|provider| &mut provider.component)
-        .chain(config.tools.values_mut())
+        .iter_mut()
+        .map(|(name, provider)| (format!("[providers.{name}]"), &mut provider.component))
+        .chain(
+            config
+                .tools
+                .iter_mut()
+                .map(|(name, tool)| (format!("[tools.{name}]"), tool)),
+        )
     {
         for (name, header) in &mut component.headers {
             header.value = expand_env(&header.value)
-                .map_err(|e| Error::msg(format!("header '{name}' for {}: {e}", component.path)))?;
+                .map_err(|e| Error::msg(format!("{entry}: header '{name}': {e}")))?;
         }
         if let Some(dir) = &mut component.dir {
-            *dir = expand_env(dir)
-                .map_err(|e| Error::msg(format!("dir for {}: {e}", component.path)))?;
+            *dir = expand_env(dir).map_err(|e| Error::msg(format!("{entry}: dir: {e}")))?;
         }
     }
     Ok(config)
@@ -482,25 +486,15 @@ impl SandboxHooks {
             .map(|h| h.to_lowercase())
             .collect();
 
-        let base_url = config
-            .base_url
-            .as_deref()
-            .map(BaseUrl::parse)
-            .transpose()
-            .map_err(|e| Error::msg(format!("{}: {e}", config.path)))?;
+        let base_url = config.base_url.as_deref().map(BaseUrl::parse).transpose()?;
         // With more, requests to different hosts would end up at one.
         if base_url.is_some() && allowed_hosts.len() != 1 {
-            return Err(Error::msg(format!(
-                "{}: base_url needs exactly one host in allowed_hosts",
-                config.path
-            )));
+            bail!("base_url needs exactly one host in allowed_hosts");
         }
 
         let mut headers = Vec::new();
         for (name, header) in &config.headers {
-            let context = |e: &dyn std::fmt::Display| {
-                Error::msg(format!("header '{name}' for {}: {e}", config.path))
-            };
+            let context = |e: &dyn std::fmt::Display| Error::msg(format!("header '{name}': {e}"));
             let hosts: HashSet<String> = header.hosts.iter().map(|h| h.to_lowercase()).collect();
             // Either would silently mean the header is never sent.
             if hosts.is_empty() {
@@ -1443,8 +1437,8 @@ impl Runtime {
 
     async fn from_config(config: ZaunConfig) -> Result<Self> {
         let agents = resolve_agents(&config)?;
-        for component in sandboxed_components(&config) {
-            SandboxHooks::new(component)?;
+        for (entry, component) in config_entries(&config) {
+            SandboxHooks::new(component).map_err(|e| Error::msg(format!("{entry}: {e}")))?;
         }
         let engine = new_engine()?;
         let mut components = HashMap::new();
@@ -1763,18 +1757,30 @@ fn check_sha256(component: &ComponentConfig, actual: &str) -> Result<()> {
 
 /// Every sandboxed component `config` declares: providers and tools.
 fn sandboxed_components(config: &ZaunConfig) -> impl Iterator<Item = &ComponentConfig> {
+    config_entries(config).map(|(_, component)| component)
+}
+
+/// `sandboxed_components`, each with the table that declares it, e.g.
+/// `[tools.search]`. Errors in the config name that rather than the
+/// component's file, which several tables can share.
+fn config_entries(config: &ZaunConfig) -> impl Iterator<Item = (String, &ComponentConfig)> {
     config
         .providers
-        .values()
-        .map(|provider| &provider.component)
-        .chain(config.tools.values())
+        .iter()
+        .map(|(name, provider)| (format!("[providers.{name}]"), &provider.component))
+        .chain(
+            config
+                .tools
+                .iter()
+                .map(|(name, tool)| (format!("[tools.{name}]"), tool)),
+        )
 }
 
 fn dirs_exclude(config: &ZaunConfig, protected: &std::path::Path) -> Result<()> {
     let Ok(protected) = protected.canonicalize() else {
         return Ok(());
     };
-    for component in sandboxed_components(config) {
+    for (entry, component) in config_entries(config) {
         let Some(dir) = &component.dir else { continue };
         // A dir that doesn't exist yet can't contain anything.
         let Ok(dir) = std::path::Path::new(dir).canonicalize() else {
@@ -1782,9 +1788,8 @@ fn dirs_exclude(config: &ZaunConfig, protected: &std::path::Path) -> Result<()> 
         };
         if protected.starts_with(&dir) || dir.starts_with(&protected) {
             bail!(
-                "dir for {}: {} would give it zaun's data directory {}; \
+                "{entry}: dir {} would give it zaun's data directory {}; \
                  use a dedicated directory",
-                component.path,
                 dir.display(),
                 protected.display()
             );
@@ -2391,6 +2396,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn config_errors_name_the_table() {
+        // The files don't exist: this is caught before they're read.
+        let load = async |rest: &str| {
+            let config: ZaunConfig = toml::from_str(&format!(
+                "[agents.default]\nprovider = \"good\"\n\
+                 [providers.good]\npath = \"shared.wasm\"\nmodel = \"m\"\n{rest}"
+            ))
+            .unwrap();
+            Runtime::from_config(config)
+                .await
+                .err()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(
+            load(
+                "[providers.bad]\npath = \"shared.wasm\"\n\
+                 allowed_hosts = [\"a.example\", \"b.example\"]\n\
+                 base_url = \"https://gateway.example\""
+            )
+            .await,
+            "[providers.bad]: base_url needs exactly one host in allowed_hosts"
+        );
+        assert_eq!(
+            load(
+                "[tools.bad]\npath = \"shared.wasm\"\n\
+                 headers = { x-key = { value = \"k\", hosts = [] } }"
+            )
+            .await,
+            "[tools.bad]: header 'x-key': `hosts` is empty"
+        );
+    }
+
+    #[tokio::test]
     async fn component_load_errors_name_the_file() {
         let load = async |tool: &str| {
             let config: ZaunConfig = toml::from_str(&format!(
@@ -2486,7 +2525,7 @@ mod tests {
             .to_string();
         std::fs::remove_file(&path).unwrap();
         assert!(
-            err.contains("header 'x-api-key' for provider.wasm"),
+            err.contains("[providers.main]: header 'x-api-key':"),
             "{err}"
         );
         assert!(err.contains("ZAUN_TEST_UNSET_VAR is not set"), "{err}");
