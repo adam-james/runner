@@ -10,7 +10,7 @@
 Output demo/bad-weather.gif
 
 Set Shell bash
-Set FontSize 16
+Set FontSize 24
 Set Width 2040
 Set Height 640
 Set Padding 20
