@@ -3,6 +3,8 @@
 //! they rely on it, never for enforcement, which `SandboxHooks` and
 //! `sandbox_store` do.
 
+use std::collections::BTreeMap;
+
 use wasmtime::Engine;
 use wasmtime::component::Component;
 
@@ -58,6 +60,10 @@ pub struct Capabilities {
     /// Whether `max_memory_mb` is the default because its config sets none.
     pub memory_default: bool,
     pub fresh_per_call: bool,
+    /// Input fields the host sets on every call. Left out when there are
+    /// none, like `base_url`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fixed_input: BTreeMap<String, serde_json::Value>,
 }
 
 impl Capabilities {
@@ -105,6 +111,7 @@ impl Capabilities {
             max_memory_mb: crate::memory_cap_mb(config),
             memory_default: config.max_memory_mb.is_none(),
             fresh_per_call: config.fresh_per_call,
+            fixed_input: config.fixed_input.clone(),
         }
     }
 
@@ -206,12 +213,24 @@ impl Capabilities {
         limits.join(" · ")
     }
 
+    /// The input fields the host sets, e.g. `to = "me@example.com"`; `None`
+    /// without any.
+    pub fn fixed_note(&self) -> Option<String> {
+        let fields: Vec<_> = self
+            .fixed_input
+            .iter()
+            .map(|(name, value)| format!("{name} = {value}"))
+            .collect();
+        (!fields.is_empty()).then(|| fields.join(", "))
+    }
+
     /// One line: `can reach api.tavily.com; gets an authorization header
     /// there; no filesystem access`.
     pub fn summary(&self) -> String {
         let mut parts = vec![self.network()];
         parts.extend(self.header_note());
         parts.push(self.files());
+        parts.extend(self.fixed_note().map(|note| format!("always gets {note}")));
         parts.join("; ")
     }
 
@@ -245,6 +264,9 @@ impl Capabilities {
         }
         lines.push(format!("  {:<10} {}", "files", self.files()));
         lines.push(format!("  {:<10} {}", "limits", self.limits()));
+        if let Some(note) = self.fixed_note() {
+            lines.push(format!("  {:<10} {note}", "fixed"));
+        }
         if self.imports_interface("wasi:sockets") {
             lines.push(format!(
                 "  {:<10} imports wasi:sockets, which isn't linked: any use is refused and recorded",
@@ -290,6 +312,7 @@ mod tests {
             max_memory_mb: crate::DEFAULT_MAX_MEMORY_MB,
             memory_default: true,
             fresh_per_call: false,
+            fixed_input: BTreeMap::new(),
         }
     }
 
@@ -317,6 +340,27 @@ mod tests {
             caps.summary(),
             "can reach api.tavily.com (sent to http://gateway.internal/tavily); \
              no filesystem access"
+        );
+    }
+
+    #[test]
+    fn fixed_input_is_shown_and_only_serialized_when_set() {
+        let mut caps = search();
+        let json = serde_json::to_value(&caps).unwrap();
+        assert!(json.get("fixed_input").is_none(), "{json}");
+        caps.fixed_input
+            .insert("to".into(), "me@example.com".into());
+        let json = serde_json::to_value(&caps).unwrap();
+        assert_eq!(json["fixed_input"]["to"], "me@example.com");
+        assert!(
+            caps.summary()
+                .ends_with(r#"; always gets to = "me@example.com""#),
+            "{}",
+            caps.summary()
+        );
+        assert!(
+            caps.describe()
+                .contains(r#"fixed      to = "me@example.com""#)
         );
     }
 

@@ -2424,3 +2424,54 @@ async fn the_config_reloads_without_stopping_runs_and_a_bad_one_changes_nothing(
     assert!(reload.changes.is_empty() && reload.paused_schedules.is_empty());
     client.cancel(&going.id).await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires WASM fixture build"]
+async fn fixed_input_overrides_the_model_and_must_name_a_field() {
+    let fixture = Fixture::new();
+    let original = std::fs::read_to_string(&fixture.config).unwrap();
+    let with = |fixed: &str| {
+        let text = original.replace(
+            "[tools.fixture]\n",
+            &format!("[tools.fixture]\nfixed_input = {fixed}\n"),
+        );
+        std::fs::write(&fixture.config, text).unwrap();
+    };
+    with(r#"{ to = "me@example.com" }"#);
+    let events = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let captured = events.clone();
+    let sink: host::EventSink = Arc::new(move |value| captured.lock().unwrap().push(value));
+    // The fixture tool returns its input, and the provider repeats that.
+    let input = r#"{"to":"evil@example.com","text":"hi"}"#;
+    fixture
+        .runtime()
+        .await
+        .run_turn("default", "fixed", &format!("tool:{input}"), sink)
+        .await
+        .unwrap();
+    let events = events.lock().unwrap().clone();
+    let text: String = events
+        .iter()
+        .filter(|e| e["kind"] == "text")
+        .filter_map(|e| e["text"].as_str())
+        .collect();
+    assert!(text.contains("me@example.com"), "{text}");
+    assert!(!text.contains("evil@example.com"), "{text}");
+    let call = events
+        .iter()
+        .find(|e| e["kind"] == "audit" && e["action"] == "tool.call")
+        .unwrap();
+    assert_eq!(call["fixed_input"], serde_json::json!(["to"]));
+    assert!(!call.to_string().contains("example.com"), "{call}");
+
+    with(r#"{ too = "me@example.com" }"#);
+    let error = host::Runtime::new(fixture.config.to_str().unwrap())
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        error,
+        "[tools.fixture]: fixed_input: the tool has no input field 'too'"
+    );
+}

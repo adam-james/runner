@@ -9,7 +9,8 @@ impl Guest for Tool {
         ToolDescription {
             name: "fixture".into(),
             description: "runtime fixture".into(),
-            input_schema_json: "{}".into(),
+            input_schema_json: r#"{"type":"object","properties":{"to":{"type":"string"},"text":{"type":"string"}}}"#
+                .into(),
         }
     }
 

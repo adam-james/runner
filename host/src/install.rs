@@ -314,6 +314,7 @@ fn parse(text: &str) -> Result<(ComponentConfig, toml::Table)> {
         timeout_secs: manifest.timeout_secs,
         max_memory_mb: manifest.max_memory_mb,
         fresh_per_call: manifest.fresh_per_call,
+        fixed_input: BTreeMap::new(),
     };
     // The check the daemon makes at startup, short of the env vars.
     SandboxHooks::new(&config)?;

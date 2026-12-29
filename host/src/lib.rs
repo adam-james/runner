@@ -265,6 +265,10 @@ struct ComponentConfig {
     /// between calls and a call that's cut off doesn't break the tool.
     #[serde(default)]
     fresh_per_call: bool,
+    /// Tools only: input fields the host sets on every call, e.g. an email's
+    /// recipient. The model isn't offered them and can't override them.
+    #[serde(default)]
+    fixed_input: BTreeMap<String, serde_json::Value>,
 }
 
 /// A header's value and the hosts it's sent to. `hosts` is required, even
@@ -885,6 +889,16 @@ struct ToolHandle {
 impl ToolHandle {
     /// Calls the tool, and says how the call went for its audit record.
     async fn call(&mut self, input: &str) -> (Result<String, String>, &'static str) {
+        let fixed;
+        let input = if self.config.fixed_input.is_empty() {
+            input
+        } else {
+            match with_fixed_input(input, &self.config.fixed_input) {
+                Ok(input) => fixed = input,
+                Err(e) => return (Err(e), "invalid_input"),
+            }
+            &fixed
+        };
         let (result, outcome) = self.call_uncapped(input).await;
         (
             result.map(cap_tool_output).map_err(cap_tool_output),
@@ -940,6 +954,38 @@ impl ToolHandle {
     }
 }
 
+/// `schema` without the fields `fixed` sets, so the model isn't asked for
+/// them. Fails if the tool has no such field: a misspelled one would
+/// otherwise leave the real one up to the model.
+fn hide_fixed_input(schema: &str, fixed: &BTreeMap<String, serde_json::Value>) -> Result<String> {
+    let mut schema: serde_json::Value = serde_json::from_str(schema)
+        .map_err(|e| Error::msg(format!("fixed_input: the tool's input schema: {e}")))?;
+    for name in fixed.keys() {
+        let known = schema
+            .get_mut("properties")
+            .and_then(|properties| properties.as_object_mut())
+            .and_then(|properties| properties.remove(name));
+        if known.is_none() {
+            bail!("fixed_input: the tool has no input field '{name}'");
+        }
+    }
+    if let Some(required) = schema.get_mut("required").and_then(|r| r.as_array_mut()) {
+        required.retain(|name| !name.as_str().is_some_and(|name| fixed.contains_key(name)));
+    }
+    Ok(schema.to_string())
+}
+
+/// The model's `input` with the fields in `fixed` set, whatever it had there.
+fn with_fixed_input(
+    input: &str,
+    fixed: &BTreeMap<String, serde_json::Value>,
+) -> Result<String, String> {
+    let mut input: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(input).map_err(|e| format!("input isn't a JSON object: {e}"))?;
+    input.extend(fixed.clone());
+    Ok(serde_json::Value::Object(input).to_string())
+}
+
 async fn load_tool(
     runtime: &Runtime,
     name: &str,
@@ -957,6 +1003,16 @@ async fn load_tool(
         .map_err(|e| e.context(format!("describing tool {}", config.path)))?;
     if let Some(note) = dir_note(config) {
         description.description = format!("{} {note}", description.description);
+    }
+    if !config.fixed_input.is_empty() {
+        description.input_schema_json =
+            hide_fixed_input(&description.input_schema_json, &config.fixed_input)?;
+        let names: Vec<_> = config.fixed_input.keys().map(String::as_str).collect();
+        description.description = format!(
+            "{} Set by the user's config, not by you: {}.",
+            description.description,
+            names.join(", ")
+        );
     }
     Ok(ToolHandle {
         engine: runtime.engine.clone(),
@@ -1217,6 +1273,12 @@ impl SessionComponents {
             ticket.field("input_bytes", input.len());
             let (result, decision, outcome) = match self.tools.get_mut(name) {
                 Some(tool) => {
+                    if !tool.config.fixed_input.is_empty() {
+                        // Names only: like the rest of the input, the values
+                        // stay out of the record.
+                        let names: Vec<_> = tool.config.fixed_input.keys().cloned().collect();
+                        ticket.field("fixed_input", names);
+                    }
                     let (result, outcome) = tool.call(input).await;
                     (result, audit::Decision::Allowed, outcome)
                 }
@@ -1440,6 +1502,11 @@ impl Runtime {
         for (entry, component) in config_entries(&config) {
             SandboxHooks::new(component).map_err(|e| Error::msg(format!("{entry}: {e}")))?;
         }
+        for (name, provider) in &config.providers {
+            if !provider.component.fixed_input.is_empty() {
+                bail!("[providers.{name}]: fixed_input is only for tools");
+            }
+        }
         let engine = new_engine()?;
         let mut components = HashMap::new();
         let mut digests = HashMap::new();
@@ -1502,6 +1569,20 @@ impl Runtime {
             _ticker: Arc::new(EpochTicker(stopped)),
             sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
         };
+        // Only the tool knows its fields, so ask it now rather than let a
+        // misspelled one fail every run. It needs no files to answer.
+        for (name, tool) in &runtime.config.tools {
+            if !tool.fixed_input.is_empty() {
+                let config = ComponentConfig {
+                    dir: None,
+                    dir_writable: false,
+                    ..tool.clone()
+                };
+                load_tool(&runtime, name, &config, &Default::default())
+                    .await
+                    .map_err(|e| Error::msg(format!("[tools.{name}]: {e}")))?;
+            }
+        }
         Ok(runtime)
     }
 
@@ -2395,6 +2476,49 @@ mod tests {
         );
     }
 
+    #[test]
+    fn fixed_input_is_hidden_from_the_model_and_always_wins() {
+        let fixed = |toml: &str| {
+            let config = format!("path = \"t.wasm\"\nfixed_input = {toml}");
+            toml::from_str::<ComponentConfig>(&config)
+                .unwrap()
+                .fixed_input
+        };
+        let schema = r#"{"type":"object","properties":{"to":{"type":"string"},"cc":{"type":"array"},"body":{"type":"string"}},"required":["to","body"]}"#;
+        let to = fixed(r#"{ to = "me@example.com", cc = ["a", 1] }"#);
+        let shown: serde_json::Value =
+            serde_json::from_str(&hide_fixed_input(schema, &to).unwrap()).unwrap();
+        assert_eq!(
+            shown,
+            serde_json::json!({"type":"object","properties":{"body":{"type":"string"}},"required":["body"]})
+        );
+        for input in [
+            r#"{"body":"hi"}"#,
+            r#"{"body":"hi","to":"evil@example.com"}"#,
+            r#"{"to":"evil@example.com","body":"hi","to":"evil@example.com","cc":null}"#,
+        ] {
+            let sent: serde_json::Value =
+                serde_json::from_str(&with_fixed_input(input, &to).unwrap()).unwrap();
+            assert_eq!(
+                sent,
+                serde_json::json!({"body":"hi","to":"me@example.com","cc":["a",1]})
+            );
+        }
+        for input in ["", "[]", "\"to\"", "{"] {
+            assert!(with_fixed_input(input, &to).is_err(), "{input}");
+        }
+        // A misspelled field must not leave the real one to the model.
+        for (schema, name) in [(schema, "too"), ("{}", "to")] {
+            let error = hide_fixed_input(schema, &fixed(&format!("{{ {name} = \"x\" }}")))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!("no input field '{name}'")),
+                "{error}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn config_errors_name_the_table() {
         // The files don't exist: this is caught before they're read.
@@ -2426,6 +2550,10 @@ mod tests {
             )
             .await,
             "[tools.bad]: header 'x-key': `hosts` is empty"
+        );
+        assert_eq!(
+            load("[providers.bad]\npath = \"shared.wasm\"\nfixed_input = { a = 1 }").await,
+            "[providers.bad]: fixed_input is only for tools"
         );
     }
 
@@ -2777,6 +2905,7 @@ mod tests {
             timeout_secs: Some(5),
             max_memory_mb: 64,
             memory_default: false,
+            fixed_input: Default::default(),
             fresh_per_call: false,
         };
         let versions = agent_versions(
