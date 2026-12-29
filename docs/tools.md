@@ -285,9 +285,11 @@ zaun run --agent ai_news "Today's AI news"
 
 It searches the web and Hacker News, replies with the summary, and saves it as
 `~/.zaun/ai-news/YYYY-MM-DD.md`. It reads recent summaries first, so it
-doesn't repeat stories; asking again the same day updates that day's file. It
-works from search snippets and titles, not whole articles, so follow the links
-for anything that matters. To change the topics, edit its `system_prompt`.
+doesn't repeat stories. Asking again the same day shows that day's summary
+without searching; ask it to refresh the news to search again and update the
+file, which is also the prompt to use in a schedule. It works from search
+snippets and titles, not whole articles, so follow the links for anything that
+matters. To change the topics, edit its `system_prompt`.
 
 ## Rust docs
 
