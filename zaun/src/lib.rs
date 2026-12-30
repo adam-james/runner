@@ -5,6 +5,7 @@ pub mod client;
 pub mod db;
 pub mod install;
 pub mod notify;
+pub mod oci;
 pub mod schedule;
 pub mod service;
 pub mod summary;

@@ -135,7 +135,7 @@ impl Harness {
             _dir: dir,
             db,
             executor,
-            client: Client::builder().no_proxy().build().unwrap(),
+            client: zaun::install::http_client().no_proxy().build().unwrap(),
             url,
             stop,
             worker,

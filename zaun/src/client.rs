@@ -38,7 +38,7 @@ impl Client {
                 .context("daemon unavailable; start `zaun serve` first")?,
         )?;
         Ok(Self {
-            http: HttpClient::builder()
+            http: crate::install::http_client()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(3))

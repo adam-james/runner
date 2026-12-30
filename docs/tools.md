@@ -23,14 +23,20 @@ into `zaun`; `--catalog PATH` searches another file instead. It's only a
 hint: `tools add` checks the download against the SHA-256, reads what the tool
 asks for from the file itself, and asks you.
 
-## Installing a tool from a URL
+## Installing a tool
 
 `zaun tools add` downloads a tool someone else built, shows what it asks to
 be allowed to do, and adds it with what you approve:
 
 ```bash
-zaun tools add forecast https://example.com/releases/v1/forecast.wasm
+zaun tools add forecast ghcr.io/example/forecast:1.0.0
 ```
+
+That's where it is in an OCI registry, the kind that also holds container
+images: the registry, the tool's name there, and a version. Neither the
+registry nor the version is guessed if you leave it out. The tool must be
+public, as `zaun` sends no credentials. An `https://` URL of a `.wasm` file
+works too.
 
 1. It downloads the component, over HTTPS or plain HTTP to `localhost`. A
    remote server can't redirect it to plain HTTP, even on `localhost`.
@@ -46,7 +52,9 @@ zaun tools add forecast https://example.com/releases/v1/forecast.wasm
 5. It shows the exact `[tools.<name>]` table and asks before adding it to the
    config (`--config`, default `zaun.toml`), keeping your comments and
    layout. The component is kept as `~/.zaun/components/sha256-<hex>.wasm`
-   (`--store DIR` to change that). Nothing is saved if you say no.
+   (`--store DIR` to change that), and the table's `source` says which
+   reference it came from; the daemon ignores that. Nothing is saved if you
+   say no.
 
 The tool isn't added to any agent: put it in an agent's `tools` to use it, then
 run `zaun config reload`.
@@ -54,14 +62,17 @@ run `zaun config reload`.
 The config pins the SHA-256 of the file you approved, so it can't change later
 without the daemon refusing it. That doesn't vouch for the first download: if
 its author published a digest somewhere you trust, pass `--sha256 HEX` and
-anything else is refused. There are no signatures yet, so neither says who made
+anything else is refused. A version in a registry can be moved to another file,
+but a digest can't: `ghcr.io/example/forecast@sha256:HEX` names one exact
+upload. That HEX is the digest of the registry's manifest, which names the
+file, so it isn't the one `--sha256` takes. There are no signatures yet, so neither says who made
 a tool.
 
-In a script, `--yes` skips the questions. It needs `--sha256`, and leaves out
-secrets and directories unless you name them:
+In a script, `--yes` skips the questions. It needs `--sha256` or a reference
+with a digest, and leaves out secrets and directories unless you name them:
 
 ```bash
-zaun tools add forecast https://example.com/releases/v1/forecast.wasm \
+zaun tools add forecast ghcr.io/example/forecast:1.0.0 \
   --sha256 HEX --yes --allow-env EXAMPLE_API_KEY --allow-dir '${HOME}/.zaun/example'
 ```
 
@@ -93,7 +104,20 @@ It's stored in a custom section named `zaun:manifest`; `runner:manifest`, from
 before zaun was renamed, is still read. A component without one can still be
 installed, with no hosts, headers or files.
 
-To release one of this repo's tools on GitHub, give it a
+Then push it to a registry with
+[`wkg`](https://github.com/bytecodealliance/wasm-pkg-tools), or anything else
+that writes the standard
+[Wasm OCI layout](https://tag-runtime.cncf.io/wgs/wasm/deliverables/wasm-oci-artifact/):
+
+```bash
+wkg oci push ghcr.io/example/forecast:1.0.0 dist/forecast.wasm
+```
+
+Use a [semantic version](https://semver.org) without a `v` as the tag, and never
+push another file to one you've published. On GitHub's registry, a new package
+is private until you make it public in its settings.
+
+To release one of this repo's tools, give it a
 `tools/<name>/manifest.toml`, set its version in `Cargo.toml`, and once that's
 on `main`, push a tag naming both:
 
@@ -113,24 +137,23 @@ for t in files search; do
 done
 ```
 
-If a release fails before it's published, fix it on `main`, then delete the
+If a release fails before anything is published, fix it on `main`, then delete the
 tag (`git push origin --delete TAG`), tag again and push.
 
 Once it's published, add it to the catalog `zaun tools search` uses, or
 update its entry, and commit that. The entry comes from the released file:
 
 ```bash
-zaun tools catalog weather \
-  https://github.com/adam-james/runner/releases/download/weather-v0.1.0/weather.wasm \
+zaun tools catalog weather ghcr.io/adam-james/zaun/weather:0.1.1 \
   --catalog tools/catalog.toml
 ```
 
 A workflow builds it with `tools/release.sh`, which you can run yourself first
-to check that it builds, and creates the release with the install
-command and digest. It also attests which commit and workflow built the file;
+to check that it builds, pushes it to `ghcr.io/adam-james/zaun/<name>`, and
+creates a release with the install command and digest. It also attests which commit and workflow built the file;
 the release notes have the `gh attestation verify` command that checks it.
-`tools add` doesn't check it itself. A release is never replaced: to change a tool, release a
-new version.
+`tools add` doesn't check it itself. A release is never replaced: to change a
+tool, release a new version.
 
 `sha256` works on any `[tools.<name>]` or `[providers.<name>]` table, not just
 installed ones, as hex with or without `sha256:` in front: if it's set, the

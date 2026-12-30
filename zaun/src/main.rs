@@ -140,8 +140,10 @@ enum Tools {
     Add {
         /// The tool's name in the config, and what the model calls it.
         name: String,
-        /// Where the component is: https://, or http:// to localhost.
-        url: String,
+        /// Where the component is: an OCI reference, like
+        /// ghcr.io/owner/weather:0.1.0, or an https:// URL. Plain HTTP only
+        /// to localhost.
+        from: String,
         /// The SHA-256 the component must have, as hex or `sha256:<hex>`.
         /// Without it, the file you approve is the one that's pinned.
         #[arg(long)]
@@ -152,8 +154,9 @@ enum Tools {
         #[arg(long, default_value_os_t = zaun::install::default_store())]
         store: PathBuf,
         /// Add it without asking. Headers and directories are left out
-        /// unless --allow-env and --allow-dir name them.
-        #[arg(long, requires = "sha256")]
+        /// unless --allow-env and --allow-dir name them. Needs --sha256, or a
+        /// reference with a digest (NAME@sha256:<hex>).
+        #[arg(long)]
         yes: bool,
         /// Allow headers that send this env var. Repeatable.
         #[arg(long, value_name = "NAME")]
@@ -182,8 +185,8 @@ enum Tools {
     Catalog {
         /// The tool's name in the catalog.
         name: String,
-        /// Where the component is published.
-        url: String,
+        /// Where the component is published: an OCI reference or a URL.
+        from: String,
         /// The catalog file; created if missing.
         #[arg(long, value_name = "PATH")]
         catalog: PathBuf,
@@ -408,7 +411,7 @@ async fn main() -> Result<()> {
         command:
             Tools::Add {
                 name,
-                url,
+                from,
                 sha256,
                 config,
                 store,
@@ -420,7 +423,7 @@ async fn main() -> Result<()> {
     {
         return zaun::install::add(zaun::install::Add {
             name,
-            url,
+            from,
             sha256,
             config,
             store,
@@ -455,10 +458,14 @@ async fn main() -> Result<()> {
         return zaun::catalog::search(&query.join(" "), config, catalog.as_deref(), *json).await;
     }
     if let Command::Tools {
-        command: Tools::Catalog { name, url, catalog },
+        command: Tools::Catalog {
+            name,
+            from,
+            catalog,
+        },
     } = &args.command
     {
-        return zaun::catalog::update(name, url, catalog, &args.data_dir).await;
+        return zaun::catalog::update(name, from, catalog, &args.data_dir).await;
     }
     if let Command::Agents {
         command:

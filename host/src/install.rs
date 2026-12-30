@@ -508,6 +508,7 @@ mod tests {
         for (text, want) in [
             ("path = \"/bin/sh\"", "unknown field"),
             ("sha256 = \"x\"", "unknown field"),
+            ("source = \"ghcr.io/o/t:1.0.0\"", "unknown field"),
             ("dir_writable = true", "without a dir"),
             (
                 "allowed_hosts = [\"a.example\"]\n[headers.A]\nvalue = \"Bearer sk-1\"\nhosts = [\"a.example\"]",
