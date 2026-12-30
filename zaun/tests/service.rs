@@ -1389,6 +1389,9 @@ async fn a_one_off_schedule_fires_once_as_a_run_in_a_fresh_session() {
         .collect();
     assert_eq!(kinds, ["created", "fired"]);
     assert_eq!(history[1]["data"]["run_id"], json!(run.id));
+    // Only `data` names a run: most records aren't about one.
+    assert!(history[0].get("run_id").is_none());
+    assert!(history[1].get("run_id").is_none());
     h.close().await;
 }
 

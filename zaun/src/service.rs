@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use tokio::{net::TcpListener, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
-use crate::db::{Database, Event, Run, Schedule};
+use crate::db::{Database, Event, Run, Schedule, ScheduleEvent};
 use tokio::sync::Semaphore;
 
 pub trait Executor: Send + Sync + 'static {
@@ -759,7 +759,7 @@ async fn inspect_schedule(
 async fn schedule_history(
     State(s): State<Service>,
     ApiPath(id): ApiPath<String>,
-) -> Result<Json<Vec<Event>>, ApiError> {
+) -> Result<Json<Vec<ScheduleEvent>>, ApiError> {
     find_schedule(&s, &id).await?;
     Ok(Json(
         s.db.blocking(move |db| db.schedule_history(&id))
