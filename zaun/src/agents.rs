@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use host::install::printable;
+use host::lock::Lock;
 
 use crate::install::{ask, color, highlight, insert_table};
 
@@ -22,6 +23,7 @@ pub struct Add {
     pub max_tokens: Option<u32>,
     pub max_model_calls: Option<u32>,
     pub config: PathBuf,
+    pub store: PathBuf,
     pub yes: bool,
 }
 
@@ -33,7 +35,8 @@ pub async fn add(add: Add) -> Result<()> {
     let config = add.config.display().to_string();
     let table = agent_table(&add)?;
     let text = insert(&read_config()?, &add.name, table.clone()).with_context(|| config.clone())?;
-    let review = host::review::agent(&text, &add.name)
+    let read_lock = || Lock::read(&host::lock::path_for(&add.config)).map_err(anyhow::Error::from);
+    let review = host::review::agent(&text, &read_lock()?, &add.store, &add.name)
         .await
         .map_err(|e| anyhow::anyhow!("{config} with this agent: {e}"))?;
     print!("{}", highlight(&printable(&review), color()));
@@ -54,7 +57,7 @@ pub async fn add(add: Add) -> Result<()> {
     // Read again: it may have been edited while the question was open. What
     // was reviewed still holds, as the rest of the config is checked again.
     let text = insert(&read_config()?, &add.name, table).with_context(|| config.clone())?;
-    host::review::agent(&text, &add.name)
+    host::review::agent(&text, &read_lock()?, &add.store, &add.name)
         .await
         .map_err(|e| anyhow::anyhow!("{config} changed, and with this agent: {e}"))?;
     std::fs::write(&add.config, text).with_context(|| format!("writing config {config}"))?;
@@ -122,6 +125,7 @@ mod tests {
             include_date: false,
             max_tokens: None,
             max_model_calls: None,
+            store: PathBuf::new(),
             config: PathBuf::new(),
             yes: false,
         }

@@ -11,6 +11,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use host::install::{Grant, Request, printable};
+use host::lock::{Lock, Locked};
 use reqwest::Url;
 
 /// The largest component accepted. Bundled tools are a few MiB; an
@@ -63,16 +64,18 @@ pub async fn add(add: Add) -> Result<()> {
     // Before downloading anything; checked again on the text that's changed.
     let text = read_config()?;
     insert(&text, &add.name, toml_edit::Table::new()).with_context(|| config.clone())?;
+    let lock_path = host::lock::path_for(&add.config);
+    Lock::read(&lock_path)?;
     let users = env_users(&text)?;
 
-    let bytes = from.fetch().await?;
+    let Fetched { bytes, manifest } = from.fetch().await?;
     let digest = host::install::digest(&bytes);
     if let Some(expected) = &expected
         && *expected != digest
     {
         bail!("{from} is {digest}, not the {expected} you asked for; nothing was installed");
     }
-    let path = stored_path(&add.store, &digest)?;
+    let path = host::lock::stored_path(&add.store, &digest)?;
     let request = host::install::inspect(&add.name, &path, bytes.clone(), &add.data_dir)
         .await
         .map_err(|e| anyhow::anyhow!("{from}: {e}"))?;
@@ -98,12 +101,12 @@ pub async fn add(add: Add) -> Result<()> {
     let approved = approve(&request.grants, &add, &users, |question| {
         if add.yes { Ok(false) } else { ask(question) }
     })?;
-    let table = tool_table(
-        &path,
-        &digest,
-        from.reference(),
-        &request.approve(&approved),
-    )?;
+    let locked = manifest.map(|manifest| Locked {
+        source: from.to_string(),
+        manifest,
+        sha256: digest.clone(),
+    });
+    let table = tool_table(&path, &digest, locked.as_ref(), &request.approve(&approved))?;
     println!(
         "\nTo be added to {config}:\n\n{}",
         render(&add.name, &table)
@@ -115,8 +118,16 @@ pub async fn add(add: Add) -> Result<()> {
 
     // Read again: it may have been edited while the questions were open.
     let text = insert(&read_config()?, &add.name, table).with_context(|| config.clone())?;
+    // The config last: if this stops partway, what's left over isn't used,
+    // rather than a tool without its pin.
     store(&path, &digest, &bytes)?;
-    std::fs::write(&add.config, text).with_context(|| format!("writing config {config}"))?;
+    if let Some(locked) = locked {
+        let mut lock = Lock::read(&lock_path)?;
+        lock.tools.insert(add.name.clone(), locked);
+        replace(&lock_path, &lock.render())?;
+        println!("Pinned to {digest} in {}.", lock_path.display());
+    }
+    replace(&add.config, &text)?;
     println!(
         "Added [tools.{}] to {config}. Add it to an agent's `tools` to use it, then load it with \
          `zaun config reload`.",
@@ -377,6 +388,12 @@ pub(crate) enum Source {
     Url(Url),
 }
 
+pub(crate) struct Fetched {
+    pub(crate) bytes: Vec<u8>,
+    /// The digest of the registry's manifest, if it came from one.
+    manifest: Option<String>,
+}
+
 impl Source {
     pub(crate) fn parse(text: &str) -> Result<Self> {
         if text.contains("://") {
@@ -386,10 +403,19 @@ impl Source {
         }
     }
 
-    pub(crate) async fn fetch(&self) -> Result<Vec<u8>> {
+    pub(crate) async fn fetch(&self) -> Result<Fetched> {
         match self {
-            Self::Oci(reference) => Ok(crate::oci::Registry::new(reference)?.pull().await?.bytes),
-            Self::Url(url) => fetch(&client()?, url, MAX_COMPONENT).await,
+            Self::Oci(reference) => {
+                let pulled = crate::oci::Registry::new(reference)?.pull().await?;
+                Ok(Fetched {
+                    bytes: pulled.bytes,
+                    manifest: Some(pulled.manifest_digest),
+                })
+            }
+            Self::Url(url) => Ok(Fetched {
+                bytes: fetch(&client()?, url, MAX_COMPONENT).await?,
+                manifest: None,
+            }),
         }
     }
 
@@ -397,14 +423,6 @@ impl Source {
     /// change.
     fn is_pinned(&self) -> bool {
         matches!(self, Self::Oci(reference) if reference.digest().is_some())
-    }
-
-    /// The reference kept in the config, so later versions can be found.
-    fn reference(&self) -> Option<String> {
-        match self {
-            Self::Oci(reference) => Some(reference.to_string()),
-            Self::Url(_) => None,
-        }
     }
 }
 
@@ -492,13 +510,6 @@ pub(crate) async fn fetch(client: &reqwest::Client, url: &Url, max: u64) -> Resu
     Ok(body)
 }
 
-/// Where a component is kept: `<store>/sha256-<hex>.wasm`.
-fn stored_path(store: &Path, digest: &str) -> Result<PathBuf> {
-    let store =
-        std::path::absolute(store).with_context(|| format!("resolving {}", store.display()))?;
-    Ok(store.join(format!("{}.wasm", digest.replace(':', "-"))))
-}
-
 /// Saves `bytes` at `path`, unless they're already there.
 fn store(path: &Path, digest: &str, bytes: &[u8]) -> Result<()> {
     if std::fs::read(path).is_ok_and(|existing| host::install::digest(&existing) == digest) {
@@ -509,6 +520,21 @@ fn store(path: &Path, digest: &str, bytes: &[u8]) -> Result<()> {
     let temp = path.with_extension(format!("{}.tmp", std::process::id()));
     std::fs::write(&temp, bytes).with_context(|| format!("writing {}", temp.display()))?;
     std::fs::rename(&temp, path).with_context(|| format!("writing {}", path.display()))
+}
+
+/// Writes `text` to `path` all at once, so nothing reads half of it. An
+/// existing file keeps its permissions, and a link to it stays one.
+fn replace(path: &Path, text: &str) -> Result<()> {
+    let write = || {
+        let target = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let temp = target.with_extension(format!("{}.tmp", std::process::id()));
+        std::fs::write(&temp, text)?;
+        if let Ok(existing) = std::fs::metadata(&target) {
+            std::fs::set_permissions(&temp, existing.permissions())?;
+        }
+        std::fs::rename(&temp, &target)
+    };
+    write().with_context(|| format!("writing {}", path.display()))
 }
 
 /// The config `text` with `[tools.<name>]` added, and the rest as it was.
@@ -550,20 +576,21 @@ fn render(name: &str, table: &toml_edit::Table) -> String {
     printable(&text)
 }
 
-/// The `[tools.<name>]` table: the stored file, its pinned digest, the OCI
-/// reference it came from if any, then the approved grants.
+/// The `[tools.<name>]` table: where it came from if the lock file pins it,
+/// or else the stored file and its digest; then the approved grants.
 fn tool_table(
     path: &Path,
     digest: &str,
-    source: Option<String>,
+    locked: Option<&Locked>,
     grants: &toml::Table,
 ) -> Result<toml_edit::Table> {
     let grants: toml_edit::DocumentMut = toml::to_string(grants)?.parse()?;
     let mut table = toml_edit::Table::new();
-    table.insert("path", toml_edit::value(path.to_string_lossy().as_ref()));
-    table.insert("sha256", toml_edit::value(digest));
-    if let Some(source) = source {
-        table.insert("source", toml_edit::value(source));
+    if let Some(locked) = locked {
+        table.insert("source", toml_edit::value(&locked.source));
+    } else {
+        table.insert("path", toml_edit::value(path.to_string_lossy().as_ref()));
+        table.insert("sha256", toml_edit::value(digest));
     }
     for (key, item) in grants.iter() {
         let mut item = item.clone();
@@ -625,7 +652,7 @@ mod tests {
     fn store_is_content_addressed_and_replaces_tampered_files() {
         let dir = tempfile::tempdir().unwrap();
         let digest = host::install::digest(b"component");
-        let path = stored_path(&dir.path().join("new"), &digest).unwrap();
+        let path = host::lock::stored_path(&dir.path().join("new"), &digest).unwrap();
         store(&path, &digest, b"component").unwrap();
         std::fs::write(&path, b"tampered").unwrap();
         store(&path, &digest, b"component").unwrap();
@@ -636,6 +663,30 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_config_keeps_its_permissions_and_link() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let (real, link) = (dir.path().join("real.toml"), dir.path().join("zaun.toml"));
+        std::fs::write(&real, "old").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&real, &link).unwrap();
+        replace(&link, "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "new");
+        assert!(link.is_symlink());
+        let mode = std::fs::metadata(&real).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    /// Wasmtime starts its TLS this way for components' requests. It panics
+    /// if zaun's dependencies bring in a second crypto library.
+    #[test]
+    fn components_can_use_tls() {
+        let _ = rustls::ClientConfig::builder();
+    }
+
     #[test]
     fn insert_keeps_the_rest_of_the_config() {
         let config = "# my config\n[tools.old]\npath = \"old.wasm\" # keep\n\n[agents.default]\nprovider = \"p\"\n";
@@ -643,13 +694,13 @@ mod tests {
             "# approved by security (not really)\nallowed_hosts = [\"api.example.com\"]\n[headers.Authorization]\nvalue = \"Bearer ${KEY}\"\nhosts = [\"api.example.com\"]\n",
         )
         .unwrap();
-        let table = tool_table(
-            Path::new("/s/sha256-ab.wasm"),
-            "sha256:ab",
-            Some("example.com/t:1.0.0".into()),
-            &grants,
-        )
-        .unwrap();
+        let locked = Locked {
+            source: "example.com/t:1.0.0".into(),
+            manifest: "sha256:cd".into(),
+            sha256: "sha256:ab".into(),
+        };
+        let path = Path::new("/s/sha256-ab.wasm");
+        let table = tool_table(path, "sha256:ab", Some(&locked), &grants).unwrap();
         let text = insert(config, "new", table.clone()).unwrap();
         assert!(
             text.starts_with("# my config\n[tools.old]\npath = \"old.wasm\" # keep\n"),
@@ -659,8 +710,12 @@ mod tests {
         let parsed: toml::Table = toml::from_str(&text).unwrap();
         assert_eq!(parsed["agents"]["default"]["provider"].as_str(), Some("p"));
         let new = &parsed["tools"]["new"];
-        assert_eq!(new["sha256"].as_str(), Some("sha256:ab"));
         assert_eq!(new["source"].as_str(), Some("example.com/t:1.0.0"));
+        // This machine's path, and the pin, are for the lock file.
+        assert!(new.get("path").is_none() && new.get("sha256").is_none());
+        let local = tool_table(path, "sha256:ab", None, &grants).unwrap();
+        assert_eq!(local["path"].as_str(), Some("/s/sha256-ab.wasm"));
+        assert_eq!(local["sha256"].as_str(), Some("sha256:ab"));
         assert_eq!(
             new["headers"]["Authorization"]["value"].as_str(),
             Some("Bearer ${KEY}")

@@ -51,15 +51,15 @@ works too.
    the tool may not fully work without it.
 5. It shows the exact `[tools.<name>]` table and asks before adding it to the
    config (`--config`, default `zaun.toml`), keeping your comments and
-   layout. The component is kept as `~/.zaun/components/sha256-<hex>.wasm`
-   (`--store DIR` to change that), and the table's `source` says which
-   reference it came from; the daemon ignores that. Nothing is saved if you
+   layout. The table's `source` says which reference it came from, and
+   `zaun.lock` which file that was; see [below](#the-lock-file). The component
+   is kept as `~/.zaun/components/sha256-<hex>.wasm`. Nothing is saved if you
    say no.
 
 The tool isn't added to any agent: put it in an agent's `tools` to use it, then
 run `zaun config reload`.
 
-The config pins the SHA-256 of the file you approved, so it can't change later
+The SHA-256 of the file you approved is pinned, so it can't change later
 without the daemon refusing it. That doesn't vouch for the first download: if
 its author published a digest somewhere you trust, pass `--sha256 HEX` and
 anything else is refused. A version in a registry can be moved to another file,
@@ -76,11 +76,41 @@ zaun tools add forecast ghcr.io/example/forecast:1.0.0 \
   --sha256 HEX --yes --allow-env EXAMPLE_API_KEY --allow-dir '${HOME}/.zaun/example'
 ```
 
+### The lock file
+
+`zaun.toml` holds what you decide: where a tool comes from and what it may do.
+`zaun.lock`, beside it, holds what `zaun tools add` worked out from that:
+
+```toml
+[tools.forecast]
+source = "ghcr.io/example/forecast:1.0.0"   # as in the config
+manifest = "sha256:..."                     # the registry's manifest
+sha256 = "sha256:..."                       # the component itself
+```
+
+It's named after the config, so `work.toml` has `work.lock`. Keep the two
+together, and don't edit it.
+
+A tool in the config has either a `path`, for a file you built or installed
+from a URL, or a `source`, which is looked up in the lock file. The daemon
+never downloads one. It refuses to start, or to reload, if a tool with a
+`source` isn't in the lock file, is there with another `source`, or its
+component is missing or changed. To install it again, remove its table from
+the config and run `zaun tools add`.
+
+Neither file says where components are kept, since that depends on the machine.
+If you use `--store DIR` instead of `~/.zaun/components`, give it to `zaun serve`
+and `zaun agents add` too.
+
+Tools added before there was a lock file have a `path`, `sha256` and `source`
+in the config, and keep working. Moving one to the lock file doesn't change its
+agents' versions, so their schedules go on.
+
 ### Publishing one
 
 What a tool asks for is in a manifest inside the component, so one SHA-256
-covers both. Write it as a `[tools.<name>]` table's fields, without `path` and
-`sha256`:
+covers both. Write it as a `[tools.<name>]` table's fields, without `path`,
+`source` and `sha256`:
 
 ```toml
 allowed_hosts = ["api.example.com"]
@@ -155,8 +185,8 @@ the release notes have the `gh attestation verify` command that checks it.
 `tools add` doesn't check it itself. A release is never replaced: to change a
 tool, release a new version.
 
-`sha256` works on any `[tools.<name>]` or `[providers.<name>]` table, not just
-installed ones, as hex with or without `sha256:` in front: if it's set, the
+`sha256` works on any `[tools.<name>]` or `[providers.<name>]` table with a
+`path`, as hex with or without `sha256:` in front: if it's set, the
 daemon refuses the file when its digest doesn't match,
 before compiling it.
 

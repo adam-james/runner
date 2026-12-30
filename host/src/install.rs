@@ -304,6 +304,7 @@ fn parse(text: &str) -> Result<(ComponentConfig, toml::Table)> {
     }
     let config = ComponentConfig {
         path: String::new(),
+        source: None,
         sha256: None,
         allowed_hosts: manifest.allowed_hosts,
         // Where requests really go is for the user's config to say.

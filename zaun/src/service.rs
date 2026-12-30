@@ -136,6 +136,7 @@ impl Catalog {
 /// Loads the daemon's config again, for `POST /v1/config/reload`.
 pub struct Reloader {
     config: String,
+    store: PathBuf,
     data_dir: PathBuf,
     runtime: CurrentRuntime,
     /// One reload at a time.
@@ -143,9 +144,10 @@ pub struct Reloader {
 }
 
 impl Reloader {
-    pub fn new(config: &str, data_dir: &Path, runtime: CurrentRuntime) -> Self {
+    pub fn new(config: &str, store: &Path, data_dir: &Path, runtime: CurrentRuntime) -> Self {
         Self {
             config: config.to_string(),
+            store: store.to_path_buf(),
             data_dir: data_dir.to_path_buf(),
             runtime,
             lock: tokio::sync::Mutex::new(()),
@@ -892,7 +894,7 @@ async fn reload_config(State(s): State<Service>) -> Result<Json<ConfigReload>, A
             ),
         )
     };
-    let runtime = host::Runtime::new(&reloader.config)
+    let runtime = host::Runtime::new(&reloader.config, &reloader.store)
         .await
         .map_err(|e| refused(e.into()))?;
     runtime
@@ -1378,14 +1380,15 @@ async fn contain(
     None
 }
 
-pub async fn serve(config: &str, data_dir: &Path, concurrency: usize) -> Result<()> {
+/// `store` has the components of the config's tools with a `source`.
+pub async fn serve(config: &str, store: &Path, data_dir: &Path, concurrency: usize) -> Result<()> {
     if concurrency == 0 {
         bail!("concurrency must be positive");
     }
     let instance = LocalInstance::acquire(data_dir)?;
     // Before the database, whose upgrades can't be undone: a config this
     // version refuses leaves it as it was.
-    let runtime = host::Runtime::new(config).await?;
+    let runtime = host::Runtime::new(config, store).await?;
     runtime.check_dirs_exclude(data_dir)?;
     let path = data_dir.join("state.sqlite3");
     let db = tokio::task::spawn_blocking(move || {
@@ -1410,7 +1413,7 @@ pub async fn serve(config: &str, data_dir: &Path, concurrency: usize) -> Result<
     let service = Service::new(db.clone(), token, runtime.agents())
         .with_components(runtime.capabilities())
         .with_versions(runtime.agent_versions())
-        .with_reloader(Reloader::new(config, data_dir, current.clone()));
+        .with_reloader(Reloader::new(config, store, data_dir, current.clone()));
     let shutdown = CancellationToken::new();
     let worker_stop = shutdown.clone();
     let http_stop = shutdown.clone();

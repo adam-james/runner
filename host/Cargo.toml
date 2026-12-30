@@ -24,5 +24,6 @@ tracing = "0.1"
 wasmparser = "=0.258.3"
 
 [dev-dependencies]
+tempfile = "3"
 wat = "=1.262.0"
 tracing-subscriber = { version = "0.3", features = ["registry"] }

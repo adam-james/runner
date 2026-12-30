@@ -8,6 +8,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use host::install::{Grant, printable};
+use host::lock::Lock;
 use host::review::Installed;
 
 use crate::install::{Source, access, purpose};
@@ -144,7 +145,13 @@ fn matching<T>(items: Vec<T>, score: impl Fn(&T) -> Option<usize>) -> Vec<T> {
     found.into_iter().map(|(_, item)| item).collect()
 }
 
-pub async fn search(query: &str, config: &Path, catalog: Option<&Path>, json: bool) -> Result<()> {
+pub async fn search(
+    query: &str,
+    config: &Path,
+    store: &Path,
+    catalog: Option<&Path>,
+    json: bool,
+) -> Result<()> {
     let entries = match catalog {
         None => parse(BUILT_IN)?,
         Some(path) => {
@@ -154,7 +161,7 @@ pub async fn search(query: &str, config: &Path, catalog: Option<&Path>, json: bo
         }
     };
     let installed = match std::fs::read_to_string(config) {
-        Ok(text) => host::review::tools(&text)
+        Ok(text) => host::review::tools(&text, &Lock::read(&host::lock::path_for(config))?, store)
             .await
             .map_err(|e| anyhow::anyhow!("{}: {e}", config.display()))?,
         // Someone may look for tools before they have a config.
@@ -275,7 +282,7 @@ pub async fn update(name: &str, from: &str, catalog: &Path, data_dir: &Path) -> 
     };
     let entries = parse(&text).with_context(|| catalog.display().to_string())?;
     let from = Source::parse(from)?;
-    let bytes = from.fetch().await?;
+    let bytes = from.fetch().await?.bytes;
     let sha256 = host::install::digest(&bytes);
     if let Some(old) = entries
         .iter()

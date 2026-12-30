@@ -5,6 +5,7 @@ mod filesystem;
 pub mod inspect;
 pub mod install;
 mod linking;
+pub mod lock;
 pub mod review;
 mod transcript;
 pub mod version;
@@ -227,7 +228,13 @@ struct ProviderConfig {
 /// A sandboxed component with network access: a provider or a tool.
 #[derive(Clone, serde::Deserialize)]
 struct ComponentConfig {
+    /// The component file. Empty for a tool with a `source` instead, until
+    /// `Lock::resolve` finds it.
+    #[serde(default)]
     path: String,
+    /// Tools only: the OCI reference it was installed from. With a `path`
+    /// too, it only says so.
+    source: Option<String>,
     /// The component file's expected SHA-256, as hex, optionally after
     /// `sha256:`. If set, the
     /// daemon refuses to start when the file's bytes don't match, so a file
@@ -281,11 +288,12 @@ struct HeaderConfig {
     hosts: Vec<String>,
 }
 
-fn load_config(path: &str) -> Result<ZaunConfig> {
+fn load_config(path: &str, store: &std::path::Path) -> Result<ZaunConfig> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| Error::msg(format!("reading config {path}: {e}")))?;
-    let mut config: ZaunConfig =
-        toml::from_str(&text).map_err(|e| Error::msg(format!("parsing config {path}: {e}")))?;
+    let lock = lock::Lock::read(&lock::path_for(path.as_ref()))?;
+    let mut config =
+        lock::config(&text, &lock, store).map_err(|e| Error::msg(format!("config {path}: {e}")))?;
     // Resolve credentials once; runs use the daemon's startup configuration.
     for (entry, component) in config
         .providers
@@ -1492,9 +1500,9 @@ pub type EventSink = Arc<dyn Fn(serde_json::Value) + Send + Sync>;
 
 impl Runtime {
     /// Loads every component and resolves named tools directly from the
-    /// config.
-    pub async fn new(path: &str) -> Result<Self> {
-        Self::from_config(load_config(path)?).await
+    /// config. Tools with a `source` are in `store`, as its lock file says.
+    pub async fn new(path: &str, store: &std::path::Path) -> Result<Self> {
+        Self::from_config(load_config(path, store)?).await
     }
 
     async fn from_config(config: ZaunConfig) -> Result<Self> {
@@ -1828,7 +1836,7 @@ fn check_sha256(component: &ComponentConfig, actual: &str) -> Result<()> {
         .map_err(|e| Error::msg(format!("sha256 for component {}: {e}", component.path)))?;
     if expected != actual {
         bail!(
-            "component {} is {actual}, but its config pins sha256 = \"{expected}\"; \
+            "component {} is {actual}, but it's pinned to {expected}; \
              the file changed since it was installed",
             component.path
         );
@@ -2636,7 +2644,7 @@ mod tests {
         };
 
         write("HOME");
-        let config = load_config(path.to_str().unwrap()).unwrap();
+        let config = load_config(path.to_str().unwrap(), "/".as_ref()).unwrap();
         assert_eq!(
             config.providers["main"].component.headers["x-api-key"].value,
             format!("k-{home}")
@@ -2647,7 +2655,7 @@ mod tests {
         );
 
         write("ZAUN_TEST_UNSET_VAR");
-        let err = load_config(path.to_str().unwrap())
+        let err = load_config(path.to_str().unwrap(), "/".as_ref())
             .err()
             .unwrap()
             .to_string();

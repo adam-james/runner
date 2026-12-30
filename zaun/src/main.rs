@@ -16,6 +16,10 @@ use zaun::{
 struct Args {
     #[arg(long, global = true, default_value_os_t = default_data_dir())]
     data_dir: PathBuf,
+    /// Where installed components are kept, named by digest. The daemon has
+    /// to be started with the one `tools add` was given.
+    #[arg(long, global = true, default_value_os_t = zaun::install::default_store())]
+    store: PathBuf,
     #[command(subcommand)]
     command: Command,
 }
@@ -135,7 +139,8 @@ enum Tools {
     Components(Components),
     /// Download a tool component, show what the manifest inside it asks to
     /// be allowed, and add it to the config as `[tools.NAME]` with what you
-    /// approve, pinned by its SHA-256. No daemon needed; add it to an agent's
+    /// approve, pinned by its SHA-256 (in the lock file beside the config, if
+    /// it's from a registry). No daemon needed; add it to an agent's
     /// `tools` to use it, and `config reload` loads it.
     Add {
         /// The tool's name in the config, and what the model calls it.
@@ -150,9 +155,6 @@ enum Tools {
         sha256: Option<String>,
         #[arg(long, default_value = "zaun.toml")]
         config: PathBuf,
-        /// Where installed components are kept, named by digest.
-        #[arg(long, default_value_os_t = zaun::install::default_store())]
-        store: PathBuf,
         /// Add it without asking. Headers and directories are left out
         /// unless --allow-env and --allow-dir name them. Needs --sha256, or a
         /// reference with a digest (NAME@sha256:<hex>).
@@ -405,7 +407,7 @@ async fn main() -> Result<()> {
             .with_ansi(std::io::stderr().is_terminal())
             .with_writer(writer)
             .init();
-        return service::serve(&config, &args.data_dir, concurrency).await;
+        return service::serve(&config, &args.store, &args.data_dir, concurrency).await;
     }
     if let Command::Tools {
         command:
@@ -414,7 +416,6 @@ async fn main() -> Result<()> {
                 from,
                 sha256,
                 config,
-                store,
                 yes,
                 allow_env,
                 allow_dir,
@@ -426,7 +427,7 @@ async fn main() -> Result<()> {
             from,
             sha256,
             config,
-            store,
+            store: args.store,
             data_dir: args.data_dir,
             yes,
             allow_env,
@@ -455,7 +456,14 @@ async fn main() -> Result<()> {
             },
     } = &args.command
     {
-        return zaun::catalog::search(&query.join(" "), config, catalog.as_deref(), *json).await;
+        return zaun::catalog::search(
+            &query.join(" "),
+            config,
+            &args.store,
+            catalog.as_deref(),
+            *json,
+        )
+        .await;
     }
     if let Command::Tools {
         command: Tools::Catalog {
@@ -501,6 +509,7 @@ async fn main() -> Result<()> {
             max_tokens,
             max_model_calls,
             config,
+            store: args.store,
             yes,
         })
         .await;

@@ -5,11 +5,13 @@
 //! enforcement.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use wasmtime::{Error, Result};
 
 use crate::inspect::{Capabilities, ComponentKind};
-use crate::{AgentDefinition, ComponentConfig, ZaunConfig};
+use crate::lock::Lock;
+use crate::{AgentDefinition, ComponentConfig};
 
 /// The most of a system prompt shown, in characters.
 const MAX_PROMPT: usize = 200;
@@ -17,9 +19,8 @@ const MAX_PROMPT: usize = 200;
 /// Checks the config `text` as the daemon would, without its env vars or
 /// compiling anything, and describes what `agent` could reach. Component
 /// files are read, and must match their pinned SHA-256.
-pub async fn agent(text: &str, agent: &str) -> Result<String> {
-    let config: ZaunConfig =
-        toml::from_str(text).map_err(|e| Error::msg(format!("parsing config: {e}")))?;
+pub async fn agent(text: &str, lock: &Lock, store: &Path, agent: &str) -> Result<String> {
+    let config = crate::lock::config(text, lock, store)?;
     let agents = crate::resolve_agents(&config)?;
     let definition = agents
         .get(agent)
@@ -93,12 +94,15 @@ pub struct Installed {
 
 /// Every tool the config `text` declares. One whose component is missing or
 /// has changed is still listed, with the problem.
-pub async fn tools(text: &str) -> Result<Vec<Installed>> {
-    let config: ZaunConfig =
-        toml::from_str(text).map_err(|e| Error::msg(format!("parsing config: {e}")))?;
+pub async fn tools(text: &str, lock: &Lock, store: &Path) -> Result<Vec<Installed>> {
+    let mut config = crate::lock::parse(text)?;
     let mut tools = Vec::new();
-    for (name, component) in &config.tools {
-        tools.push(match read(ComponentKind::Tool, name, component).await {
+    for (name, component) in &mut config.tools {
+        let found = match lock.resolve(name, component, store) {
+            Ok(()) => read(ComponentKind::Tool, name, component).await,
+            Err(e) => Err(e),
+        };
+        tools.push(match found {
             Ok((bytes, capabilities)) => Installed {
                 name: name.clone(),
                 description: crate::component::purpose(&bytes).await,

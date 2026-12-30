@@ -152,6 +152,9 @@ zaun chat --agent reader       # read_file only, using the default model
 zaun chat --agent researcher   # web_search only, gpt-5-mini, its own system prompt
 ```
 
+A tool installed from a registry has a `source` instead of a `path`, and
+`zaun.lock` says which file that is; see [the lock file](tools.md#the-lock-file).
+
 All workspace members (`host`, `zaun`, `providers/*`, `tools/*`) share a single
 `target/` directory at the repo root — that's plain Cargo workspace
 behavior, not specific to this project — so every `.wasm` ends up under

@@ -88,7 +88,7 @@ max_model_calls = 1
 
     async fn runtime(&self) -> TestRuntime {
         TestRuntime {
-            host: host::Runtime::new(self.config.to_str().unwrap())
+            host: host::Runtime::new(self.config.to_str().unwrap(), self.dir.path())
                 .await
                 .unwrap(),
             transcripts: Arc::default(),
@@ -320,7 +320,9 @@ async fn wait(db: &Database, id: &str, state: &str) -> Run {
 async fn configured_tools_are_listed_for_search_with_their_own_words() {
     let fixture = Fixture::new();
     let config = std::fs::read_to_string(&fixture.config).unwrap();
-    let tools = host::review::tools(&config).await.unwrap();
+    let tools = host::review::tools(&config, &Default::default(), fixture.dir.path())
+        .await
+        .unwrap();
     let [tool] = &tools[..] else {
         panic!("{tools:?}");
     };
@@ -2142,10 +2144,16 @@ async fn a_packed_tool_installs_with_only_what_was_allowed() {
     assert!(bare.get("headers").is_none() && bare.get("dir").is_none());
 
     // The daemon loads it, until the stored file changes.
-    host::Runtime::new(config).await.unwrap();
+    host::Runtime::new(config, fixture.dir.path())
+        .await
+        .unwrap();
     let stored = bare["path"].as_str().unwrap();
     std::fs::copy(component, stored).unwrap();
-    let error = host::Runtime::new(config).await.err().unwrap().to_string();
+    let error = host::Runtime::new(config, fixture.dir.path())
+        .await
+        .err()
+        .unwrap()
+        .to_string();
     assert!(error.contains("the file changed"), "{error}");
 
     let allow = [
@@ -2164,6 +2172,138 @@ async fn a_packed_tool_installs_with_only_what_was_allowed() {
         std::fs::read(stored).unwrap(),
         std::fs::read(packed).unwrap()
     );
+}
+
+/// A registry with `component` under every name and version, returning its
+/// address.
+fn serve_registry(component: Vec<u8>) -> String {
+    use std::io::{Read, Write};
+    let manifest = serde_json::to_vec(&json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": {
+            "mediaType": "application/vnd.wasm.config.v0+json",
+            "digest": host::install::digest(b"{}"),
+            "size": 2,
+        },
+        "layers": [{
+            "mediaType": "application/wasm",
+            "digest": host::install::digest(&component),
+            "size": component.len(),
+        }],
+    }))
+    .unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut request = [0; 4096];
+            let length = stream.read(&mut request).unwrap_or(0);
+            let asks_manifest = String::from_utf8_lossy(&request[..length]).contains("/manifests/");
+            let body = if asks_manifest { &manifest } else { &component };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/vnd.oci.image.manifest.v1+json\r\n\
+                 content-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(body);
+        }
+    });
+    address
+}
+
+#[tokio::test]
+#[ignore = "requires WASM fixture build"]
+async fn a_registry_tool_is_pinned_in_the_lock_file() {
+    let fixture = Fixture::new();
+    let dir = fixture.dir.path();
+    let config = fixture.config.to_str().unwrap();
+    let original = std::fs::read_to_string(config).unwrap();
+    let parsed: toml::Table = toml::from_str(&original).unwrap();
+    let component = std::fs::read(parsed["tools"]["fixture"]["path"].as_str().unwrap()).unwrap();
+    let digest = host::install::digest(&component);
+    let source = format!("{}/fixture:1.0.0", serve_registry(component.clone()));
+    let store = dir.join("store");
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_zaun"))
+            .env("HOME", dir.join("home"))
+            .env_remove("ZAUN_DATA_DIR")
+            .args(args)
+            .args(["--config", config, "--store", store.to_str().unwrap()])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned()
+            + &String::from_utf8_lossy(&output.stderr);
+        (output.status.success(), text)
+    };
+    for name in ["one", "two"] {
+        let (ok, text) = run(&["tools", "add", name, &source, "--yes", "--sha256", &digest]);
+        assert!(ok, "{text}");
+    }
+
+    let added = std::fs::read_to_string(config).unwrap();
+    for line in original.lines() {
+        assert!(added.contains(line), "{line}: {added}");
+    }
+    let one = toml::from_str::<toml::Table>(&added).unwrap()["tools"]["one"].clone();
+    assert_eq!(
+        one,
+        toml::from_str(&format!("source = \"{source}\"")).unwrap()
+    );
+    let lock_path = dir.join("zaun.lock");
+    let lock = std::fs::read_to_string(&lock_path).unwrap();
+    assert!(!lock.contains(store.to_str().unwrap()), "{lock}");
+    let locked: toml::Table = toml::from_str(&lock).unwrap();
+    for name in ["one", "two"] {
+        assert_eq!(locked["tools"][name]["sha256"].as_str(), Some(&*digest));
+    }
+
+    let agent = [
+        "agents",
+        "add",
+        "a",
+        "--provider",
+        "fixture",
+        "--tool",
+        "one",
+        "--yes",
+    ];
+    let (ok, text) = run(&agent);
+    assert!(ok, "{text}");
+    let runtime = host::Runtime::new(config, &store).await.unwrap();
+    let version = runtime.agent_version("a").unwrap();
+
+    // What `tools add` wrote before the lock file still loads, as the same
+    // version, so schedules go on.
+    let stored = store.join(format!("{}.wasm", digest.replace(':', "-")));
+    let with_agent = std::fs::read_to_string(config).unwrap();
+    let old = with_agent.replacen(
+        &format!("source = \"{source}\""),
+        &format!("path = {stored:?}\nsha256 = \"{digest}\"\nsource = \"{source}\""),
+        1,
+    );
+    std::fs::write(config, old).unwrap();
+    let runtime = host::Runtime::new(config, &store).await.unwrap();
+    assert_eq!(runtime.agent_version("a").unwrap(), version);
+    std::fs::write(config, with_agent).unwrap();
+
+    // Without exactly that component, nothing starts, and search says why.
+    let refused = async |want: &str| {
+        let error = host::Runtime::new(config, &store).await.err().unwrap();
+        assert!(error.to_string().contains(want), "{error}");
+        let (ok, text) = run(&["tools", "search", "one"]);
+        assert!(ok && text.contains(want), "{text}");
+    };
+    std::fs::write(&stored, b"other").unwrap();
+    refused("the file changed").await;
+    std::fs::remove_file(&stored).unwrap();
+    refused("its component isn't at").await;
+    std::fs::write(&stored, &component).unwrap();
+    std::fs::remove_file(&lock_path).unwrap();
+    refused("the lock file has no entry").await;
 }
 
 #[tokio::test]
@@ -2287,7 +2427,9 @@ async fn an_agent_is_added_only_as_reviewed_and_the_daemon_loads_it() {
 
     let text = std::fs::read_to_string(config).unwrap();
     assert!(text.starts_with(&original), "{text}");
-    let runtime = host::Runtime::new(config).await.unwrap();
+    let runtime = host::Runtime::new(config, fixture.dir.path())
+        .await
+        .unwrap();
     let helper = runtime
         .agents()
         .into_iter()
@@ -2465,7 +2607,7 @@ async fn fixed_input_overrides_the_model_and_must_name_a_field() {
     assert!(!call.to_string().contains("example.com"), "{call}");
 
     with(r#"{ too = "me@example.com" }"#);
-    let error = host::Runtime::new(fixture.config.to_str().unwrap())
+    let error = host::Runtime::new(fixture.config.to_str().unwrap(), fixture.dir.path())
         .await
         .err()
         .unwrap()

@@ -680,7 +680,7 @@ async fn a_refused_config_leaves_the_database_as_it_was() {
         "[agents.default]\nprovider = \"main\"\ndelegates = [\"default\"]\n",
     )
     .unwrap();
-    let error = zaun::service::serve(config.to_str().unwrap(), dir.path(), 1)
+    let error = zaun::service::serve(config.to_str().unwrap(), dir.path(), dir.path(), 1)
         .await
         .unwrap_err();
     assert!(error.to_string().contains("`delegates`"), "{error}");
