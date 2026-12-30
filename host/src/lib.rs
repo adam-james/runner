@@ -2924,6 +2924,20 @@ mod tests {
         assert!([zaun, host_alone].contains(&id), "{id}");
     }
 
+    /// Moving a tool to a registry mustn't pause schedules by itself.
+    #[test]
+    fn a_tools_source_is_not_part_of_what_a_version_records() {
+        let capabilities = |more: &str| {
+            let text = format!("path = \"t.wasm\"\nallowed_hosts = [\"example.com\"]\n{more}");
+            let config: ComponentConfig = toml::from_str(&text).unwrap();
+            let kind = inspect::ComponentKind::Tool;
+            let caps = inspect::Capabilities::from_imports(vec![], kind, "t", &config);
+            serde_json::to_value(caps).unwrap()
+        };
+        let source = "source = \"ghcr.io/owner/t:1.0.0\"";
+        assert_eq!(capabilities(source), capabilities(""));
+    }
+
     #[test]
     fn dated_prompts_start_with_the_weekday_and_date() {
         let date = chrono::NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();

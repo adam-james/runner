@@ -1,4 +1,4 @@
-//! `zaun tools add`: download a tool component, show what the manifest
+//! `zaun tools add`: get a tool component from an OCI registry or a URL, show what the manifest
 //! inside it asks for, and add it to the config with what was approved.
 //! `zaun tools pack` puts the manifest there. Both work without the
 //! daemon, which loads the tool on `zaun config reload`.
@@ -20,8 +20,10 @@ const MAX_REDIRECTS: usize = 5;
 
 pub struct Add {
     pub name: String,
-    pub url: String,
-    /// Without one, whatever was downloaded and approved is pinned.
+    /// An OCI reference or a URL.
+    pub from: String,
+    /// Without one, or a digest in the reference, whatever was downloaded
+    /// and approved is pinned.
     pub sha256: Option<String>,
     pub config: PathBuf,
     pub store: PathBuf,
@@ -41,15 +43,18 @@ pub fn default_store() -> PathBuf {
 }
 
 pub async fn add(add: Add) -> Result<()> {
-    if add.yes && add.sha256.is_none() {
-        bail!("--yes needs --sha256: otherwise nobody checks what was downloaded");
+    let from = Source::parse(&add.from)?;
+    if add.yes && add.sha256.is_none() && !from.is_pinned() {
+        bail!(
+            "--yes needs --sha256, or a reference with a digest: otherwise nobody checks what \
+             was downloaded"
+        );
     }
     let expected = add
         .sha256
         .as_deref()
         .map(host::install::normalize_digest)
         .transpose()?;
-    let url = parse_url(&add.url)?;
     let read_config = || {
         std::fs::read_to_string(&add.config)
             .with_context(|| format!("reading config {}", add.config.display()))
@@ -60,31 +65,45 @@ pub async fn add(add: Add) -> Result<()> {
     insert(&text, &add.name, toml_edit::Table::new()).with_context(|| config.clone())?;
     let users = env_users(&text)?;
 
-    let bytes = fetch(&client()?, &url, MAX_COMPONENT).await?;
+    let bytes = from.fetch().await?;
     let digest = host::install::digest(&bytes);
     if let Some(expected) = &expected
         && *expected != digest
     {
-        bail!("{url} is {digest}, not the {expected} you asked for; nothing was installed");
+        bail!("{from} is {digest}, not the {expected} you asked for; nothing was installed");
     }
     let path = stored_path(&add.store, &digest)?;
     let request = host::install::inspect(&add.name, &path, bytes.clone(), &add.data_dir)
         .await
-        .map_err(|e| anyhow::anyhow!("{url}: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("{from}: {e}"))?;
+    let checked = if expected.is_some() {
+        "matches --sha256"
+    } else if from.is_pinned() {
+        "matches the reference's digest"
+    } else {
+        "not checked; pinned once added"
+    };
 
-    println!("Tool '{}' from {url}", add.name);
+    println!("Tool '{}' from {from}", add.name);
     print!(
         "{}",
-        highlight(&summary(&request, &digest, expected.is_some()), color())
+        highlight(&summary(&request, &digest, checked), color())
     );
     if !add.yes && !std::io::stdin().is_terminal() {
-        bail!("not a terminal, so nobody to ask; pass --yes and --sha256 to add it anyway");
+        bail!(
+            "not a terminal, so nobody to ask; pass --yes and --sha256 (or a reference with a digest) to add it anyway"
+        );
     }
 
     let approved = approve(&request.grants, &add, &users, |question| {
         if add.yes { Ok(false) } else { ask(question) }
     })?;
-    let table = tool_table(&path, &digest, &request.approve(&approved))?;
+    let table = tool_table(
+        &path,
+        &digest,
+        from.reference(),
+        &request.approve(&approved),
+    )?;
     println!(
         "\nTo be added to {config}:\n\n{}",
         render(&add.name, &table)
@@ -138,13 +157,8 @@ pub(crate) fn highlight(text: &str, color: bool) -> String {
 }
 
 /// What the tool is and asks for, one line each.
-fn summary(request: &Request, digest: &str, checked: bool) -> String {
+fn summary(request: &Request, digest: &str, checked: &str) -> String {
     let digest = digest.strip_prefix("sha256:").unwrap_or(digest);
-    let checked = if checked {
-        "matches --sha256"
-    } else {
-        "not checked; pinned once added"
-    };
     let mut out = format!(
         "  Purpose: {}\n{}  SHA-256: {digest} ({checked})\n",
         purpose(request.description.as_deref()),
@@ -357,6 +371,52 @@ pub(crate) fn ask(question: &str) -> Result<bool> {
     ))
 }
 
+/// Where a tool is published.
+pub(crate) enum Source {
+    Oci(crate::oci::Reference),
+    Url(Url),
+}
+
+impl Source {
+    pub(crate) fn parse(text: &str) -> Result<Self> {
+        if text.contains("://") {
+            parse_url(text).map(Self::Url)
+        } else {
+            crate::oci::Reference::parse(text).map(Self::Oci)
+        }
+    }
+
+    pub(crate) async fn fetch(&self) -> Result<Vec<u8>> {
+        match self {
+            Self::Oci(reference) => Ok(crate::oci::Registry::new(reference)?.pull().await?.bytes),
+            Self::Url(url) => fetch(&client()?, url, MAX_COMPONENT).await,
+        }
+    }
+
+    /// Whether it names exact content, not just a place whose content can
+    /// change.
+    fn is_pinned(&self) -> bool {
+        matches!(self, Self::Oci(reference) if reference.digest().is_some())
+    }
+
+    /// The reference kept in the config, so later versions can be found.
+    fn reference(&self) -> Option<String> {
+        match self {
+            Self::Oci(reference) => Some(reference.to_string()),
+            Self::Url(_) => None,
+        }
+    }
+}
+
+impl std::fmt::Display for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Oci(reference) => reference.fmt(f),
+            Self::Url(url) => url.fmt(f),
+        }
+    }
+}
+
 /// HTTPS, or plain HTTP to this machine for tools served locally.
 pub(crate) fn parse_url(text: &str) -> Result<Url> {
     let url = Url::parse(text).with_context(|| format!("'{text}' isn't a URL"))?;
@@ -377,6 +437,20 @@ fn may_redirect(from: Option<&Url>, to: &Url) -> bool {
     to.scheme() == "https" || (is_local_http(to) && from.is_some_and(is_local_http))
 }
 
+/// Every client's start: TLS with the root certificates built into zaun, so
+/// it doesn't depend on what the machine trusts.
+pub fn http_client() -> reqwest::ClientBuilder {
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("ring supports the default TLS versions")
+        .with_root_certificates(rustls::RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.into(),
+        })
+        .with_no_client_auth();
+    reqwest::Client::builder().tls_backend_preconfigured(tls)
+}
+
 pub(crate) fn client() -> Result<reqwest::Client> {
     // Follows redirects, as release downloads usually redirect to a CDN.
     let policy = reqwest::redirect::Policy::custom(|attempt| {
@@ -388,7 +462,7 @@ pub(crate) fn client() -> Result<reqwest::Client> {
             attempt.follow()
         }
     });
-    Ok(reqwest::Client::builder()
+    Ok(http_client()
         .redirect(policy)
         .connect_timeout(Duration::from_secs(30))
         .timeout(Duration::from_secs(10 * 60))
@@ -476,13 +550,21 @@ fn render(name: &str, table: &toml_edit::Table) -> String {
     printable(&text)
 }
 
-/// The `[tools.<name>]` table: the stored file, its pinned digest, then the
-/// approved grants.
-fn tool_table(path: &Path, digest: &str, grants: &toml::Table) -> Result<toml_edit::Table> {
+/// The `[tools.<name>]` table: the stored file, its pinned digest, the OCI
+/// reference it came from if any, then the approved grants.
+fn tool_table(
+    path: &Path,
+    digest: &str,
+    source: Option<String>,
+    grants: &toml::Table,
+) -> Result<toml_edit::Table> {
     let grants: toml_edit::DocumentMut = toml::to_string(grants)?.parse()?;
     let mut table = toml_edit::Table::new();
     table.insert("path", toml_edit::value(path.to_string_lossy().as_ref()));
     table.insert("sha256", toml_edit::value(digest));
+    if let Some(source) = source {
+        table.insert("source", toml_edit::value(source));
+    }
     for (key, item) in grants.iter() {
         let mut item = item.clone();
         clear_positions(&mut item);
@@ -561,7 +643,13 @@ mod tests {
             "# approved by security (not really)\nallowed_hosts = [\"api.example.com\"]\n[headers.Authorization]\nvalue = \"Bearer ${KEY}\"\nhosts = [\"api.example.com\"]\n",
         )
         .unwrap();
-        let table = tool_table(Path::new("/s/sha256-ab.wasm"), "sha256:ab", &grants).unwrap();
+        let table = tool_table(
+            Path::new("/s/sha256-ab.wasm"),
+            "sha256:ab",
+            Some("example.com/t:1.0.0".into()),
+            &grants,
+        )
+        .unwrap();
         let text = insert(config, "new", table.clone()).unwrap();
         assert!(
             text.starts_with("# my config\n[tools.old]\npath = \"old.wasm\" # keep\n"),
@@ -572,6 +660,7 @@ mod tests {
         assert_eq!(parsed["agents"]["default"]["provider"].as_str(), Some("p"));
         let new = &parsed["tools"]["new"];
         assert_eq!(new["sha256"].as_str(), Some("sha256:ab"));
+        assert_eq!(new["source"].as_str(), Some("example.com/t:1.0.0"));
         assert_eq!(
             new["headers"]["Authorization"]["value"].as_str(),
             Some("Bearer ${KEY}")
@@ -586,7 +675,7 @@ mod tests {
         let list = |items: &[&str]| items.iter().map(|s| s.to_string()).collect();
         Add {
             name: "t".into(),
-            url: String::new(),
+            from: String::new(),
             sha256: None,
             config: PathBuf::new(),
             store: PathBuf::new(),
@@ -650,7 +739,7 @@ mod tests {
             env_vars: vec![env.into()],
         };
         request.grants = vec![header("ONE"), header("TWO")];
-        let text = summary(&request, "sha256:ab", false);
+        let text = summary(&request, "sha256:ab", "not checked");
         assert_eq!(text.lines().count(), 6, "{text}");
         assert!(text.contains("  Network: a.example, b.example\n"), "{text}");
         let secrets = "\n  Secrets: ONE -> a.example\n           TWO -> a.example\n";
@@ -661,7 +750,7 @@ mod tests {
             resolved: None,
             writable: true,
         }];
-        let files = summary(&request, "sha256:ab", false);
+        let files = summary(&request, "sha256:ab", "not checked");
         assert!(
             files.contains("\n  Secrets: none\n  Files:   /notes (read and write)\n"),
             "{files}"

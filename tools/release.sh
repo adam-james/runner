@@ -27,11 +27,11 @@ digest=${packed%% *}
 digest=${digest#sha256:}
 [[ $digest =~ ^[0-9a-f]{64}$ ]] || fail "no digest from tools pack: $packed"
 
-repo=${GITHUB_REPOSITORY:-adam-james/runner}
+repo=${GITHUB_REPOSITORY:-adam-james/zaun}
 cat > dist/notes.md <<NOTES
 \`\`\`bash
 zaun tools add $tool \\
-  https://github.com/$repo/releases/download/$tag/$tool.wasm \\
+  ghcr.io/$repo/$tool:$version \\
   --sha256 $digest
 \`\`\`
 
@@ -44,8 +44,7 @@ $(grep -v '^#' "$manifest")
 Built from $(git rev-parse HEAD). To check that before installing:
 
 \`\`\`bash
-gh release download $tag --repo $repo --pattern $tool.wasm
-gh attestation verify $tool.wasm --repo $repo \\
+gh attestation verify oci://ghcr.io/$repo/$tool:$version --repo $repo \\
   --signer-workflow $repo/.github/workflows/release-tool.yml \\
   --source-ref refs/tags/$tag
 \`\`\`

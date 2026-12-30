@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use host::install::{Grant, printable};
 use host::review::Installed;
 
-use crate::install::{MAX_COMPONENT, access, client, fetch, parse_url, purpose};
+use crate::install::{Source, access, purpose};
 
 /// The catalog of this repo's released tools.
 const BUILT_IN: &str = include_str!("../../tools/catalog.toml");
@@ -20,7 +20,10 @@ const BUILT_IN: &str = include_str!("../../tools/catalog.toml");
 #[serde(deny_unknown_fields)]
 struct RawEntry {
     description: String,
-    url: String,
+    /// The OCI reference or the URL it's published at; one of them.
+    #[serde(rename = "ref")]
+    reference: Option<String>,
+    url: Option<String>,
     sha256: String,
     /// The manifest inside the component.
     #[serde(default)]
@@ -31,7 +34,8 @@ struct RawEntry {
 struct Entry {
     name: String,
     description: String,
-    url: String,
+    /// An OCI reference or a URL.
+    from: String,
     sha256: String,
     manifest: toml::Table,
     /// The command that installs it.
@@ -57,12 +61,16 @@ fn parse(text: &str) -> Result<Vec<Entry>> {
 
 fn entry(name: &str, raw: RawEntry) -> Result<Entry> {
     check_name(name)?;
-    let url = parse_url(&raw.url)?.to_string();
-    if !url
+    let from = match (raw.reference, raw.url) {
+        (Some(reference), None) => crate::oci::Reference::parse(&reference)?.to_string(),
+        (None, Some(url)) => crate::install::parse_url(&url)?.to_string(),
+        _ => bail!("it needs a `ref` or a `url`, and not both"),
+    };
+    if !from
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || "-._~:/%+@=,".contains(c))
     {
-        bail!("its URL has characters a shell could act on");
+        bail!("where it's published has characters a shell could act on");
     }
     let sha256 =
         host::install::normalize_digest(&raw.sha256).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -70,10 +78,10 @@ fn entry(name: &str, raw: RawEntry) -> Result<Entry> {
         host::install::listed(&raw.manifest).map_err(|e| anyhow::anyhow!("{e}"))?;
     let hex = sha256.trim_start_matches("sha256:");
     Ok(Entry {
-        add: format!("zaun tools add {name} {url} --sha256 {hex}"),
+        add: format!("zaun tools add {name} {from} --sha256 {hex}"),
         name: name.to_string(),
         description: raw.description,
-        url,
+        from,
         sha256,
         manifest: raw.manifest,
         allowed_hosts,
@@ -256,8 +264,9 @@ fn report(installed: &[Installed], entries: &[Entry], taken: &[String]) -> Strin
     printable(&out)
 }
 
-/// `zaun tools catalog`: writes the entry for the component at `url`.
-pub async fn update(name: &str, url: &str, catalog: &Path, data_dir: &Path) -> Result<()> {
+/// `zaun tools catalog`: writes the entry for the component at `from`, an
+/// OCI reference or a URL.
+pub async fn update(name: &str, from: &str, catalog: &Path, data_dir: &Path) -> Result<()> {
     check_name(name)?;
     let text = match std::fs::read_to_string(catalog) {
         Ok(text) => text,
@@ -265,28 +274,28 @@ pub async fn update(name: &str, url: &str, catalog: &Path, data_dir: &Path) -> R
         Err(e) => return Err(e).with_context(|| format!("reading {}", catalog.display())),
     };
     let entries = parse(&text).with_context(|| catalog.display().to_string())?;
-    let url = parse_url(url)?;
-    let bytes = fetch(&client()?, &url, MAX_COMPONENT).await?;
+    let from = Source::parse(from)?;
+    let bytes = from.fetch().await?;
     let sha256 = host::install::digest(&bytes);
     if let Some(old) = entries
         .iter()
-        .find(|entry| entry.url == url.as_str() && entry.sha256 != sha256)
+        .find(|entry| entry.from == from.to_string() && entry.sha256 != sha256)
     {
         bail!(
-            "{url} is {sha256}, but the catalog has {} for it; a published file shouldn't \
-             change, so publish the new one at a new URL",
+            "{from} is {sha256}, but the catalog has {} for it; a published file shouldn't \
+             change, so publish the new one as a new version",
             old.sha256
         );
     }
     let request = host::install::inspect(name, Path::new(""), bytes, data_dir)
         .await
-        .map_err(|e| anyhow::anyhow!("{url}: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("{from}: {e}"))?;
     let description = request
         .description
         .as_deref()
-        .with_context(|| format!("{url}: it didn't say what it does"))?;
+        .with_context(|| format!("{from}: it didn't say what it does"))?;
     let manifest = request.approve(&request.grants);
-    let text = set(&text, name, description, url.as_str(), &sha256, manifest)?;
+    let text = set(&text, name, description, &from, &sha256, manifest)?;
     // Never write one that `search` would refuse.
     parse(&text)?;
     std::fs::write(catalog, text).with_context(|| format!("writing {}", catalog.display()))?;
@@ -299,13 +308,17 @@ fn set(
     text: &str,
     name: &str,
     description: &str,
-    url: &str,
+    from: &Source,
     sha256: &str,
     manifest: toml::Table,
 ) -> Result<String> {
     let mut entry = toml::Table::new();
     entry.insert("description".into(), description.into());
-    entry.insert("url".into(), url.into());
+    let key = match from {
+        Source::Oci(_) => "ref",
+        Source::Url(_) => "url",
+    };
+    entry.insert(key.into(), from.to_string().into());
     entry.insert("sha256".into(), sha256.into());
     if !manifest.is_empty() {
         entry.insert("manifest".into(), manifest.into());
@@ -400,6 +413,8 @@ mod tests {
         }
         let url = "https://example.com/w.wasm";
         assert!(parse(&catalog("w", url, "extra = 1\n")).is_err());
+        assert!(parse(&catalog("w", url, "ref = \"example.com/w:1.0.0\"\n")).is_err());
+        assert!(parse(&catalog("w", url, "").replace("url =", "ref =")).is_err());
         let literal = "[w.manifest.headers.a]\nvalue = \"key\"\nhosts = [\"example.com\"]\n";
         assert!(parse(&catalog("w", url, literal)).is_err());
 
@@ -419,15 +434,17 @@ mod tests {
         )
         .unwrap();
         let digest = format!("sha256:{HEX}");
-        let set = |text: &str, url: &str| {
-            set(text, "b", "Does b.", url, &digest, manifest.clone()).unwrap()
+        let set = |text: &str, from: &str| {
+            let from = Source::parse(from).unwrap();
+            set(text, "b", "Does b.", &from, &digest, manifest.clone()).unwrap()
         };
         let text = set(&text, "https://example.com/1.wasm");
-        let text = set(&text, "https://example.com/2.wasm");
+        let text = set(&text, "example.com/b:2.0.0");
         assert!(text.starts_with(&format!("# Ours.\n\n{first}")), "{text}");
         let entries = parse(&text).unwrap();
         assert_eq!(names(&entries), ["a", "b"]);
-        assert_eq!(entries[1].url, "https://example.com/2.wasm");
+        assert_eq!(entries[1].from, "example.com/b:2.0.0");
+        assert!(text.contains("\nref = \"example.com/b:2.0.0\"\n"), "{text}");
         assert_eq!(entries[1].manifest, manifest);
         assert!(report(&[], &entries, &[]).contains("Secrets: KEY -> example.com"));
     }
