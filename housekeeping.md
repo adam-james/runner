@@ -14,3 +14,9 @@
 - switch build target to wasm32-wasip3 once Rust 1.100 ships it on stable (~late Nov 2026)
 - migrate tools to WASI 0.3 http (off wstd) - wait for a p3 wstd or a need for streaming tool output / parallel tool calls
 - deferred: agent to agent communication
+- commit `zaun.toml` and `zaun.lock` to a project's git repo, as a manifest of its agents
+  - add the lock file first: closed PR #117, branch `zaun-lock`, has it written and tested. It moves tools' digests out of `zaun.toml`, so neither file has paths of one machine. Tools pinned in `zaun.toml` have to keep loading, as the same agent version
+  - approve on each machine: in a cloned repo the config is someone else's request for access, not the user's decision. Show what it asks for before running it, and ask again when a pull widens it
+  - keep personal settings (email addresses, gateway URLs, local paths) out of the shared file, e.g. in an uncommitted `zaun.local.toml` that overrides it, or env vars
+  - `zaun tools install`: fetch exactly what the lock file lists. The daemon still never downloads
+  - the daemon loads one config; decide between a daemon per project and one that serves several
