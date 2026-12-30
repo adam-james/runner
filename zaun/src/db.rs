@@ -79,6 +79,13 @@ pub struct Event {
     pub data: Value,
 }
 
+/// One record in a schedule's history. If it's about a run, `data` names it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScheduleEvent {
+    pub id: i64,
+    pub data: Value,
+}
+
 /// An agent definition's version: what runs of it were allowed. See
 /// `host::version`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1272,7 +1279,7 @@ impl Database {
 
     /// What was done to a schedule and what it did, oldest first. Each
     /// record's `id` orders it among all schedules' records.
-    pub fn schedule_history(&self, id: &str) -> Result<Vec<Event>> {
+    pub fn schedule_history(&self, id: &str) -> Result<Vec<ScheduleEvent>> {
         let conn = self.0.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, created_at, data FROM schedule_events WHERE schedule_id=?1 ORDER BY id",
@@ -1288,11 +1295,7 @@ impl Database {
             let (seq, at, data) = row?;
             let mut data: Value = serde_json::from_str(&data)?;
             data["at"] = json!(at);
-            Ok(Event {
-                id: seq,
-                run_id: String::new(),
-                data,
-            })
+            Ok(ScheduleEvent { id: seq, data })
         })
         .collect()
     }

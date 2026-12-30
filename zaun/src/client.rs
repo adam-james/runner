@@ -7,7 +7,7 @@ use reqwest::{Client as HttpClient, Method, Response};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use crate::db::{Event, Notification, Run, Schedule, Session};
+use crate::db::{Event, Notification, Run, Schedule, ScheduleEvent, Session};
 use crate::service::{Approval, ConnectionInfo};
 use crate::ui::Ui;
 
@@ -217,7 +217,7 @@ impl Client {
     }
 
     /// What was done to a schedule and what it did, oldest first.
-    pub async fn schedule_history(&self, id: &str) -> Result<Vec<Event>> {
+    pub async fn schedule_history(&self, id: &str) -> Result<Vec<ScheduleEvent>> {
         self.json(Method::GET, &format!("/v1/schedules/{id}/history"), None)
             .await
     }
