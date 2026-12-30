@@ -116,7 +116,7 @@ pub async fn add(add: Add) -> Result<()> {
     // Read again: it may have been edited while the questions were open.
     let text = insert(&read_config()?, &add.name, table).with_context(|| config.clone())?;
     store(&path, &digest, &bytes)?;
-    std::fs::write(&add.config, text).with_context(|| format!("writing config {config}"))?;
+    replace(&add.config, &text)?;
     println!(
         "Added [tools.{}] to {config}. Add it to an agent's `tools` to use it, then load it with \
          `zaun config reload`.",
@@ -511,6 +511,21 @@ fn store(path: &Path, digest: &str, bytes: &[u8]) -> Result<()> {
     std::fs::rename(&temp, path).with_context(|| format!("writing {}", path.display()))
 }
 
+/// Writes `text` to `path` all at once, so nothing reads half of it. An
+/// existing file keeps its permissions, and a link to it stays one.
+pub(crate) fn replace(path: &Path, text: &str) -> Result<()> {
+    let write = || {
+        let target = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let temp = target.with_extension(format!("{}.tmp", std::process::id()));
+        std::fs::write(&temp, text)?;
+        if let Ok(existing) = std::fs::metadata(&target) {
+            std::fs::set_permissions(&temp, existing.permissions())?;
+        }
+        std::fs::rename(&temp, &target)
+    };
+    write().with_context(|| format!("writing {}", path.display()))
+}
+
 /// The config `text` with `[tools.<name>]` added, and the rest as it was.
 fn insert(text: &str, name: &str, table: toml_edit::Table) -> Result<String> {
     insert_table(text, "tools", "tool", name, table)
@@ -634,6 +649,30 @@ mod tests {
             std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
             1
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_config_keeps_its_permissions_and_link() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let (real, link) = (dir.path().join("real.toml"), dir.path().join("zaun.toml"));
+        std::fs::write(&real, "old").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&real, &link).unwrap();
+        replace(&link, "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "new");
+        assert!(link.is_symlink());
+        let mode = std::fs::metadata(&real).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    /// Wasmtime starts its TLS this way for components' requests. It panics
+    /// if zaun's dependencies bring in a second crypto library.
+    #[test]
+    fn components_can_use_tls() {
+        let _ = rustls::ClientConfig::builder();
     }
 
     #[test]

@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use host::install::printable;
 
-use crate::install::{ask, color, highlight, insert_table};
+use crate::install::{ask, color, highlight, insert_table, replace};
 
 pub struct Add {
     pub name: String,
@@ -57,7 +57,7 @@ pub async fn add(add: Add) -> Result<()> {
     host::review::agent(&text, &add.name)
         .await
         .map_err(|e| anyhow::anyhow!("{config} changed, and with this agent: {e}"))?;
-    std::fs::write(&add.config, text).with_context(|| format!("writing config {config}"))?;
+    replace(&add.config, &text)?;
     println!(
         "Added [agents.{}] to {config}. Load it with `zaun config reload`, then try `zaun \
          chat --agent {}`.",
