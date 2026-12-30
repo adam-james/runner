@@ -1,0 +1,10 @@
+# What this tool asks for when someone installs it with `zaun tools add`.
+# Add `fixed_input` yourself afterwards, so the model can't choose who gets
+# the email: a manifest can't set it.
+allowed_hosts = ["api.resend.com"]
+timeout_secs = 30
+
+# Resend's API key, from https://resend.com; the tool never sees it.
+[headers.authorization]
+value = "Bearer ${RESEND_API_KEY}"
+hosts = ["api.resend.com"]

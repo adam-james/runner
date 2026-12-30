@@ -210,6 +210,33 @@ is needed here, so there's no `headers` entry.
 - **It's part of the agent's version**, so changing it pauses schedules pinned
   to that agent until you approve them.
 
+## Fixing a tool's input
+
+Set `fixed_input` on a tool to decide some of its input yourself instead of
+leaving it to the model, such as who an email goes to:
+
+```toml
+[tools.send_email]
+path = "target/wasm32-wasip2/release/email.wasm"
+allowed_hosts = ["api.resend.com"]
+fixed_input = { from = "Zaun <zaun@example.com>", to = "me@example.com" }
+```
+
+- **The model can't change it.** The host sets these fields on every call,
+  over anything the model put there, and leaves them out of what the model is
+  told to fill in. It's only told which fields you set, not their values.
+- **Names must match the tool's own fields.** The daemon refuses to start on
+  one the tool doesn't have, since a misspelled `to` would leave the real one
+  to the model.
+- **It's not for secrets.** The tool sees the values, and `tools inspect`, run
+  output and agent versions show them. Use `headers` for credentials.
+- **It's part of the agent's version**, so changing it pauses schedules pinned
+  to that agent until you approve them.
+
+The same component can be configured twice under different names, e.g. to
+email two people. Providers can't have `fixed_input`, and a tool installed with
+`zaun tools add` can't ask for it: add it to the table yourself.
+
 ## Switching provider or adding tools
 
 Edit the TOML, no recompiling needed — the same tool binaries work against any

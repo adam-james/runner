@@ -18,6 +18,12 @@ has its requests sent there instead. The component still names its allowed
 host, and that's what the allow-list checks; the audit log records both, the
 second as `sent_to`.
 
+An allowed host limits where a tool can connect, not what a model can make it
+do there. Where that matters, such as who an email goes to, set the field with
+[`fixed_input`](configuration.md#fixing-a-tools-input): the host enforces it, so
+a prompt injection can't change it. The audit log records which fields were
+set on each call, not their values.
+
 To see what a component can do before relying on it:
 
 ```bash
@@ -166,7 +172,7 @@ no `turn.finished` because the daemon stopped mid-run.
 
 `turn.started` also names the run's agent version: a snapshot of what the
 agent was allowed when the run started, kept after `zaun.toml` changes. It
-holds the provider and model, each tool's allowed hosts, any `base_url`, header names and the
+holds the provider and model, each tool's allowed hosts, any `base_url` and `fixed_input`, header names and the
 hosts they go to (never values), directory, limits and component digest, plus
 limits and a hash of the system prompt. Its id is the
 snapshot's SHA-256, so any change to the config or a component's bytes makes a

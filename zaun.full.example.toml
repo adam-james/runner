@@ -54,6 +54,17 @@ headers = { authorization = { value = "Bearer ${TAVILY_API_KEY}", hosts = [
     "api.tavily.com",
 ] } }
 
+# Sends email through Resend. Commented out, since it needs RESEND_API_KEY set.
+# Keep `to` in fixed_input: without it, the model chooses who gets the email.
+# [tools.send_email]
+# path = "target/wasm32-wasip2/release/email.wasm"
+# allowed_hosts = ["api.resend.com"]
+# timeout_secs = 30
+# headers = { authorization = { value = "Bearer ${RESEND_API_KEY}", hosts = [
+#     "api.resend.com",
+# ] } }
+# fixed_input = { from = "Zaun <onboarding@resend.dev>", to = "me@example.com" }
+
 # Open jobs from company boards on Greenhouse, Lever and Ashby, and the latest
 # Hacker News "Who is hiring?" thread. Public APIs, no key.
 [tools.job_boards]
