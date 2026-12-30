@@ -21,7 +21,7 @@ use crate::install::{MAX_COMPONENT, client, http_client};
 
 const CONFIG_MEDIA_TYPE: &str = "application/vnd.wasm.config.v0+json";
 const LAYER_MEDIA_TYPE: &str = "application/wasm";
-/// The largest manifest, list of tags or token accepted.
+/// The largest manifest or token accepted.
 const MAX_METADATA: u64 = 4 * 1024 * 1024;
 
 /// Where a tool is in a registry, e.g. `ghcr.io/owner/weather:0.1.0`, or
@@ -56,10 +56,6 @@ impl Reference {
 
     pub fn digest(&self) -> Option<&str> {
         self.0.digest()
-    }
-
-    pub fn tag(&self) -> Option<&str> {
-        self.0.tag()
     }
 
     /// Plain HTTP, but only to this machine.
@@ -156,24 +152,6 @@ impl Registry {
             bytes,
             manifest_digest,
         })
-    }
-
-    /// The versions published under the reference's name, oldest first. Tags
-    /// that aren't versions are left out.
-    pub async fn versions(&self) -> Result<Vec<semver::Version>> {
-        let tags = self
-            .client
-            .list_tags(&self.reference.0, &RegistryAuth::Anonymous, None, None)
-            .await
-            .map_err(|e| explain(&self.reference, e))?;
-        let mut versions: Vec<_> = tags
-            .tags
-            .iter()
-            .filter_map(|tag| semver::Version::parse(tag).ok())
-            .collect();
-        versions.sort();
-        versions.dedup();
-        Ok(versions)
     }
 }
 
@@ -387,20 +365,6 @@ mod tests {
                         )
                         .into_response();
                     }
-                    if path == "/v2/w/tags/list" {
-                        let more = uri.query().is_some_and(|query| query.contains("last=b"));
-                        let tags = if more {
-                            serde_json::json!(["0.10.0", "sha256-ab", "0.2.0-rc.1"])
-                        } else {
-                            serde_json::json!(["0.9.0", "latest", "v1"])
-                        };
-                        let body = axum::Json(serde_json::json!({ "name": "w", "tags": tags }));
-                        if more {
-                            return body.into_response();
-                        }
-                        let next = "</v2/w/tags/list?last=b>; rel=\"next\"";
-                        return ([(header::LINK, next)], body).into_response();
-                    }
                     StatusCode::NOT_FOUND.into_response()
                 }
             });
@@ -481,14 +445,5 @@ mod tests {
         let error = refusal(fake).await;
         assert!(error.contains("redirected off https"), "{error}");
         assert!(!error.contains("s3cret"), "{error}");
-    }
-
-    #[tokio::test]
-    async fn versions_come_from_every_page_of_tags_in_order() {
-        let name = Fake::new(|_| {}).serve().await;
-        let registry = Registry::new(&Reference::parse(&format!("{name}:0.9.0")).unwrap());
-        let versions = registry.unwrap().versions().await.unwrap();
-        let versions: Vec<_> = versions.iter().map(|v| v.to_string()).collect();
-        assert_eq!(versions, ["0.2.0-rc.1", "0.9.0", "0.10.0"]);
     }
 }

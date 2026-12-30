@@ -6669,7 +6669,6 @@ dependencies = [
  "reqwest 0.13.6",
  "rusqlite",
  "rustls",
- "semver",
  "serde",
  "serde_json",
  "tempfile",
