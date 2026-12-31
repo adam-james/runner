@@ -11,33 +11,24 @@ is how you find out what happened. Agents are the unit of capability: no separat
 system; for narrower access, define a narrower agent.
 An agent can use only the tools in its list, and every tool is sandboxed.
 
-## Next: finish moving tools to OCI registries
+## Next: conversational setup
 
-`zaun tools add` installs from a registry, and the release workflow publishes
-to GHCR (#116). In order, what's left:
+Start [conversational setup](docs/conversational-setup.md) with one request
+in `zaun setup` that installs a catalog tool and creates an agent. The user
+reviews both changes together before Zaun saves anything.
 
-1. ~~Release `weather` 0.1.1 as a trial.~~ Done: it's public, installs with the
-   SHA-256 CI built, `wkg oci pull` reads it, and an agent has run it.
-2. ~~Release the rest.~~ Done: all nine tools are on GHCR, and the catalog has
-   them.
-3. ~~Check who built a tool.~~ Done: `tools add` checks the build attestation,
-   and saves the workflow as the tool's `signer`. See
-   [Who built it](docs/tools.md#who-built-it).
-4. ~~`zaun tools update`.~~ Done: see [Updating](docs/tools.md#updating).
-5. ~~Registries only.~~ Done: tools install only from OCI registries, and
-   releasing one no longer creates a GitHub release. Plain HTTP stays for
-   registries on `localhost`, for testing.
-6. **Delete the old GitHub releases**, the eight `v0.1.0` ones and their tags,
-   once every tool installs from GHCR and the catalog has no URLs. This can't be
-   undone and breaks old install commands, so list them and ask first. Keep the
-   tags that published to GHCR.
+## OCI migration complete
 
-Not planned: a `tools push` command (`wkg` does it), or registries that need a
-login. The lock file is for later; see [housekeeping.md](housekeeping.md).
+All nine catalog tools install from GHCR. We verified each installation
+against the catalog SHA-256 and the release workflow's signature. The eight
+legacy GitHub releases and their tags have been removed.
 
-## After OCI: conversational setup
+- `zaun tools add` installs only from OCI registries. Plain HTTP is supported
+  on localhost for testing.
+- [Build verification](docs/tools.md#who-built-it) records the signer for
+  [tool updates](docs/tools.md#updating).
+- The release workflow publishes to GHCR and puts installation instructions
+  in the run summary.
 
-Once registry-only distribution and the legacy release cleanup are complete,
-build [conversational setup](docs/conversational-setup.md). Start with one
-request in `zaun setup` that installs a catalog tool and creates an agent.
-The user reviews both changes together before Zaun saves anything.
+Use `wkg` to push tools. A `tools push` command and registries that require
+login are out of scope. The lock file is deferred (see [housekeeping](housekeeping.md)).
