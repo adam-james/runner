@@ -35,12 +35,12 @@ zaun tools add forecast ghcr.io/example/forecast:1.0.0
 That's where it is in an OCI registry, the kind that also holds container
 images: the registry, the tool's name there, and a version. Neither the
 registry nor the version is guessed if you leave it out. The tool must be
-public, as `zaun` sends no credentials. An `https://` URL of a `.wasm` file
-works too.
+public, as `zaun` sends no credentials.
 
-1. It downloads the component, over HTTPS or plain HTTP to `localhost`. A
-   remote server can't redirect it to plain HTTP, even on `localhost`.
-2. It checks [who built it](#who-built-it), if it came from a registry.
+1. It downloads the component, over HTTPS, or plain HTTP from a registry on
+   `localhost`. A remote server can't redirect it to plain HTTP, even on
+   `localhost`.
+2. It checks [who built it](#who-built-it).
 3. It refuses a component zaun can't load, or a request that would stop
    the daemon from starting, like a `dir` that holds zaun's own data.
 4. It prints a short summary: what the tool says it does (its own words, so
@@ -54,8 +54,8 @@ works too.
    config (`--config`, default `zaun.toml`), keeping your comments and
    layout. The component is kept as `~/.zaun/components/sha256-<hex>.wasm`
    (`--store DIR` to change that), and the table's `source` says which
-   reference it came from and `signer` what built it; the daemon ignores those.
-   Nothing is saved if you say no.
+   reference it came from and `signer` what built it; neither changes what the
+   daemon runs. Nothing is saved if you say no.
 
 The tool isn't added to any agent: put it in an agent's `tools` to use it, then
 run `zaun config reload`.
@@ -109,7 +109,7 @@ zaun tools add forecast ghcr.io/example/forecast:1.0.0 \
 
 With `--yes` you still need `--sha256` or a digest too. Sigstore's keys are
 built into zaun, so when Sigstore changes them, newer tools are refused until
-you update zaun. For a tool from a URL, who built it isn't checked, and it says so.
+you update zaun.
 
 ### Updating
 
@@ -222,16 +222,16 @@ tool=files version=0.1.1
    ```
 
    The [release workflow](https://github.com/adam-james/zaun/actions/workflows/release-tool.yml)
-   builds it again, pushes it to `ghcr.io/adam-james/zaun/<name>`, attests which
-   commit and workflow built it, and creates a GitHub release with the install
-   command and SHA-256. Wait for it to pass.
+   builds it again, pushes it to `ghcr.io/adam-james/zaun/<name>`, and attests
+   which commit and workflow built it. Wait for it to pass. Its summary has the
+   install command, with the SHA-256.
 
 3. The first time a tool is released, make its package public: open it from the
    [packages page](https://github.com/adam-james?tab=packages), then **Package
    settings**, **Danger Zone**, **Change visibility**. Until then nobody else
    can install it. Later versions stay public.
 
-4. Install it with the command in the release notes, which includes the SHA-256
+4. Install it with the command in that run's summary, which includes the SHA-256
    CI built, so any other file is refused. Answer no at the end if you only want
    to check it.
 
@@ -250,7 +250,7 @@ the tag (`git tag -d TAG && git push origin --delete TAG`), and tag again. If it
 fails after, re-run the failed job; it carries on if the same file is already
 there.
 
-`tools add` checks who built the file; the release notes also have the
+`tools add` checks who built the file; the run's summary also has the
 `gh attestation verify` command that does.
 
 ## Python

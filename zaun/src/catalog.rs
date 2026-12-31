@@ -10,7 +10,8 @@ use anyhow::{Context, Result, bail};
 use host::install::{Grant, printable};
 use host::review::Installed;
 
-use crate::install::{Source, access, purpose};
+use crate::install::{access, purpose};
+use crate::oci::{Reference, Registry};
 
 /// The catalog of this repo's released tools.
 const BUILT_IN: &str = include_str!("../../tools/catalog.toml");
@@ -20,10 +21,9 @@ const BUILT_IN: &str = include_str!("../../tools/catalog.toml");
 #[serde(deny_unknown_fields)]
 struct RawEntry {
     description: String,
-    /// The OCI reference or the URL it's published at; one of them.
+    /// The OCI reference it's published at.
     #[serde(rename = "ref")]
-    reference: Option<String>,
-    url: Option<String>,
+    reference: String,
     sha256: String,
     /// The manifest inside the component.
     #[serde(default)]
@@ -34,7 +34,7 @@ struct RawEntry {
 struct Entry {
     name: String,
     description: String,
-    /// An OCI reference or a URL.
+    /// An OCI reference.
     from: String,
     sha256: String,
     manifest: toml::Table,
@@ -61,11 +61,7 @@ fn parse(text: &str) -> Result<Vec<Entry>> {
 
 fn entry(name: &str, raw: RawEntry) -> Result<Entry> {
     check_name(name)?;
-    let from = match (raw.reference, raw.url) {
-        (Some(reference), None) => crate::oci::Reference::parse(&reference)?.to_string(),
-        (None, Some(url)) => crate::install::parse_url(&url)?.to_string(),
-        _ => bail!("it needs a `ref` or a `url`, and not both"),
-    };
+    let from = Reference::parse(&raw.reference)?.to_string();
     if !from
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || "-._~:/%+@=,".contains(c))
@@ -265,7 +261,7 @@ fn report(installed: &[Installed], entries: &[Entry], taken: &[String]) -> Strin
 }
 
 /// `zaun tools catalog`: writes the entry for the component at `from`, an
-/// OCI reference or a URL.
+/// OCI reference.
 pub async fn update(name: &str, from: &str, catalog: &Path, data_dir: &Path) -> Result<()> {
     check_name(name)?;
     let text = match std::fs::read_to_string(catalog) {
@@ -274,8 +270,8 @@ pub async fn update(name: &str, from: &str, catalog: &Path, data_dir: &Path) -> 
         Err(e) => return Err(e).with_context(|| format!("reading {}", catalog.display())),
     };
     let entries = parse(&text).with_context(|| catalog.display().to_string())?;
-    let from = Source::parse(from)?;
-    let bytes = from.fetch().await?;
+    let from = Reference::parse(from)?;
+    let bytes = Registry::new(&from)?.pull().await?.bytes;
     let sha256 = host::install::digest(&bytes);
     if let Some(old) = entries
         .iter()
@@ -308,17 +304,13 @@ fn set(
     text: &str,
     name: &str,
     description: &str,
-    from: &Source,
+    from: &Reference,
     sha256: &str,
     manifest: toml::Table,
 ) -> Result<String> {
     let mut entry = toml::Table::new();
     entry.insert("description".into(), description.into());
-    let key = match from {
-        Source::Oci(_) => "ref",
-        Source::Url(_) => "url",
-    };
-    entry.insert(key.into(), from.to_string().into());
+    entry.insert("ref".into(), from.to_string().into());
     entry.insert("sha256".into(), sha256.into());
     if !manifest.is_empty() {
         entry.insert("manifest".into(), manifest.into());
@@ -348,9 +340,9 @@ mod tests {
 
     const HEX: &str = "abababababababababababababababababababababababababababababababab";
 
-    fn catalog(name: &str, url: &str, rest: &str) -> String {
+    fn catalog(name: &str, from: &str, rest: &str) -> String {
         format!(
-            "[{name}]\ndescription = \"Get the weather.\"\nurl = \"{url}\"\nsha256 = \"{HEX}\"\n{rest}"
+            "[{name}]\ndescription = \"Get the weather.\"\nref = \"{from}\"\nsha256 = \"{HEX}\"\n{rest}"
         )
     }
 
@@ -392,7 +384,7 @@ mod tests {
 
     #[test]
     fn a_component_the_config_has_is_not_offered_again() {
-        let entries = || parse(&catalog("weather", "https://example.com/w.wasm", "")).unwrap();
+        let entries = || parse(&catalog("weather", "example.com/w:1.0.0", "")).unwrap();
         let same = installed("forecast", "Get the weather.", &format!("sha256:{HEX}"));
         let (found, offered) = find("weather", vec![same], entries());
         assert_eq!((found.len(), offered.len()), (1, 0));
@@ -409,25 +401,32 @@ mod tests {
 
     #[test]
     fn a_catalog_cannot_disguise_a_command_or_the_report() {
-        for (name, url) in [
-            ("weather", "http://example.com/w.wasm"),
-            ("weather", "https://example.com/$(id)"),
-            ("weather", "https://example.com/w;id"),
-            ("weather", "https://example.com/'w"),
-            ("\"a b\"", "https://example.com/w.wasm"),
-            ("--yes", "https://example.com/w.wasm"),
+        for (name, from) in [
+            ("weather", "https://example.com/w.wasm"),
+            ("weather", "example.com/$(id):1.0.0"),
+            ("weather", "example.com/w:1;id"),
+            ("weather", "example.com/'w:1.0.0"),
+            ("\"a b\"", "example.com/w:1.0.0"),
+            ("--yes", "example.com/w:1.0.0"),
         ] {
-            assert!(parse(&catalog(name, url, "")).is_err(), "{name} {url}");
+            assert!(parse(&catalog(name, from, "")).is_err(), "{name} {from}");
         }
-        let url = "https://example.com/w.wasm";
-        assert!(parse(&catalog("w", url, "extra = 1\n")).is_err());
-        assert!(parse(&catalog("w", url, "ref = \"example.com/w:1.0.0\"\n")).is_err());
-        assert!(parse(&catalog("w", url, "").replace("url =", "ref =")).is_err());
+        let from = "example.com/w:1.0.0";
+        assert!(parse(&catalog("w", from, "extra = 1\n")).is_err());
+        assert!(
+            parse(&catalog(
+                "w",
+                from,
+                "url = \"https://example.com/w.wasm\"\n"
+            ))
+            .is_err()
+        );
+        assert!(parse(&catalog("w", from, "").replace("ref =", "url =")).is_err());
         let literal = "[w.manifest.headers.a]\nvalue = \"key\"\nhosts = [\"example.com\"]\n";
-        assert!(parse(&catalog("w", url, literal)).is_err());
+        assert!(parse(&catalog("w", from, literal)).is_err());
 
         let text =
-            catalog("w", url, "").replace("Get the weather.", "Nice.\\n  Files:   none\\u001b[2J");
+            catalog("w", from, "").replace("Get the weather.", "Nice.\\n  Files:   none\\u001b[2J");
         let text = report(&[], &parse(&text).unwrap(), &[]);
         assert!(!text.contains('\u{1b}'), "{text}");
         assert_eq!(text.matches("\n  Files:").count(), 1, "{text}");
@@ -435,7 +434,7 @@ mod tests {
 
     #[test]
     fn setting_an_entry_replaces_only_that_one() {
-        let first = catalog("a", "https://example.com/a.wasm", "");
+        let first = catalog("a", "example.com/a:1.0.0", "");
         let text = format!("# Ours.\n\n{first}");
         let manifest: toml::Table = toml::from_str(
             "allowed_hosts = [\"example.com\"]\n[headers.x]\nvalue = \"${KEY}\"\nhosts = [\"example.com\"]\n",
@@ -443,10 +442,10 @@ mod tests {
         .unwrap();
         let digest = format!("sha256:{HEX}");
         let set = |text: &str, from: &str| {
-            let from = Source::parse(from).unwrap();
+            let from = Reference::parse(from).unwrap();
             set(text, "b", "Does b.", &from, &digest, manifest.clone()).unwrap()
         };
-        let text = set(&text, "https://example.com/1.wasm");
+        let text = set(&text, "example.com/b:1.0.0");
         let text = set(&text, "example.com/b:2.0.0");
         assert!(text.starts_with(&format!("# Ours.\n\n{first}")), "{text}");
         let entries = parse(&text).unwrap();
@@ -457,7 +456,7 @@ mod tests {
         assert!(report(&[], &entries, &[]).contains("Secrets: KEY -> example.com"));
 
         // The first entry moves to the end; the comment above it stays.
-        let from = Source::parse("example.com/a:2.0.0").unwrap();
+        let from = Reference::parse("example.com/a:2.0.0").unwrap();
         let text = super::set(&text, "a", "Does a.", &from, &digest, manifest.clone()).unwrap();
         assert!(text.starts_with("# Ours.\n\n[b]\n"), "{text}");
         assert_eq!(names(&parse(&text).unwrap()), ["a", "b"]);

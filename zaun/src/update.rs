@@ -171,7 +171,6 @@ async fn one(
         &request,
         &digest,
         "not checked; pinned once updated",
-        true,
         build.as_ref(),
     );
     print!("{}", highlight(&summary, color()));

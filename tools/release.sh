@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Builds a tool for release from its tag, e.g. `tools/release.sh weather-v0.1.0`:
-# dist/weather.wasm, with tools/weather/manifest.toml inside, and dist/notes.md.
+# dist/weather.wasm, with tools/weather/manifest.toml inside, and dist/notes.md,
+# how to install it.
 # Publishes nothing; .github/workflows/release-tool.yml does, when a tag is pushed.
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
