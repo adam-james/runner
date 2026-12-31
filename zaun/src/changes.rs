@@ -180,6 +180,11 @@ pub fn render(changes: &[VersionChange]) -> String {
                 if component.from.is_none() && is_unset(field.to.as_ref()) {
                     continue;
                 }
+                if let Some(imports) = import_changes(field) {
+                    only_files &= imports.only_versions;
+                    out += &format!("    imports: {}\n", imports.text);
+                    continue;
+                }
                 only_files = false;
                 out += &format!("    {}\n", describe(field));
             }
@@ -231,6 +236,75 @@ fn describe(change: &FieldChange) -> String {
         None if !is_unset(change.to.as_ref()) => format!("{field}: {}", show(&change.to)),
         _ => format!("{field}: {} -> {}", show(&change.from), show(&change.to)),
     }
+}
+
+struct ImportChanges {
+    text: String,
+    /// Whether it imports the same interfaces as before, at compatible
+    /// versions.
+    only_versions: bool,
+}
+
+/// A component's changed imports. Building with another toolchain moves every
+/// WASI interface to another version, so those are only counted, leaving the
+/// interfaces that are new to stand out. `None` if `change` isn't that.
+fn import_changes(change: &FieldChange) -> Option<ImportChanges> {
+    if change.field != "imports" {
+        return None;
+    }
+    let names = |value: &Option<Value>| -> Option<BTreeSet<String>> {
+        let items = value.as_ref()?.as_array()?.iter();
+        items.map(|item| item.as_str().map(String::from)).collect()
+    };
+    let (from, to) = (names(&change.from)?, names(&change.to)?);
+    let mut added: Vec<_> = to.difference(&from).collect();
+    let mut removed: Vec<_> = from.difference(&to).collect();
+    // How many moved, by their old and new version.
+    let mut moved = BTreeMap::<_, usize>::new();
+    added.retain(|new| {
+        let old = removed.iter().position(|old| compatible(old, new));
+        let Some(old) = old.map(|at| removed.remove(at)) else {
+            return true;
+        };
+        let version = |import: &str| import.rsplit('@').next().unwrap_or_default().to_string();
+        *moved.entry((version(old), version(new))).or_default() += 1;
+        false
+    });
+    let only_versions = added.is_empty() && removed.is_empty();
+    if only_versions && moved.is_empty() {
+        return None;
+    }
+    let list = |verb: &str, imports: &[&String]| {
+        let imports: Vec<_> = imports.iter().map(|import| format!("{import:?}")).collect();
+        (!imports.is_empty()).then(|| format!("{verb} {}", imports.join(", ")))
+    };
+    let moved = moved.iter().map(|((old, new), count)| {
+        let s = if *count == 1 { "" } else { "s" };
+        format!("same {count} interface{s}, {old} -> {new}")
+    });
+    let parts: Vec<_> = list("added", &added)
+        .into_iter()
+        .chain(list("removed", &removed))
+        .chain(moved)
+        .collect();
+    Some(ImportChanges {
+        text: parts.join("; "),
+        only_versions,
+    })
+}
+
+/// Whether two imports are the same interface at compatible versions, e.g.
+/// `wasi:io/poll@0.2.9` and `wasi:io/poll@0.2.12`.
+fn compatible(old: &str, new: &str) -> bool {
+    let split = |import: &str| {
+        let (name, version) = import.rsplit_once('@')?;
+        let version = semver::Version::parse(version).ok()?;
+        // Pre-releases, and 0.0.x, promise nothing about each other.
+        let stable = version.pre.is_empty() && (version.major, version.minor) != (0, 0);
+        let line = (version.major, (version.major == 0).then_some(version.minor));
+        stable.then(|| (name.to_string(), line))
+    };
+    split(old).is_some_and(|old| Some(old) == split(new))
 }
 
 /// The release a file came from. `None` if its label isn't a valid registry
@@ -403,6 +477,45 @@ mod tests {
              \x20   allowed_hosts: [\"m.com\"]\n\
              \x20 search  0.1.0 -> 0.1.1  (file a1 -> a2)\n\
              \x20   allowed_hosts: added \"b.com\"\n"
+        );
+    }
+
+    #[test]
+    fn interfaces_that_only_moved_version_are_counted_and_new_ones_named() {
+        let importing = |digest: &str, imports: &[&str]| {
+            let mut tool = tool("search", digest, &[]);
+            tool["imports"] = json!(imports);
+            agent("m", vec![tool])
+        };
+        let old = importing("a1", &["wasi:cli/exit@0.2.9", "wasi:io/poll@0.2.9"]);
+        let moved = importing("a2", &["wasi:cli/exit@0.2.12", "wasi:io/poll@0.2.12"]);
+        assert_eq!(
+            rendered(&old, &moved),
+            "news changed since it was approved:\n\
+             \x20 search  0.1.0 -> 0.1.1  (file a1 -> a2)\n\
+             \x20   imports: same 2 interfaces, 0.2.9 -> 0.2.12\n\
+             \x20 Nothing else changed: same access, limits, prompt and model.\n"
+        );
+        let wider = importing(
+            "a2",
+            &["wasi:cli/exit@0.2.12", "wasi:http/outgoing-handler@0.2.12"],
+        );
+        let out = rendered(&old, &wider);
+        assert!(
+            out.ends_with(
+                "    imports: added \"wasi:http/outgoing-handler@0.2.12\"; \
+                 removed \"wasi:io/poll@0.2.9\"; same 1 interface, 0.2.9 -> 0.2.12\n"
+            ),
+            "{out}"
+        );
+        // Another major version is another interface.
+        let next = importing("a2", &["wasi:cli/exit@0.3.0", "wasi:io/poll@0.2.9"]);
+        let out = rendered(&old, &next);
+        assert!(
+            out.ends_with(
+                "    imports: added \"wasi:cli/exit@0.3.0\"; removed \"wasi:cli/exit@0.2.9\"\n"
+            ),
+            "{out}"
         );
     }
 
