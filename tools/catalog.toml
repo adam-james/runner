@@ -2,30 +2,38 @@
 # Written by `zaun tools catalog` from the released files (docs/tools.md,
 # "Releasing this repo's tools"). Each `manifest` is a copy of the one inside
 # the wasm, so search can show what a tool asks for without downloading it. It
-# grants nothing: `zaun tools add` reads the one in the file itself. Those released
-# before zaun was renamed from runner ask for directories under ~/.runner.
+# grants nothing: `zaun tools add` reads the one in the file itself.
+
+[weather]
+description = "Get the current weather for a named location, and optionally an hourly forecast for the hours ahead, in the location's local time."
+ref = "ghcr.io/adam-james/zaun/weather:0.1.1"
+sha256 = "sha256:b94656633114d11d915a7ffb21a5fa1fa0684282adef42ca48d8449182aef20e"
+
+[weather.manifest]
+allowed_hosts = ["api.open-meteo.com", "geocoding-api.open-meteo.com"]
+timeout_secs = 30
 
 [edit-file]
 description = "Change part of a text file by replacing an exact piece of its text. `old_string` must match the file exactly, whitespace included, and appear in it only once, unless `replace_all` is set; include enough surrounding lines to make it unique. Paths start at /. Read the file first, and leave out the line numbers read_file adds. To create a file that doesn't exist yet, leave `old_string` empty."
-sha256 = "sha256:d43a71d5e01929e1378b3f423c0cff6e7fdaaddb91da1c5f1c0a39bd0d4fba0d"
-url = "https://github.com/adam-james/runner/releases/download/edit-file-v0.1.0/edit-file.wasm"
+ref = "ghcr.io/adam-james/zaun/edit-file:0.1.1"
+sha256 = "sha256:bb185d1082627f70bfc14b1bd2ee5d592f9e13d93fa8c6c070cc8d57de35255d"
 
 [edit-file.manifest]
-dir = "${HOME}/.runner/files"
+dir = "${HOME}/.zaun/files"
 dir_writable = true
 
 [files]
 description = "Read a text file, with each line numbered, or list a directory's contents. Paths start at /. Long files come back a page at a time: use `offset` to read on from where a page ends."
-sha256 = "sha256:1a911f6d9c0aa06dbd95938872edbcec8126644e769e19fc19c000cd98a28df7"
-url = "https://github.com/adam-james/runner/releases/download/files-v0.1.0/files.wasm"
+ref = "ghcr.io/adam-james/zaun/files:0.1.1"
+sha256 = "sha256:ebb4925c483273b0da1ffed765983c9a5452c8bcc8d9625b9e614ecf450313e1"
 
 [files.manifest]
-dir = "${HOME}/.runner/files"
+dir = "${HOME}/.zaun/files"
 
 [hacker-news]
 description = "Find recent Hacker News stories, most points first. Each has a title, points, comment count, date, article link and discussion link. Titles only: it doesn't read the articles or comments."
-sha256 = "sha256:d835b2502b3491da1deb48e4829f7d4b63c8fef183b6186fdfedc313aec0bd71"
-url = "https://github.com/adam-james/runner/releases/download/hacker-news-v0.1.0/hacker-news.wasm"
+ref = "ghcr.io/adam-james/zaun/hacker-news:0.1.1"
+sha256 = "sha256:5badc1d9c35f712431c7fe651b74d5a7a7195b0aa85a6a4d675694830048dff6"
 
 [hacker-news.manifest]
 allowed_hosts = ["hn.algolia.com"]
@@ -33,8 +41,8 @@ timeout_secs = 30
 
 [job-boards]
 description = 'List open jobs from company job boards on Greenhouse, Lever or Ashby, or from the latest Hacker News "Who is hiring?" thread. Each listing has a company, title, location, date posted and link, newest first.'
-sha256 = "sha256:4131e53107264fbe1a76179bdb56e03194ef6f11ddd6529dfc073a4628d7a7e7"
-url = "https://github.com/adam-james/runner/releases/download/job-boards-v0.1.0/job-boards.wasm"
+ref = "ghcr.io/adam-james/zaun/job-boards:0.1.1"
+sha256 = "sha256:e7c3ba19ea318ee0afd330c907adfb16f1e440fa5c4078a1ab2ca7d6855ba9a3"
 
 [job-boards.manifest]
 allowed_hosts = ["boards-api.greenhouse.io", "api.lever.co", "api.ashbyhq.com", "hn.algolia.com"]
@@ -42,8 +50,8 @@ timeout_secs = 60
 
 [rustdocs]
 description = "Read the documentation of a Rust crate, or of one item in it, from docs.rs (or doc.rust-lang.org for std, core and alloc). Returns the item's signature, its docs, and, for a type or trait, its methods and implementations; for a crate or module, what's in it. If the path isn't found, suggests close matches. Long pages come back a page at a time: use `offset` to read on."
-sha256 = "sha256:432b035198a5dd39221a6f7beceaa5a2230a8c97fee03566eeb28435b39b5492"
-url = "https://github.com/adam-james/runner/releases/download/rustdocs-v0.1.0/rustdocs.wasm"
+ref = "ghcr.io/adam-james/zaun/rustdocs:0.1.1"
+sha256 = "sha256:4b4b8c3262c475c24ead1e19971a130b81d6c40cd92c780e15c3a4bfa4376b12"
 
 [rustdocs.manifest]
 allowed_hosts = ["docs.rs", "doc.rust-lang.org"]
@@ -51,8 +59,8 @@ timeout_secs = 30
 
 [search]
 description = "Search the web. Returns the top results, each with a title, URL, and a relevant snippet of the page."
-sha256 = "sha256:f2afdfeff8189d85636f41fb333836b4faafa5c76e0adc3d21f2e2ef6c8743aa"
-url = "https://github.com/adam-james/runner/releases/download/search-v0.1.0/search.wasm"
+ref = "ghcr.io/adam-james/zaun/search:0.1.1"
+sha256 = "sha256:09e822fbb07fcf441e5a14bf79460b8197070b62e4b88acf4653227b44276db2"
 
 [search.manifest]
 allowed_hosts = ["api.tavily.com"]
@@ -64,18 +72,22 @@ value = "Bearer ${TAVILY_API_KEY}"
 
 [write-file]
 description = "Write a text file, replacing everything in it if it already exists. Missing parent directories are created. Paths start at /. To change part of an existing file, use edit_file instead."
-sha256 = "sha256:2325abdc2a38e1601586b7d70cc5ccec4608d8188ae334c16de162e09f0ded58"
-url = "https://github.com/adam-james/runner/releases/download/write-file-v0.1.0/write-file.wasm"
+ref = "ghcr.io/adam-james/zaun/write-file:0.1.1"
+sha256 = "sha256:eda8e883cda640703cd1e6a7633d921a738d43e61c451c0b81884190ce525c7f"
 
 [write-file.manifest]
-dir = "${HOME}/.runner/files"
+dir = "${HOME}/.zaun/files"
 dir_writable = true
 
-[weather]
-description = "Get the current weather for a named location, and optionally an hourly forecast for the hours ahead, in the location's local time."
-ref = "ghcr.io/adam-james/zaun/weather:0.1.1"
-sha256 = "sha256:b94656633114d11d915a7ffb21a5fa1fa0684282adef42ca48d8449182aef20e"
+[email]
+description = "Send one email. It goes out immediately and can't be taken back. Sending exactly the same email again within a day does nothing."
+ref = "ghcr.io/adam-james/zaun/email:0.1.0"
+sha256 = "sha256:999749a5ccc2b09df3bdfc8c903ccdfa02a54295f4d3837e659d00401814bc4a"
 
-[weather.manifest]
-allowed_hosts = ["api.open-meteo.com", "geocoding-api.open-meteo.com"]
+[email.manifest]
+allowed_hosts = ["api.resend.com"]
 timeout_secs = 30
+
+[email.manifest.headers.authorization]
+hosts = ["api.resend.com"]
+value = "Bearer ${RESEND_API_KEY}"
