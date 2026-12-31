@@ -12,7 +12,7 @@ struct Provider;
 static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 impl Guest for Provider {
-    async fn chat(model: String, tools: Vec<ToolDefinition>, request: ChatRequest) -> ChatStream {
+    async fn chat(_: String, tools: Vec<ToolDefinition>, request: ChatRequest) -> ChatStream {
         let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let (mut writer, text) = wit_stream::new::<String>();
         let (result, response) =
@@ -37,7 +37,7 @@ impl Guest for Provider {
             if prompt == "wait" {
                 wasip3::clocks::monotonic_clock::wait_for(60_000_000_000).await;
             }
-            if prompt == "api-error" || model == "unknown-model" {
+            if prompt == "api-error" {
                 drop(writer);
                 // A server that reflects the credential back, as some do.
                 let body = r#"{"error":{"message":"invalid x-api-key host-only-fixture-key"}}"#;

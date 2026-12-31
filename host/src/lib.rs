@@ -5,7 +5,6 @@ mod filesystem;
 pub mod inspect;
 pub mod install;
 mod linking;
-pub mod probe;
 pub mod review;
 mod transcript;
 pub mod version;
@@ -290,12 +289,7 @@ fn load_config(path: &str) -> Result<ZaunConfig> {
         .map_err(|e| Error::msg(format!("reading config {path}: {e}")))?;
     let mut config: ZaunConfig =
         toml::from_str(&text).map_err(|e| Error::msg(format!("parsing config {path}: {e}")))?;
-    expand_config(&mut config)?;
-    Ok(config)
-}
-
-/// Resolves env vars once; runs use the daemon's startup configuration.
-fn expand_config(config: &mut ZaunConfig) -> Result<()> {
+    // Resolve credentials once; runs use the daemon's startup configuration.
     for (entry, component) in config
         .providers
         .iter_mut()
@@ -315,7 +309,7 @@ fn expand_config(config: &mut ZaunConfig) -> Result<()> {
             *dir = expand_env(dir).map_err(|e| Error::msg(format!("{entry}: dir: {e}")))?;
         }
     }
-    Ok(())
+    Ok(config)
 }
 
 /// Replaces every `${NAME}` in `template` with the value of env var `NAME`.

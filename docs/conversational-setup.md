@@ -29,16 +29,15 @@ your shell and run `zaun init` again. No changes saved.
 
 - Never ask for a key in the terminal or in chat. Name the variable the
   provider uses, such as `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`. If it is
-  missing or empty, stop before testing the connection or writing changes.
+  missing or empty, stop without writing changes.
   Require only the variables that provider's own table refers to. Local
   Ollama needs none, nor does a provider behind a gateway that adds the key.
-- When the variable is set, use it for the connection check without printing
-  its value. Save only the reference (for example, `${ANTHROPIC_API_KEY}`)
-  in TOML. Remind the user to set the variable wherever the daemon starts.
+- Never print the variable's value. Save only the reference (for example,
+  `${ANTHROPIC_API_KEY}`) in TOML. Remind the user to set the variable wherever the daemon starts.
   A running daemon needs a restart to pick up a changed value.
 - Offer a model that supports tool calls and let the user choose another.
-  Check the selected provider and model before saving. If the check fails,
-  offer a retry and leave the existing configuration intact.
+  Don't contact the provider: a wrong key or model name shows up in the
+  first chat.
 - On a fresh config, create a default agent with no tools. Show all proposed
   edits before saving. On repeat runs, offer to reuse a single provider or
   choose among several, starting with the default agent's provider. Allow
@@ -220,11 +219,10 @@ full setup wizard can wait.
 
 Use a scripted provider and local registry so tests need no live account.
 
-- **PR 1.** Start with a missing component, a failed connection and a
-  cancelled save. Each leaves the config unchanged. Retry with a working
-  provider. For a missing or empty key, verify that `init` names the variable
-  and exits without prompting for a key or saving changes. Set the variable
-  and verify that only its reference reaches TOML and its value stays out of
+- **PR 1.** Start with a missing component and a cancelled save. Each leaves
+  the config unchanged. For a missing or empty key, verify that `init` names
+  the variable and exits without prompting for a key or saving changes. Set
+  the variable and verify that only its reference reaches TOML and its value stays out of
   output, transcripts and logs. Cover local Ollama without a key, the example
   config and multiple providers.
 - **PR 2.** Run the direct command without a model. Decline the final prompt

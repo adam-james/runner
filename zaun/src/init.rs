@@ -1,14 +1,14 @@
-//! `zaun init`: set up a provider and check that it works before saving it.
-//! Runs locally, needing no model or daemon. It never asks for a key, only
-//! names the env var the config refers to. Nothing is saved until the
-//! provider has answered and the change has been shown and agreed to.
+//! `zaun init`: set up a provider and, in a new config, an agent that uses
+//! it. Runs locally, needing no model or daemon, and contacts nothing. It
+//! never asks for a key, only names the env var the config refers to. Nothing
+//! is saved until the change has been shown and agreed to.
 
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use host::install::printable;
-use host::probe::{Configured, Provider, configured};
+use host::review::{Configured, Provider, configured};
 use toml_edit::{DocumentMut, Item, Table};
 
 use crate::install::{insert_table, replace};
@@ -46,16 +46,9 @@ pub async fn init(init: Init) -> Result<()> {
     if !std::io::stdin().is_terminal() {
         bail!("not a terminal, so nobody to ask");
     }
-    init_asking(
-        init,
-        &mut ask,
-        |name| std::env::var_os(name).is_some_and(|value| !value.is_empty()),
-        async |text, name, model| {
-            host::probe::check(text, name, model)
-                .await
-                .map_err(|e| anyhow::anyhow!("{e:#}"))
-        },
-    )
+    init_asking(init, &mut ask, |name| {
+        std::env::var_os(name).is_some_and(|value| !value.is_empty())
+    })
     .await
 }
 
@@ -77,13 +70,11 @@ fn ask(question: &str, default: &str) -> Result<Option<String>> {
     ))
 }
 
-/// `init`, asking with `ask`. `is_set` says whether an env var has a value,
-/// and `check` tries a provider and model in a config.
+/// `init`, asking with `ask`. `is_set` says whether an env var has a value.
 pub async fn init_asking(
     init: Init,
     ask: &mut Ask<'_>,
     is_set: impl Fn(&str) -> bool,
-    check: impl AsyncFn(&str, &str, &str) -> Result<()>,
 ) -> Result<()> {
     let path = init.config;
     let shown = printable(&path.display().to_string());
@@ -149,73 +140,29 @@ pub async fn init_asking(
         review(&new, &shown).await?;
     }
 
-    // What runs would use: the default agent may override the provider's.
-    let mut model = match &found.default_agent {
-        Some((of, Some(model))) if *of == name => Some(model.clone()),
-        _ => provider.model.clone(),
-    };
-    // Otherwise an agent uses the one in the config, so trying another would
-    // say nothing about what it runs with.
-    let asked = is_new || model.is_none();
-    if asked {
-        let Some(answer) = ask("Model?", model.as_deref().unwrap_or_default())? else {
-            return stopped();
-        };
-        model = Some(answer);
-    }
-    let mut model = model.unwrap_or_default();
-    loop {
-        if model.is_empty() {
-            println!("A model is needed.");
-        } else {
-            println!("Asking {} for a short reply...", printable(&model));
-            match check(&new, &name, &model).await {
-                Ok(()) => break,
-                Err(error) => println!(
-                    "That didn't work: {}\n",
-                    printable(&error.to_string()).trim_end()
-                ),
-            }
-        }
-        let question = if asked {
-            "Try again, use another model, or stop? (t/m/s)"
-        } else {
-            "Try again, or stop? (t/s)"
-        };
-        match ask(question, "s")?.as_deref() {
-            Some("t") => {}
-            Some("m") if asked => match ask("Model?", "")? {
-                Some(answer) => model = answer,
+    // One that's already there keeps its model, or its lack of one: then the
+    // new agent says which.
+    if is_new || (adds_agent && provider.model.is_none()) {
+        let model = loop {
+            match ask("Model?", provider.model.as_deref().unwrap_or_default())? {
                 None => return stopped(),
-            },
-            _ => return stopped(),
-        }
-    }
-    println!("It works.\n");
-
-    // A provider without a model keeps it that way; the agent says which.
-    if is_new {
-        new = with_model(&new, "providers", &name, &model)?;
-    } else if adds_agent && provider.model.is_none() {
-        new = with_model(&new, "agents", host::DEFAULT_AGENT, &model)?;
-    }
-    let same = |a: &str, b: &str| configured(a).ok() == configured(b).ok();
-    if new == text || (example && same(&new, BASE)) {
-        if asked && !example {
-            // The provider has no model, and what uses it isn't changed here.
-            println!(
-                "Nothing to save. Provider {name} has no model of its own, so give each agent \
-                 that uses it one, or set it in [providers.{name}]: model = {}",
-                toml_edit::Value::from(model.as_str())
-            );
+                Some(model) if model.is_empty() => println!("A model is needed."),
+                Some(model) => break model,
+            }
+        };
+        new = if is_new {
+            with_model(&new, "providers", &name, &model)?
         } else {
-            println!("{shown} already has it, so there's nothing to save.");
-        }
-        return next(&shown, &new, &name, &is_set);
+            with_model(&new, "agents", host::DEFAULT_AGENT, &model)?
+        };
     }
     // As the daemon will read it.
     review(&new, &shown).await?;
-
+    let same = |a: &str, b: &str| configured(a).ok() == configured(b).ok();
+    if new == text || (example && same(&new, BASE)) {
+        println!("{shown} already has it, so there's nothing to save.");
+        return next(&shown, &new, &name, &is_set);
+    }
     let mut added = String::new();
     if is_new {
         added = copy(&new, &added, "providers", &name)?;
@@ -241,22 +188,14 @@ pub async fn init_asking(
     }
     replace(&path, &new)?;
     println!("Saved.");
-    if let Some((of, _)) = &found.default_agent
-        && *of != name
-    {
-        println!(
-            "The default agent still uses {of}. For an agent that uses this one: \
-             `zaun agents add NAME --provider {name}`."
-        );
-    }
     next(&shown, &new, &name, &is_set)
 }
 
-/// Checks the changed config `text` as the daemon would.
+/// Checks the config `text` as the daemon would.
 async fn review(text: &str, shown: &str) -> Result<()> {
     host::review::agent(text, host::DEFAULT_AGENT)
         .await
-        .map_err(|e| anyhow::anyhow!("{shown} with this change: {e}. No changes saved."))?;
+        .map_err(|e| anyhow::anyhow!("the daemon couldn't load {shown}: {e}. No changes saved."))?;
     Ok(())
 }
 
@@ -295,7 +234,7 @@ fn choose(
             );
         }
         println!("  {}. Add another", providers.len() + 1);
-        let Some(i) = pick("Check one, or add another?", providers.len() + 1, ask)? else {
+        let Some(i) = pick("Use one, or add another?", providers.len() + 1, ask)? else {
             return Ok(None);
         };
         if let Some(provider) = providers.get(i) {
@@ -348,6 +287,14 @@ fn stopped() -> Result<()> {
 /// What to do once the config is as it should be.
 fn next(shown: &str, text: &str, name: &str, is_set: &impl Fn(&str) -> bool) -> Result<()> {
     let found = configured(text).map_err(|e| anyhow::anyhow!("{e}"))?;
+    if let Some((of, _)) = &found.default_agent
+        && *of != name
+    {
+        println!(
+            "The default agent uses {of}. For an agent that uses this one: \
+             `zaun agents add NAME --provider {name}`."
+        );
+    }
     let needed = provider(text, name)?.env_vars;
     if !needed.is_empty() {
         println!(
@@ -419,24 +366,18 @@ fn copy(text: &str, to: &str, section: &str, name: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
-
     use super::*;
 
     /// A config folder with built components, and what `init` was told.
     struct Setup {
         dir: tempfile::TempDir,
         set: Vec<&'static str>,
-        /// What the provider says to each check; it works once they run out.
-        failures: Vec<&'static str>,
     }
 
     struct Outcome {
         result: Result<()>,
         config: Option<String>,
         asked: Vec<String>,
-        /// The provider and model of each check.
-        checked: Vec<(String, String)>,
     }
 
     impl Setup {
@@ -451,7 +392,6 @@ mod tests {
             Self {
                 dir,
                 set: set.to_vec(),
-                failures: Vec::new(),
             }
         }
 
@@ -471,8 +411,6 @@ mod tests {
         async fn run(&self, answers: &[&str]) -> Outcome {
             let mut answers = answers.iter();
             let mut asked = Vec::new();
-            let checked = RefCell::new(Vec::new());
-            let failures = RefCell::new(self.failures.iter());
             let result = init_asking(
                 Init {
                     config: self.path(),
@@ -489,21 +427,12 @@ mod tests {
                     }))
                 },
                 |name| self.set.contains(&name),
-                async |text, name, model| {
-                    assert!(configured(text).is_ok());
-                    checked.borrow_mut().push((name.into(), model.into()));
-                    match failures.borrow_mut().next() {
-                        Some(error) => bail!("{error}"),
-                        None => Ok(()),
-                    }
-                },
             )
             .await;
             Outcome {
                 result,
                 config: std::fs::read_to_string(self.path()).ok(),
                 asked,
-                checked: checked.into_inner(),
             }
         }
     }
@@ -516,15 +445,13 @@ mod tests {
         let setup = Setup::new(&["ANTHROPIC_API_KEY"]);
         let done = setup.run(&["", "", "y"]).await;
         done.result.unwrap();
-        assert_eq!(done.checked.len(), 1);
-        assert_eq!(done.checked[0].0, "anthropic");
         let text = done.config.unwrap();
         // Only the reference, which is all it was ever given.
         assert!(text.contains("${ANTHROPIC_API_KEY}"), "{text}");
         assert!(text.starts_with("# Written by `zaun init`"), "{text}");
         let found = configured(&text).unwrap();
         assert_eq!(found.default_agent, Some(("anthropic".into(), None)));
-        assert_eq!(found.providers[0].model.as_ref(), Some(&done.checked[0].1));
+        assert!(found.providers[0].model.is_some());
     }
 
     #[tokio::test]
@@ -533,12 +460,11 @@ mod tests {
         let error = done.result.unwrap_err().to_string();
         assert!(error.contains("OPENAI_API_KEY"), "{error}");
         assert_eq!(done.asked, ["Which one?"]);
-        assert!(done.checked.is_empty() && done.config.is_none());
+        assert!(done.config.is_none());
 
         // A local model needs none.
         let done = Setup::new(&[]).run(&[OLLAMA, "qwen3:4b", "y"]).await;
         done.result.unwrap();
-        assert_eq!(done.checked, [("ollama".into(), "qwen3:4b".into())]);
         assert!(done.config.unwrap().contains("model = \"qwen3:4b\""));
     }
 
@@ -556,37 +482,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_check_can_be_retried_with_another_model_or_stopped() {
-        let mut setup = Setup::new(&["ANTHROPIC_API_KEY"]);
-        setup.failures = vec!["no such model", "busy"];
-        let done = setup.run(&["", "typo", "m", "right", "t", "y"]).await;
-        done.result.unwrap();
-        let models: Vec<_> = done.checked.iter().map(|(_, m)| m.as_str()).collect();
-        assert_eq!(models, ["typo", "right", "right"]);
-        assert!(done.config.unwrap().contains("model = \"right\""));
-
-        let mut setup = Setup::new(&["ANTHROPIC_API_KEY"]);
-        setup.failures = vec!["no such model"];
-        let done = setup.run(&["", "typo", ""]).await;
-        done.result.unwrap();
-        assert!(done.config.is_none());
-    }
-
-    #[tokio::test]
-    async fn a_model_the_config_already_uses_can_only_be_retried() {
-        let mut setup = Setup::new(&[]);
-        setup.failures = vec!["no such model"];
-        // The default agent's own model, on a provider without one.
-        let text = existing(&setup).replace("model = \"z\"\n", "");
-        setup.write(&text);
-        let done = setup.run(&["1", "m", "works"]).await;
-        done.result.unwrap();
-        assert_eq!(done.asked.last().unwrap(), "Try again, or stop? (t/s)");
-        assert_eq!(done.checked, [("zed".into(), "override".into())]);
-        assert_eq!(done.config, Some(text));
-    }
-
-    #[tokio::test]
     async fn a_missing_key_is_named_even_if_another_provider_is_broken() {
         let setup = Setup::new(&[]);
         let path = setup.target().join("wasm32-wasip2/release/anthropic.wasm");
@@ -595,7 +490,6 @@ mod tests {
         let done = setup.run(&["3", "1", "new", "", "y"]).await;
         let error = done.result.unwrap_err().to_string();
         assert!(error.contains("ANTHROPIC_API_KEY"), "{error}");
-        assert!(done.checked.is_empty());
         assert_eq!(done.config, Some(text));
     }
 
@@ -634,15 +528,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_configured_provider_is_checked_as_its_agents_use_it_and_left_alone() {
+    async fn a_configured_provider_is_left_alone() {
         let setup = Setup::new(&[]);
         let text = existing(&setup);
         setup.write(&text);
-        // The default agent's is first, with the model that agent uses.
-        for (answer, checked) in [("1", ("zed", "override")), ("2", ("anthropic", "a"))] {
+        for answer in ["1", "2"] {
             let done = setup.run(&[answer]).await;
             done.result.unwrap();
-            assert_eq!(done.checked, [(checked.0.into(), checked.1.into())]);
+            assert_eq!(done.asked.len(), 1);
             assert_eq!(done.config.as_ref(), Some(&text));
         }
     }
@@ -655,11 +548,11 @@ mod tests {
         // Both the usual name and the first one typed are taken.
         let done = setup.run(&["3", "1", "zed", "", "", "y"]).await;
         done.result.unwrap();
-        assert_eq!(done.checked[0].0, "anthropic-2");
         let new = done.config.unwrap();
         let (before, after) = (configured(&text).unwrap(), configured(&new).unwrap());
         assert_eq!(after.default_agent, before.default_agent);
         assert_eq!(after.providers.len(), 3);
+        assert!(after.providers.iter().any(|p| p.name == "anthropic-2"));
         for provider in before.providers {
             assert!(after.providers.contains(&provider));
         }
@@ -670,12 +563,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_name_that_cannot_be_one_is_refused_before_the_check() {
+    async fn a_name_that_cannot_be_one_is_refused() {
         let setup = Setup::new(&["ANTHROPIC_API_KEY"]);
         let text = existing(&setup);
         setup.write(&text);
         let done = setup.run(&["3", "1", "not a name", "", "y"]).await;
-        assert!(done.result.is_err() && done.checked.is_empty());
+        assert!(done.result.is_err());
         assert_eq!(done.config, Some(text));
     }
 

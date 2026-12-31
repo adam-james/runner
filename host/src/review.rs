@@ -1,7 +1,7 @@
 //! What the config's tools are, for `zaun tools search`, and what an
 //! agent definition could reach, for `zaun agents add` to show
 //! before the definition is saved: its provider and tools, from the config and
-//! its components' imports. Like `inspect`, for people to read, never for
+//! its components' imports. Also which providers it has, for `zaun init`. Like `inspect`, for people to read, never for
 //! enforcement.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -74,6 +74,71 @@ pub async fn agent(text: &str, agent: &str) -> Result<String> {
         list(files.into_iter().collect()),
     );
     Ok(out)
+}
+
+/// A provider in a config.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Provider {
+    pub name: String,
+    /// The component file.
+    pub path: String,
+    pub model: Option<String>,
+    /// The env vars its table refers to, which the daemon needs set.
+    pub env_vars: Vec<String>,
+}
+
+/// What a config has to choose from.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Configured {
+    pub providers: Vec<Provider>,
+    /// The default agent's provider and the model it overrides that
+    /// provider's with, if there is a default agent.
+    pub default_agent: Option<(String, Option<String>)>,
+    /// Every env var the whole config refers to.
+    pub env_vars: Vec<String>,
+}
+
+/// Reads the providers in the config `text`, without its env vars or files.
+pub fn configured(text: &str) -> Result<Configured> {
+    let config: ZaunConfig =
+        toml::from_str(text).map_err(|e| Error::msg(format!("parsing config: {e}")))?;
+    let env_vars = |component: &ComponentConfig| -> Result<Vec<String>> {
+        let mut names = Vec::new();
+        let values = component.headers.values().map(|header| &header.value);
+        for value in values.chain(&component.dir) {
+            names.extend(crate::install::env_vars(value)?);
+        }
+        names.sort();
+        names.dedup();
+        Ok(names)
+    };
+    let providers = config
+        .providers
+        .iter()
+        .map(|(name, provider)| {
+            Ok(Provider {
+                name: name.clone(),
+                path: provider.component.path.clone(),
+                model: provider.model.clone(),
+                env_vars: env_vars(&provider.component)
+                    .map_err(|e| Error::msg(format!("[providers.{name}]: {e}")))?,
+            })
+        })
+        .collect::<Result<_>>()?;
+    let mut all = Vec::new();
+    for (entry, component) in crate::config_entries(&config) {
+        all.extend(env_vars(component).map_err(|e| Error::msg(format!("{entry}: {e}")))?);
+    }
+    all.sort();
+    all.dedup();
+    Ok(Configured {
+        providers,
+        default_agent: config
+            .agents
+            .get(crate::DEFAULT_AGENT)
+            .map(|agent| (agent.provider.clone(), agent.model.clone())),
+        env_vars: all,
+    })
 }
 
 /// A tool in the config, as `tools` found it.
@@ -188,4 +253,31 @@ fn describe(name: &str, definition: &AgentDefinition, components: &Components) -
         provider.summary(),
         limits.join(" · "),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configured_says_which_env_vars_each_provider_needs() {
+        let found = configured(
+            "[providers.direct]\npath = \"a.wasm\"\nmodel = \"m\"\nallowed_hosts = [\"a.com\"]\n\
+             headers = { x = { value = \"${A_KEY}\", hosts = [\"a.com\"] } }\n\
+             [providers.gateway]\npath = \"a.wasm\"\nallowed_hosts = [\"a.com\"]\n\
+             base_url = \"http://gateway.internal/a\"\n\
+             [tools.t]\npath = \"t.wasm\"\ndir = \"${HOME}/t\"\n\
+             [agents.default]\nprovider = \"gateway\"\nmodel = \"n\"\n",
+        )
+        .unwrap();
+        assert_eq!(found.providers[0].env_vars, ["A_KEY"]);
+        // The gateway adds the key, so there's nothing to set.
+        assert!(found.providers[1].env_vars.is_empty());
+        assert_eq!(
+            found.default_agent,
+            Some(("gateway".into(), Some("n".into())))
+        );
+        assert_eq!(found.env_vars, ["A_KEY", "HOME"]);
+        assert_eq!(configured("").unwrap(), Configured::default());
+    }
 }

@@ -77,7 +77,7 @@ rustup target add wasm32-wasip2
 ./build.sh                    # also creates zaun.toml
 ```
 
-Choose a provider and check that it works. Its key stays in your shell; the
+Choose a provider. Its key stays in your shell; the
 config only names the variable:
 
 ```bash

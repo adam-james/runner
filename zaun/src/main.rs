@@ -31,9 +31,9 @@ fn default_data_dir() -> PathBuf {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Set up a model provider: check that it answers, then save it to the
-    /// config with a default agent. Asks before saving, and never for an API
-    /// key: it names the variable to set. No daemon needed.
+    /// Set up a model provider: save it to the config, with a default agent
+    /// if there's none. Asks before saving, and never for an API key: it names
+    /// the variable to set. No daemon needed.
     Init {
         #[arg(long, default_value = "zaun.toml")]
         config: PathBuf,

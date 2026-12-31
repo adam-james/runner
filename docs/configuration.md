@@ -21,7 +21,7 @@ The script prints the server and chat commands when the build finishes. It
 builds everything without running tests or starting the server. Install the
 `wasm32-wasip2` target first (see [Setup](#setup)).
 
-Set the key for the provider you want, then [choose and check it](#choose-a-provider).
+Set the key for the provider you want, then [choose it](#choose-a-provider).
 Local Ollama needs no key:
 
 ```bash
@@ -53,9 +53,10 @@ The daemon continues running.
 ### Choose a provider
 
 `zaun init` sets up Anthropic, OpenAI or Ollama. It asks for a provider and a
-model, sends the model one short request to check that both work, shows what it
-will add to `zaun.toml`, and saves only if you say yes. The request goes through
-the provider's sandbox like any other and may cost a fraction of a cent.
+model, shows what it will add to `zaun.toml`, and saves only if you say yes. It
+checks that the provider is built, its key is set and the config is valid, but
+doesn't contact the provider: a wrong key or model name shows up in your first
+chat.
 
 - It never asks for an API key. The config refers to one by name, such as
   `${ANTHROPIC_API_KEY}`, and `init` stops with that name if it isn't set. The
@@ -64,7 +65,7 @@ the provider's sandbox like any other and may cost a fraction of a cent.
   through a [gateway](#sending-requests-through-a-gateway) that adds the key needs none.
 - A new config gets a default agent with no tools. The untouched example that
   `./build.sh` makes counts as new and is replaced.
-- With providers already configured, it offers to check one of them or add
+- With providers already configured, it offers to use one of them or add
   another. What's there stays as it was, and existing agents keep their provider.
 
 Run it from the repository root, where `./build.sh` puts the providers.
