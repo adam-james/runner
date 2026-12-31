@@ -11,22 +11,27 @@ For the first version, [run `./build.sh`](configuration.md#build-and-run)
 first. Providers are local WebAssembly components and aren't published to
 GHCR yet. If the selected component is missing, show the expected path and
 build instructions. The build script also creates an example `zaun.toml`
-when none exists. Treat it as an existing config and review any edits.
+when none exists. Replace it if it's unchanged, so its provider's key isn't
+needed for another one. Otherwise treat it as an existing config.
 
 `init` guides the user through provider configuration locally, before chat.
 
 ```text
 $ zaun init
-Provider (Anthropic, OpenAI, Ollama)? Anthropic
-Model? Recommended
-Anthropic requires ANTHROPIC_API_KEY.
-Set it in your shell and run zaun init again. No changes saved.
+Providers:
+  1. Anthropic
+  2. OpenAI
+  3. Ollama (local, no API key)
+Which one? [1] 1
+Error: provider 'anthropic' needs ANTHROPIC_API_KEY, which isn't set. Set it in
+your shell and run `zaun init` again. No changes saved.
 ```
 
 - Never ask for a key in the terminal or in chat. Name the variable the
   provider uses, such as `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`. If it is
   missing or empty, stop before testing the connection or writing changes.
-  Skip this check for providers that need no key, such as local Ollama.
+  Require only the variables that provider's own table refers to. Local
+  Ollama needs none, nor does a provider behind a gateway that adds the key.
 - When the variable is set, use it for the connection check without printing
   its value. Save only the reference (for example, `${ANTHROPIC_API_KEY}`)
   in TOML. Remind the user to set the variable wherever the daemon starts.

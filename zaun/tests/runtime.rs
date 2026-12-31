@@ -129,6 +129,39 @@ impl TestRuntime {
     }
 }
 
+/// What `zaun init` relies on: the check needs only the chosen provider, so
+/// other tables' missing variables and files don't matter.
+#[tokio::test]
+#[ignore = "requires WASM fixture build"]
+async fn a_provider_can_be_checked_before_its_config_is_saved() {
+    let fixture = Fixture::new();
+    let text = std::fs::read_to_string(&fixture.config).unwrap()
+        + "[tools.other]\npath = \"missing.wasm\"\nallowed_hosts = [\"a.com\"]\n\
+           headers = { x = { value = \"${ZAUN_TEST_UNSET}\", hosts = [\"a.com\"] } }\n";
+    host::probe::check(&text, "fixture", "any").await.unwrap();
+
+    let error = host::probe::check(&text, "fixture", "unknown-model")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("API error 401"), "{error}");
+    assert!(!error.contains("host-only-fixture-key"), "{error}");
+}
+
+#[test]
+fn init_needs_a_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_zaun"))
+        .arg("init")
+        .current_dir(dir.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("not a terminal"));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
 #[tokio::test]
 #[ignore = "requires WASM fixture build"]
 async fn real_components_stream_save_resume_and_enforce_capabilities() {

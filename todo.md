@@ -15,7 +15,8 @@ An agent can use only the tools in its list, and every tool is sandboxed.
 
 Build [conversational setup](docs/conversational-setup.md) in three PRs.
 
-1. `zaun init` configures and tests a locally built provider.
+1. Done: [`zaun init`](docs/configuration.md#choose-a-provider) configures and
+   tests a locally built provider.
 2. `zaun agents add forecast --provider anthropic --install weather` lets
    the user review agent instructions and mix installed tools with new ones.
    Repeat `--install` for multiple catalog entries and save everything together.
