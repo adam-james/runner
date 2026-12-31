@@ -35,3 +35,10 @@ to GHCR (#116). In order, what's left:
 
 Not planned: a `tools push` command (`wkg` does it), or registries that need a
 login. The lock file is for later; see [housekeeping.md](housekeeping.md).
+
+## After OCI: conversational setup
+
+Once registry-only distribution and the legacy release cleanup are complete,
+build [conversational setup](docs/conversational-setup.md). Start with one
+request in `zaun setup` that installs a catalog tool and creates an agent.
+The user reviews both changes together before Zaun saves anything.
