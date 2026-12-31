@@ -209,8 +209,9 @@ Approve? [y/N]
 ```
 
 - Version numbers come from the registry release a tool was installed from. A
-  tool you built yourself has none, so it shows only its file's fingerprint,
-  as does a file the daemon last ran before it kept them.
+  tool you built yourself has none, so it shows only its file's fingerprint.
+  The approved version's are saved with the approval, so one approved before
+  zaun kept them has none either.
 - `zaun schedules changes ID` shows the same without asking. `--yes` approves
   without asking, and is needed when there's no terminal.
 - If an agent changes again while the question is open, approving is refused.

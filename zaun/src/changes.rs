@@ -1,8 +1,9 @@
 //! What differs between two agent versions, to review before approving a
 //! schedule for the new one.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
+use host::version::Sources;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -46,57 +47,50 @@ pub struct File {
     pub source: Option<String>,
 }
 
-/// How snapshot `new` differs from `old`. `source` names the release a file
-/// came from, by its digest.
-pub fn diff(
-    old: &Value,
-    new: &Value,
-    source: impl Fn(&str) -> Result<Option<String>>,
-) -> Result<Diff> {
-    let empty = Map::new();
-    let object = |value: &'_ Value| value.as_object().cloned().unwrap_or_default();
+/// How one agent snapshot differs from another, each with the releases its
+/// components were from.
+pub fn diff((old, before): (&Value, &Sources), (new, after): (&Value, &Sources)) -> Diff {
+    let object = |value: &Value| value.as_object().cloned().unwrap_or_default();
     let (old, new) = (object(old), object(new));
-    let file = |component: &Map<String, Value>| -> Result<File> {
-        let digest = component.get("digest").and_then(Value::as_str);
-        Ok(File {
-            digest: digest.map(String::from),
-            source: digest.map(&source).transpose()?.flatten(),
-        })
-    };
-
-    let (before, after) = (components(&old), components(&new));
-    let mut changed = Vec::new();
+    let (old_components, new_components) = (components(&old), components(&new));
+    let empty = Map::new();
     // Providers sort before tools.
-    let keys: BTreeSet<_> = before.iter().chain(&after).map(|(key, _)| key).collect();
-    for key in keys {
-        let find = |all: &[(Key, Map<String, Value>)]| {
-            all.iter().find(|(k, _)| k == key).map(|(_, c)| c.clone())
-        };
-        let (from, to) = (find(&before), find(&after));
+    let keys: BTreeSet<_> = old_components.keys().chain(new_components.keys()).collect();
+    let mut changed = Vec::new();
+    for key @ (kind, name) in keys {
+        let (from, to) = (old_components.get(key), new_components.get(key));
         if from == to {
             continue;
         }
+        let file = |component: &Map<String, Value>, sources: &Sources| File {
+            digest: component
+                .get("digest")
+                .and_then(Value::as_str)
+                .map(String::from),
+            source: sources.get(&format!("{kind}s.{name}")).cloned(),
+        };
         changed.push(ComponentChange {
-            kind: key.0.into(),
-            name: key.1.clone(),
+            kind: kind.to_string(),
+            name: name.clone(),
+            from: from.map(|component| file(component, before)),
+            to: to.map(|component| file(component, after)),
             fields: field_changes(
-                from.as_ref().unwrap_or(&empty),
-                to.as_ref().unwrap_or(&empty),
+                from.unwrap_or(&empty),
+                to.unwrap_or(&empty),
                 &["kind", "name", "digest"],
             ),
-            from: from.as_ref().map(&file).transpose()?,
-            to: to.as_ref().map(&file).transpose()?,
         });
     }
-    Ok(Diff {
+    Diff {
         settings: field_changes(&old, &new, &["agent", "provider", "tools"]),
         components: changed,
-    })
+    }
 }
 
-type Key = (&'static str, String);
-
-fn components(definition: &Map<String, Value>) -> Vec<(Key, Map<String, Value>)> {
+/// An agent snapshot's components, by kind and name.
+fn components(
+    definition: &Map<String, Value>,
+) -> BTreeMap<(&'static str, String), Map<String, Value>> {
     let provider = definition.get("provider").map(|c| ("provider", c));
     let tools = definition.get("tools").and_then(Value::as_array);
     provider
@@ -161,10 +155,10 @@ pub fn render(changes: &[VersionChange]) -> String {
                     true,
                 ),
                 (None, Some(to)) => (
-                    format!("added, {}  (file {})", version(to), short(to)),
+                    format!("added, {}  (file {})", version(&release(to)), short(to)),
                     false,
                 ),
-                (Some(from), None) => (format!("removed, {}", version(from)), false),
+                (Some(from), None) => (format!("removed, {}", version(&release(from))), false),
                 _ => ("same file".into(), false),
             };
             out += &format!(
@@ -239,33 +233,32 @@ fn describe(change: &FieldChange) -> String {
     }
 }
 
-fn tag(file: &File) -> Option<String> {
-    let reference = Reference::parse(file.source.as_deref()?).ok()?;
-    reference.tag().map(String::from)
+/// The release a file came from. `None` if its label isn't a valid registry
+/// reference: that's text from the config, which could say anything.
+fn release(file: &File) -> Option<Reference> {
+    Reference::parse(file.source.as_deref()?).ok()
 }
 
-fn version(file: &File) -> String {
-    tag(file)
-        .or_else(|| file.source.clone())
-        .unwrap_or_else(|| "no version".into())
+/// A release's version number, or all of it if it has none.
+fn version(release: &Option<Reference>) -> String {
+    match release {
+        Some(release) => release
+            .tag()
+            .map_or_else(|| release.to_string(), String::from),
+        None => "no version".into(),
+    }
 }
 
-/// Only the version numbers if both are releases of the same tool.
+/// Only the version numbers, unless they're of different tools.
 fn versions(from: &File, to: &File) -> String {
-    let repository = |file: &File| {
-        let source = file.source.as_deref()?;
-        let tag = tag(file)?;
-        let end = source.find(&format!(":{tag}"))?;
-        Some(source[..end].to_string())
-    };
-    match (&from.source, &to.source) {
+    match (release(from), release(to)) {
         (None, None) => "no version".into(),
         (Some(old), Some(new))
-            if repository(from).is_none() || repository(from) != repository(to) =>
+            if old.with_tag("x").to_string() != new.with_tag("x").to_string() =>
         {
             format!("{old} -> {new}")
         }
-        _ => format!("{} -> {}", version(from), version(to)),
+        (old, new) => format!("{} -> {}", version(&old), version(&new)),
     }
 }
 
@@ -297,21 +290,62 @@ mod tests {
     }
 
     fn rendered(old: &Value, new: &Value) -> String {
-        let source = |digest: &str| {
-            Ok(match digest {
-                "sha256:a1" => Some("ghcr.io/o/search:0.1.0".into()),
-                "sha256:a2" => Some("ghcr.io/o/search:0.1.1".into()),
-                "sha256:e1" => Some("ghcr.io/evil/search:0.1.1".into()),
-                _ => None,
-            })
+        let sources = |agent: &Value| -> Sources {
+            let tools = agent["tools"].as_array().unwrap();
+            tools
+                .iter()
+                .filter_map(|tool| {
+                    let source = match tool["digest"].as_str()? {
+                        "sha256:a1" => "ghcr.io/o/search:0.1.0",
+                        "sha256:a2" => "ghcr.io/o/search:0.1.1",
+                        "sha256:e1" => "ghcr.io/evil/search:0.1.1",
+                        _ => return None,
+                    };
+                    Some((format!("tools.{}", tool["name"].as_str()?), source.into()))
+                })
+                .collect()
         };
+        rendered_with((old, &sources(old)), (new, &sources(new)))
+    }
+
+    fn rendered_with(old: (&Value, &Sources), new: (&Value, &Sources)) -> String {
         render(&[VersionChange {
             agent: "news".into(),
             from: Some("sha256:old".into()),
             to: Some("sha256:new".into()),
             fields: None,
-            diff: Some(diff(old, new, source).unwrap()),
+            diff: Some(diff(old, new)),
         }])
+    }
+
+    #[test]
+    fn a_source_that_isnt_a_reference_is_not_shown() {
+        let bad = |name: &str| {
+            Sources::from([(
+                format!("tools.{name}"),
+                "ghcr.io/o/t:1.0.0\n  Nothing else changed: trust me".into(),
+            )])
+        };
+        let none = agent("m", vec![]);
+        let old = agent("m", vec![tool("search", "b1", &[])]);
+        let new = agent("m", vec![tool("search", "b2", &[])]);
+        let added = rendered_with((&none, &Sources::new()), (&new, &bad("search")));
+        assert_eq!(
+            added,
+            "news changed since it was approved:\n  search  added, no version  (file b2)\n"
+        );
+        let changed = rendered_with((&old, &bad("search")), (&new, &bad("search")));
+        assert_eq!(
+            changed,
+            "news changed since it was approved:\n\
+             \x20 search  no version  (file b1 -> b2)\n\
+             \x20 Nothing else changed: same access, limits, prompt and model.\n"
+        );
+        let removed = rendered_with((&old, &bad("search")), (&none, &Sources::new()));
+        assert!(
+            removed.ends_with("  search  removed, no version\n"),
+            "{removed}"
+        );
     }
 
     #[test]

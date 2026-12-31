@@ -845,11 +845,12 @@ async fn approve_schedule(
         ));
     }
     let versions = s.definitions(&pin);
+    let current = versions.clone();
     let (schedule, previous) =
         s.db.blocking(move |db| db.approve_schedule(&id, pin, &versions))
             .await
             .map_err(conflict)?;
-    let changes = version_changes(&s, &previous, &schedule.pinned_versions).await?;
+    let changes = version_changes(&s, &previous, &schedule.pinned_versions, &current).await?;
     Ok(Json(Approval {
         schedule: s.with_changes(schedule),
         changes,
@@ -874,16 +875,20 @@ async fn schedule_changes(
 ) -> Result<Json<ScheduleChanges>, ApiError> {
     let schedule = find_schedule(&s, &id).await?;
     let versions = current_pin(&s, &schedule)?;
-    let changes = version_changes(&s, &schedule.pinned_versions, &versions).await?;
+    let changes = version_changes(&s, &schedule, &versions, &s.definitions(&versions)).await?;
     Ok(Json(ScheduleChanges { changes, versions }))
 }
 
+/// How the versions in `to`, whose definitions are `current`, differ from
+/// those `approved` is pinned to.
 async fn version_changes(
     s: &Service,
-    from: &host::version::Pin,
+    approved: &Schedule,
     to: &host::version::Pin,
+    current: &[host::version::AgentVersion],
 ) -> Result<Vec<VersionChange>, ApiError> {
-    let (from, to) = (from.clone(), to.clone());
+    let (from, to) = (approved.pinned_versions.clone(), to.clone());
+    let (approved, current) = (approved.pinned_sources.clone(), current.to_vec());
     s.db.blocking(move |db| {
         let definition = |id: &Option<String>| match id {
             Some(id) => Ok(db.agent_version(id)?.map(|v| v.definition)),
@@ -893,12 +898,19 @@ async fn version_changes(
             .into_iter()
             .map(|agent| {
                 let (from, to) = (from.get(&agent).cloned(), to.get(&agent).cloned());
+                let old_sources = approved.get(&agent).cloned().unwrap_or_default();
+                let new_sources = current
+                    .iter()
+                    .find(|version| Some(&version.id) == to.as_ref())
+                    .map(|version| version.sources.clone())
+                    .unwrap_or_default();
                 let (fields, diff) = match (definition(&from)?, definition(&to)?) {
                     (Some(old), Some(new)) => (
                         changed_fields(&old, &new),
-                        Some(crate::changes::diff(&old, &new, |digest| {
-                            db.component_source(digest)
-                        })?),
+                        Some(crate::changes::diff(
+                            (&old, &old_sources),
+                            (&new, &new_sources),
+                        )),
                     ),
                     _ => (None, None),
                 };
@@ -992,13 +1004,9 @@ async fn reload_config(State(s): State<Service>) -> Result<Json<ConfigReload>, A
     let paused: Vec<String> = paused.into_iter().map(|schedule| schedule.id).collect();
     // So each can be read, as at startup; runs record the one they use.
     let versions: Vec<_> = new.versions.values().cloned().collect();
-    let sources = runtime.sources();
-    s.db.blocking(move |db| {
-        db.store_agent_versions(&versions)?;
-        db.store_component_sources(&sources)
-    })
-    .await
-    .map_err(internal)?;
+    s.db.blocking(move |db| db.store_agent_versions(&versions))
+        .await
+        .map_err(internal)?;
     // The runtime first, so an agent the API accepts can always run.
     reloader.runtime.set(runtime);
     *s.catalog.write().unwrap() = Arc::new(new);
@@ -1464,12 +1472,8 @@ pub async fn serve(config: &str, data_dir: &Path, concurrency: usize) -> Result<
     // Every current version, so each can be read, e.g. to review it before
     // approving a schedule for it, before any run has used it.
     let versions: Vec<_> = runtime.agent_versions().into_values().collect();
-    let sources = runtime.sources();
-    db.blocking(move |db| {
-        db.store_agent_versions(&versions)?;
-        db.store_component_sources(&sources)
-    })
-    .await?;
+    db.blocking(move |db| db.store_agent_versions(&versions))
+        .await?;
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
     let token = format!("{}{}", crate::db::new_id(), crate::db::new_id());
     let info = ConnectionInfo {
