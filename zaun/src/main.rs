@@ -148,6 +148,11 @@ enum Tools {
         /// Without it, the file you approve is the one that's pinned.
         #[arg(long)]
         sha256: Option<String>,
+        /// The GitHub Actions workflow that must have built it, like
+        /// github.com/owner/repo/.github/workflows/release.yml. Without it,
+        /// the one that did is shown.
+        #[arg(long, value_name = "WORKFLOW")]
+        signer: Option<String>,
         #[arg(long, default_value = "zaun.toml")]
         config: PathBuf,
         /// Where installed components are kept, named by digest.
@@ -413,6 +418,7 @@ async fn main() -> Result<()> {
                 name,
                 from,
                 sha256,
+                signer,
                 config,
                 store,
                 yes,
@@ -425,6 +431,7 @@ async fn main() -> Result<()> {
             name,
             from,
             sha256,
+            signer,
             config,
             store,
             data_dir: args.data_dir,
