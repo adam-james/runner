@@ -209,6 +209,9 @@ pub(crate) fn summary(
                 "  Built by: {}\n  Built from: {} ({})\n",
                 build.signer, build.commit, build.git_ref
             );
+            if let Some(run) = &build.run {
+                out += &format!("  Build log: {run}\n");
+            }
         }
         None if from_registry => {
             out += "  Warning: nothing says who built it: no build attestation was found\n";
@@ -875,11 +878,12 @@ mod tests {
             signer: "github.com/o/r/.github/workflows/w.yml".into(),
             commit: "c0ffee".into(),
             git_ref: "refs/tags/v1".into(),
+            run: Some("https://github.com/o/r/actions/runs/1".into()),
         };
         let built = summary(&request, "sha256:ab", "not checked", true, Some(&build));
         assert!(
             built.contains(
-                "  Built by: github.com/o/r/.github/workflows/w.yml\n  Built from: c0ffee (refs/tags/v1)\n"
+                "  Built by: github.com/o/r/.github/workflows/w.yml\n  Built from: c0ffee (refs/tags/v1)\n  Build log: https://github.com/o/r/actions/runs/1\n"
             ) && !built.contains("nothing says who"),
             "{built}"
         );

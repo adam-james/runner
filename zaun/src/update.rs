@@ -1078,6 +1078,7 @@ tools = ["t"]
             signer: signer.into(),
             commit: "c".into(),
             git_ref: "r".into(),
+            run: None,
         };
         let options = |yes: bool, signer: Option<&str>, unsigned: bool| Update {
             names: vec!["t".into()],

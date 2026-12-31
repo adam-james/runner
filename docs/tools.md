@@ -85,7 +85,11 @@ checks it before running anything in the tool, and shows what it says:
 ```
   Built by: github.com/example/forecast/.github/workflows/release.yml
   Built from: 462878e9c8f507f191e2e2eecb3ad0fac1c516be (refs/tags/v1.0.0)
+  Build log: https://github.com/example/forecast/actions/runs/1234567890/attempts/1
 ```
+
+The last is the run that built it. GitHub deletes old logs, so for an older
+version it may have none.
 
 - **Verified:** the signature, its certificate and its entry in Sigstore's
   public log are all good, and it's for this exact upload. The workflow is saved
