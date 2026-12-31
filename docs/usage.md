@@ -212,6 +212,9 @@ Approve? [y/N]
   tool you built yourself has none, so it shows only its file's fingerprint.
   The approved version's are saved with the approval, so one approved before
   zaun kept them has none either.
+- `imports` are the system interfaces a tool was built to use. A newer compiler
+  can move them all to a newer version, shown as `same 17 interfaces, 0.2.9 ->
+  0.2.12`; new ones are named. What a tool can reach is still up to the config.
 - `zaun schedules changes ID` shows the same without asking. `--yes` approves
   without asking, and is needed when there's no terminal.
 - If an agent changes again while the question is open, approving is refused.
