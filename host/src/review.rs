@@ -11,13 +11,30 @@ use wasmtime::{Error, Result};
 use crate::inspect::{Capabilities, ComponentKind};
 use crate::{AgentDefinition, ComponentConfig, ZaunConfig};
 
-/// The most of a system prompt shown, in characters.
-const MAX_PROMPT: usize = 200;
-
 /// Checks the config `text` as the daemon would, without its env vars or
 /// compiling anything, and describes what `agent` could reach. Component
 /// files are read, and must match their pinned SHA-256.
 pub async fn agent(text: &str, agent: &str) -> Result<String> {
+    Ok(agent_with(text, agent, &BTreeMap::new()).await?.text)
+}
+
+/// What an agent could reach, and exactly which files that was read from.
+/// Two are equal only if both are the same, so a rebuilt component that
+/// reaches the same things still counts as changed.
+#[derive(Debug, PartialEq)]
+pub struct Review {
+    pub text: String,
+    /// Each component's SHA-256, from the same read as its access.
+    digests: BTreeMap<(bool, String), String>,
+}
+
+/// `agent`, with the bytes of tools that aren't saved yet, by name. They're
+/// marked as new.
+pub async fn agent_with(
+    text: &str,
+    agent: &str,
+    new: &BTreeMap<String, Vec<u8>>,
+) -> Result<Review> {
     let config: ZaunConfig =
         toml::from_str(text).map_err(|e| Error::msg(format!("parsing config: {e}")))?;
     let agents = crate::resolve_agents(&config)?;
@@ -36,11 +53,23 @@ pub async fn agent(text: &str, agent: &str) -> Result<String> {
             .map(|(tool, component)| (ComponentKind::Tool, tool, component)),
     );
     let mut components = Components::new();
+    let mut digests = BTreeMap::new();
     for (kind, name, component) in needed {
-        let caps = capabilities(kind, name, component).await?;
-        components.insert((kind == ComponentKind::Tool, name.clone()), caps);
+        let key = (kind == ComponentKind::Tool, name.clone());
+        let (digest, caps) = match new.get(name).filter(|_| key.0) {
+            Some(bytes) => (
+                crate::audit::digest(bytes),
+                examine(kind, name, component, bytes)?,
+            ),
+            None => {
+                let (bytes, caps) = read(kind, name, component).await?;
+                (crate::audit::digest(&bytes), caps)
+            }
+        };
+        digests.insert(key.clone(), digest);
+        components.insert(key, caps);
     }
-    let mut out = describe(agent, definition, &components);
+    let mut out = describe(agent, definition, &components, new);
 
     // Everything at once.
     let all: Vec<&Capabilities> = components.values().collect();
@@ -73,7 +102,7 @@ pub async fn agent(text: &str, agent: &str) -> Result<String> {
         list(headers.into_iter().collect()),
         list(files.into_iter().collect()),
     );
-    Ok(out)
+    Ok(Review { text: out, digests })
 }
 
 /// Checks the provider `name`'s component file in the config `text`: that it
@@ -203,14 +232,6 @@ pub async fn tools(text: &str) -> Result<Vec<Installed>> {
     Ok(tools)
 }
 
-async fn capabilities(
-    kind: ComponentKind,
-    name: &str,
-    component: &ComponentConfig,
-) -> Result<Capabilities> {
-    Ok(read(kind, name, component).await?.1)
-}
-
 /// The component's file, checked against its pinned SHA-256, and what it can
 /// reach.
 async fn read(
@@ -223,30 +244,39 @@ async fn read(
         .await
         .map_err(|e| Error::msg(e.to_string()))?
         .map_err(|e| Error::msg(format!("reading {kind} {name} ({}): {e}", component.path)))?;
-    crate::check_sha256(component, &crate::audit::digest(&bytes))?;
-    let imports = crate::component::imports(&bytes)
-        .map_err(|e| Error::msg(format!("{kind} {name} ({}): {e}", component.path)))?;
-    let capabilities = Capabilities::from_imports(imports, kind, name, component);
+    let capabilities = examine(kind, name, component, &bytes)?;
     Ok((bytes, capabilities))
+}
+
+/// What a component's `bytes`, checked against its pinned SHA-256, can reach.
+fn examine(
+    kind: ComponentKind,
+    name: &str,
+    component: &ComponentConfig,
+    bytes: &[u8],
+) -> Result<Capabilities> {
+    crate::check_sha256(component, &crate::audit::digest(bytes))?;
+    let imports = crate::component::imports(bytes)
+        .map_err(|e| Error::msg(format!("{kind} {name} ({}): {e}", component.path)))?;
+    Ok(Capabilities::from_imports(imports, kind, name, component))
 }
 
 /// Components' capabilities by whether they're a tool, and name.
 type Components = BTreeMap<(bool, String), Capabilities>;
 
 /// One agent's own reach, a field per line.
-fn describe(name: &str, definition: &AgentDefinition, components: &Components) -> String {
+fn describe(
+    name: &str,
+    definition: &AgentDefinition,
+    components: &Components,
+    new: &BTreeMap<String, Vec<u8>>,
+) -> String {
     let provider = &components[&(false, definition.provider_name.clone())];
     let prompt = match &definition.system_prompt {
         None => format!("the default, {:?}", crate::DEFAULT_SYSTEM_PROMPT),
-        Some(text) => {
-            // On one line, so it can't pass for the lines below it.
-            let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            let mut short: String = words.chars().take(MAX_PROMPT).collect();
-            if short.len() < words.len() {
-                short.push('…');
-            }
-            format!("{short:?}")
-        }
+        // All of it, with line breaks escaped so it can't pass for the lines
+        // below it.
+        Some(text) => format!("{text:?}"),
     };
     let tools = if definition.tools.is_empty() {
         "none".to_string()
@@ -254,7 +284,13 @@ fn describe(name: &str, definition: &AgentDefinition, components: &Components) -
         definition
             .tools
             .keys()
-            .map(|name| format!("{name}: {}", components[&(true, name.clone())].summary()))
+            .map(|name| {
+                format!(
+                    "{name}{}: {}",
+                    if new.contains_key(name) { " (new)" } else { "" },
+                    components[&(true, name.clone())].summary()
+                )
+            })
             .collect::<Vec<_>>()
             .join("\n             ")
     };

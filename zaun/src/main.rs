@@ -242,6 +242,8 @@ enum Tools {
     },
 }
 
+// Parsed once, so its size doesn't matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Agents {
     /// The agent definitions the daemon's config declares, with each one's
@@ -265,6 +267,24 @@ enum Agents {
         /// A `[tools.NAME]` key. Repeatable, or comma-separated.
         #[arg(long = "tool", value_name = "TOOL", value_delimiter = ',')]
         tools: Vec<String>,
+        /// A tool to install from the catalog and give it, saved together
+        /// with the agent. Repeatable, or comma-separated. See `tools search`.
+        #[arg(long, value_name = "NAME", value_delimiter = ',')]
+        install: Vec<String>,
+        /// Install from this catalog file instead of the built-in one.
+        #[arg(long, value_name = "PATH")]
+        catalog: Option<PathBuf>,
+        /// Where installed components are kept.
+        #[arg(long, value_name = "DIR", default_value_os_t = zaun::install::default_store())]
+        store: PathBuf,
+        /// Let the tools being installed send this env var where they ask to,
+        /// without asking. Repeatable.
+        #[arg(long, value_name = "VAR")]
+        allow_env: Vec<String>,
+        /// Give the tools being installed this directory, as their manifests
+        /// write it, without asking. Repeatable.
+        #[arg(long, value_name = "DIR")]
+        allow_dir: Vec<String>,
         /// Without one (or --system-prompt-file), the default prompt.
         #[arg(long, conflicts_with = "system_prompt_file")]
         system_prompt: Option<String>,
@@ -485,9 +505,11 @@ async fn main() -> Result<()> {
             config,
             store,
             data_dir: args.data_dir,
-            yes,
-            allow_env,
-            allow_dir,
+            allow: zaun::install::Allow {
+                yes,
+                env: allow_env,
+                dir: allow_dir,
+            },
         })
         .await;
     }
@@ -556,6 +578,11 @@ async fn main() -> Result<()> {
                 provider,
                 model,
                 tools,
+                install,
+                catalog,
+                store,
+                allow_env,
+                allow_dir,
                 system_prompt,
                 system_prompt_file,
                 include_date,
@@ -578,12 +605,20 @@ async fn main() -> Result<()> {
             provider,
             model,
             tools,
+            install,
+            catalog,
+            store,
+            data_dir: args.data_dir,
+            allow: zaun::install::Allow {
+                yes,
+                env: allow_env,
+                dir: allow_dir,
+            },
             system_prompt,
             include_date,
             max_tokens,
             max_model_calls,
             config,
-            yes,
         })
         .await;
     }

@@ -340,8 +340,28 @@ with everything they reach together. The config is checked as the daemon would
 check it, so an unknown tool or provider, or a component that doesn't match its
 pinned SHA-256, is refused before anything is written.
 
+To give it tools you don't have yet, name them from the
+[catalog](tools.md) with `--install`. They're downloaded, checked against the
+catalog's SHA-256 and shown like `zaun tools add` shows them. The agent and its
+tools are then reviewed and saved together, or not at all:
+
+```bash
+zaun agents add briefing --provider anthropic --tool web_search \
+  --install weather --install hacker-news \
+  --system-prompt 'Summarize the local forecast and three technology stories.'
+```
+
+Each secret or directory a new tool asks for is a separate question. Say no to
+one and the tool is added without it. With `--yes` they're left out unless
+`--allow-env VAR` or `--allow-dir DIR` names them, which covers every tool being
+installed. Tools you already have keep the access they have. `--catalog PATH`
+uses another catalog file.
+
+The system prompt is shown in full on one line, with line breaks as `\n`, so it
+can't pass for part of the review.
+
 It works without the daemon and keeps your comments and layout; nothing is
-saved if you say no. `--yes` skips the question, for scripts. `zaun config
+saved if you say no, or if the config changes while it's asking. `--yes` skips the question, for scripts. `zaun config
 reload` loads the agent. Other flags: `--model`, `--include-date`, `--max-tokens`,
 `--system-prompt TEXT` and
 `--config` (default `zaun.toml`).

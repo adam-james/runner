@@ -33,12 +33,25 @@ pub struct Add {
     pub store: PathBuf,
     /// The daemon's, which no tool may be given.
     pub data_dir: PathBuf,
+    pub allow: Allow,
+}
+
+/// What was approved up front.
+#[derive(Default)]
+pub struct Allow {
+    /// Ask nothing: leave out every grant that isn't named below.
     pub yes: bool,
-    /// Print the full report too.
-    /// Env vars whose values may be sent in headers, approved up front.
-    pub allow_env: Vec<String>,
-    /// Directories, as the manifest writes them, approved up front.
-    pub allow_dir: Vec<String>,
+    /// Env vars whose values may be sent in headers.
+    pub env: Vec<String>,
+    /// Directories, as the manifest writes them.
+    pub dir: Vec<String>,
+}
+
+impl Allow {
+    /// `ask`, or no if there's nobody to ask.
+    pub(crate) fn ask(&self, question: &str) -> Result<bool> {
+        if self.yes { Ok(false) } else { ask(question) }
+    }
 }
 
 /// `~/.zaun/components`, where installed components are kept by digest.
@@ -48,7 +61,7 @@ pub fn default_store() -> PathBuf {
 
 pub async fn add(add: Add) -> Result<()> {
     let from = Reference::parse(&add.from)?;
-    if add.yes && add.sha256.is_none() && from.digest().is_none() {
+    if add.allow.yes && add.sha256.is_none() && from.digest().is_none() {
         bail!(
             "--yes needs --sha256, or a reference with a digest: otherwise nobody checks what \
              was downloaded"
@@ -74,24 +87,6 @@ pub async fn add(add: Add) -> Result<()> {
     insert(&text, &add.name, toml_edit::Table::new()).with_context(|| config.clone())?;
     let users = env_users(&text)?;
 
-    let registry = Registry::new(&from)?;
-    let pulled = registry.pull().await?;
-    let (bytes, manifest) = (pulled.bytes, pulled.manifest_digest);
-    let digest = host::install::digest(&bytes);
-    if let Some(expected) = &expected
-        && *expected != digest
-    {
-        bail!("{from} is {digest}, not the {expected} you asked for; nothing was installed");
-    }
-    // Before anything in it runs, which `inspect` does to ask what it is.
-    let bundles = registry.attestations(&manifest).await?;
-    let build = attest::builds(&manifest, &bundles)
-        .and_then(|builds| attest::choose(builds, signer.as_deref()))
-        .with_context(|| format!("{from}; nothing was installed"))?;
-    let path = stored_path(&add.store, &digest)?;
-    let request = host::install::inspect(&add.name, &path, bytes.clone(), &add.data_dir)
-        .await
-        .map_err(|e| anyhow::anyhow!("{from}: {e}"))?;
     let checked = if expected.is_some() {
         "matches --sha256"
     } else if from.digest().is_some() {
@@ -99,55 +94,136 @@ pub async fn add(add: Add) -> Result<()> {
     } else {
         "not checked; pinned once added"
     };
-
-    println!("Tool '{}' from {from}", add.name);
-    print!(
-        "{}",
-        highlight(
-            &summary(&request, &digest, checked, build.as_ref()),
-            color()
-        )
-    );
-    if !add.yes && !std::io::stdin().is_terminal() {
+    let tool = Downloaded::get(
+        &add.name,
+        from,
+        expected.as_deref(),
+        signer.as_deref(),
+        &add.store,
+        &add.data_dir,
+    )
+    .await?;
+    tool.show(checked);
+    if !add.allow.yes && !std::io::stdin().is_terminal() {
         bail!(
             "not a terminal, so nobody to ask; pass --yes and --sha256 (or a reference with a digest) to add it anyway"
         );
     }
 
-    let approved = approve(&request.grants, &add, &users, |question| {
-        if add.yes { Ok(false) } else { ask(question) }
+    check_allowed(&tool.request.grants.iter().collect::<Vec<_>>(), &add.allow)?;
+    let approved = approve(&tool.request.grants, &add.allow, &users, |question| {
+        add.allow.ask(question)
     })?;
-    let table = tool_table(
-        &path,
-        &digest,
-        Some(from.to_string()),
-        build.map(|build| build.signer),
-        &request.approve(&approved),
-    )?;
+    let table = tool.table(&approved)?;
     println!(
         "\nTo be added to {config}:\n\n{}",
         render(&add.name, &table)
     );
-    if !add.yes && !ask(&format!("Add tool '{}'?", add.name))? {
+    if !add.allow.yes && !ask(&format!("Add tool '{}'?", add.name))? {
         println!("Not added.");
         return Ok(());
     }
 
     // Read again: it may have been edited while the questions were open.
     let text = insert(&read_config()?, &add.name, table).with_context(|| config.clone())?;
-    store(&path, &digest, &bytes)?;
+    tool.store()?;
     replace(&add.config, &text)?;
     println!(
         "Added [tools.{}] to {config}. Add it to an agent's `tools` to use it, then load it with \
          `zaun config reload`.",
         add.name,
     );
+    remind_env(&approved);
+    Ok(())
+}
+
+/// Names the env vars that `approved` grants need.
+pub(crate) fn remind_env(approved: &[Grant]) {
     let env: std::collections::BTreeSet<_> = approved.iter().flat_map(env_of).collect();
     if !env.is_empty() {
         let env: Vec<_> = env.into_iter().collect();
         println!("Set where the daemon runs: {}", env.join(", "));
     }
-    Ok(())
+}
+
+/// A tool that's been downloaded and checked, and isn't saved yet.
+pub(crate) struct Downloaded {
+    pub name: String,
+    from: Reference,
+    pub bytes: Vec<u8>,
+    digest: String,
+    /// Where it will be kept.
+    path: PathBuf,
+    pub request: Request,
+    build: Option<Build>,
+}
+
+impl Downloaded {
+    /// Gets the tool at `from`, refusing one that isn't `expected` or that
+    /// `signer` didn't build. Writes nothing.
+    pub async fn get(
+        name: &str,
+        from: Reference,
+        expected: Option<&str>,
+        signer: Option<&str>,
+        store: &Path,
+        data_dir: &Path,
+    ) -> Result<Self> {
+        let registry = Registry::new(&from)?;
+        let pulled = registry.pull().await?;
+        let (bytes, manifest) = (pulled.bytes, pulled.manifest_digest);
+        let digest = host::install::digest(&bytes);
+        if let Some(expected) = expected
+            && expected != digest
+        {
+            bail!("{from} is {digest}, not the expected {expected}; nothing was installed");
+        }
+        // Before anything in it runs, which `inspect` does to ask what it is.
+        let bundles = registry.attestations(&manifest).await?;
+        let build = attest::builds(&manifest, &bundles)
+            .and_then(|builds| attest::choose(builds, signer))
+            .with_context(|| format!("{from}; nothing was installed"))?;
+        let path = stored_path(store, &digest)?;
+        let request = host::install::inspect(name, &path, bytes.clone(), data_dir)
+            .await
+            .map_err(|e| anyhow::anyhow!("{from}: {e}"))?;
+        Ok(Self {
+            name: name.to_string(),
+            from,
+            bytes,
+            digest,
+            path,
+            request,
+            build,
+        })
+    }
+
+    /// Prints what it is and asks for; `checked` says how its digest was.
+    pub fn show(&self, checked: &str) {
+        println!("Tool '{}' from {}", self.name, self.from);
+        print!(
+            "{}",
+            highlight(
+                &summary(&self.request, &self.digest, checked, self.build.as_ref()),
+                color()
+            )
+        );
+    }
+
+    /// Its `[tools.<name>]` table, with only the `approved` grants.
+    pub fn table(&self, approved: &[Grant]) -> Result<toml_edit::Table> {
+        tool_table(
+            &self.path,
+            &self.digest,
+            Some(self.from.to_string()),
+            self.build.as_ref().map(|build| build.signer.clone()),
+            &self.request.approve(approved),
+        )
+    }
+
+    pub fn store(&self) -> Result<()> {
+        store(&self.path, &self.digest, &self.bytes)
+    }
 }
 
 /// Whether to color what's printed: only for a person, and not if they've
@@ -307,16 +383,10 @@ pub(crate) fn env_of(grant: &Grant) -> Vec<String> {
     }
 }
 
-/// The grants approved by `--allow-env` and `--allow-dir`, or by `ask`.
-fn approve(
-    grants: &[Grant],
-    add: &Add,
-    users: &BTreeMap<String, Vec<String>>,
-    mut ask: impl FnMut(&str) -> Result<bool>,
-) -> Result<Vec<Grant>> {
-    // A flag for something it doesn't ask for is a typo, or a different tool
-    // than expected.
-    for name in &add.allow_env {
+/// Refuses `--allow-env` or `--allow-dir` for something not in `grants`:
+/// it's a typo, or a different tool than expected.
+pub(crate) fn check_allowed(grants: &[&Grant], allow: &Allow) -> Result<()> {
+    for name in &allow.env {
         if !grants
             .iter()
             .any(|g| matches!(g, Grant::Header { env_vars, .. } if env_vars.contains(name)))
@@ -324,7 +394,7 @@ fn approve(
             bail!("--allow-env {name}: no header it asks for uses that");
         }
     }
-    for allowed in &add.allow_dir {
+    for allowed in &allow.dir {
         if !grants
             .iter()
             .any(|g| matches!(g, Grant::Dir { dir, .. } if dir == allowed))
@@ -332,25 +402,35 @@ fn approve(
             bail!("--allow-dir {allowed}: it doesn't ask for that directory");
         }
     }
+    Ok(())
+}
+
+/// The grants `allow` approves, or `ask` does.
+pub(crate) fn approve(
+    grants: &[Grant],
+    allow: &Allow,
+    users: &BTreeMap<String, Vec<String>>,
+    mut ask: impl FnMut(&str) -> Result<bool>,
+) -> Result<Vec<Grant>> {
     let mut approved = Vec::new();
     for grant in grants {
         let (request, question) = describe(grant, users);
         let (flagged, hint) = match grant {
             Grant::Header { env_vars, .. } => (
-                env_vars.iter().all(|env| add.allow_env.contains(env)),
+                env_vars.iter().all(|env| allow.env.contains(env)),
                 env_vars
                     .iter()
                     .map(|env| format!("--allow-env {env}"))
                     .collect::<Vec<_>>()
                     .join(" "),
             ),
-            Grant::Dir { dir, .. } => (add.allow_dir.contains(dir), format!("--allow-dir '{dir}'")),
+            Grant::Dir { dir, .. } => (allow.dir.contains(dir), format!("--allow-dir '{dir}'")),
         };
         println!("\n{}", highlight(&printable(&request), color()));
         if flagged {
             println!("Allowed by {}.", printable(&hint));
         } else if !ask(&printable(&question))? {
-            if add.yes {
+            if allow.yes {
                 println!("Left out; {} would allow it.", printable(&hint));
             } else {
                 println!("Left out.");
@@ -531,7 +611,7 @@ pub(crate) fn insert_table(
 }
 
 /// `[tools.<name>]` as it will be in the config.
-fn render(name: &str, table: &toml_edit::Table) -> String {
+pub(crate) fn render(name: &str, table: &toml_edit::Table) -> String {
     let text = insert("", name, table.clone()).expect("an empty config takes any table");
     printable(&text)
 }
@@ -671,19 +751,12 @@ mod tests {
         assert!(insert(&text, "new", table).is_err());
     }
 
-    fn options(yes: bool, allow_env: &[&str], allow_dir: &[&str]) -> Add {
+    fn allow(yes: bool, env: &[&str], dir: &[&str]) -> Allow {
         let list = |items: &[&str]| items.iter().map(|s| s.to_string()).collect();
-        Add {
-            name: "t".into(),
-            from: String::new(),
-            sha256: None,
-            signer: None,
-            config: PathBuf::new(),
-            store: PathBuf::new(),
-            data_dir: PathBuf::new(),
+        Allow {
             yes,
-            allow_env: list(allow_env),
-            allow_dir: list(allow_dir),
+            env: list(env),
+            dir: list(dir),
         }
     }
 
@@ -706,7 +779,7 @@ mod tests {
         ];
         let users = BTreeMap::new();
         let mut asked = Vec::new();
-        let approved = approve(&grants, &options(false, &[], &[]), &users, |question| {
+        let approved = approve(&grants, &allow(false, &[], &[]), &users, |question| {
             asked.push(question.to_string());
             Ok(question.contains("OWN_KEY"))
         })
@@ -717,11 +790,13 @@ mod tests {
         assert!(asked[2].contains("change, add and delete"), "{}", asked[2]);
 
         // Flags answer for exactly what they name.
-        let flags = options(true, &["OWN_KEY"], &["${HOME}/x"]);
+        let flags = allow(true, &["OWN_KEY"], &["${HOME}/x"]);
         let approved = approve(&grants, &flags, &users, |_| Ok(false)).unwrap();
         assert_eq!(approved, [grants[0].clone(), grants[2].clone()]);
-        for flags in [options(true, &["TYPO"], &[]), options(true, &[], &["/"])] {
-            assert!(approve(&grants, &flags, &users, |_| Ok(true)).is_err());
+        let grants: Vec<_> = grants.iter().collect();
+        check_allowed(&grants, &flags).unwrap();
+        for flags in [allow(true, &["TYPO"], &[]), allow(true, &[], &["/"])] {
+            assert!(check_allowed(&grants, &flags).is_err());
         }
     }
 
