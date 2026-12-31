@@ -17,7 +17,8 @@ Build [conversational setup](docs/conversational-setup.md) in three PRs.
 
 1. `zaun init` configures and tests a locally built provider.
 2. `zaun agents add forecast --provider anthropic --install weather` lets
-   the user review and save a tool and an agent together without a model.
+   the user review agent instructions and mix installed tools with new ones.
+   Repeat `--install` for multiple catalog entries and save everything together.
 3. `zaun chat --agent builder` uses ordinary sandboxed tools to propose
    changes. The local client reuses the review and save logic from step 2.
 

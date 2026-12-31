@@ -1,7 +1,7 @@
 # Conversational setup
 
 The [roadmap](../todo.md#next-conversational-setup) splits this proposal into
-three PRs. First configure a provider, then make it possible to install a tool
+three PRs. First configure a provider, then make it possible to install tools
 and create an agent in one review. Finally let a builder agent propose the
 same change through chat. Each step works on its own.
 
@@ -39,7 +39,7 @@ Set it in your shell and run zaun init again. No changes saved.
   choose among several, starting with the default agent's provider. Allow
   adding another without replacing existing entries or changing other agents.
 
-## 2. Review an installation and an agent together
+## 2. Review an agent and its tools together
 
 Give the operation a CLI of its own so it can be used and tested without a
 model or a running daemon.
@@ -48,12 +48,21 @@ model or a running daemon.
 zaun agents add forecast --provider anthropic --install weather
 ```
 
-Resolve `weather` from the catalog. Prepare the tool and the agent in memory,
-then run the [shared review](#shared-review-and-save) once. Calling
-`tools add` and `agents add` sequentially would save the tool before the user
-had agreed to create the agent. Keep `--tool` for selecting an existing tool
-and show its effective grants. Refuse name collisions without overwriting
-anything.
+Make `--install` repeatable from the first version. Combine catalog entries
+with installed tools selected by `--tool`. For example, if `web_search` is
+already installed, this command adds two tools and gives the agent all three.
+
+```bash
+zaun agents add briefing --provider anthropic --tool web_search \
+  --install weather --install hacker-news \
+  --system-prompt 'Summarize the local forecast and three technology stories.'
+```
+
+Prepare the agent and all new tools in memory, then run the
+[shared review](#shared-review-and-save) once. Reuse installed tools with
+their existing grants. Reject duplicate selections and name collisions
+before writing anything. If an installation would replace an existing tool,
+suggest selecting it with `--tool` instead.
 
 ## 3. Chat with the builder
 
@@ -93,8 +102,22 @@ reading configuration.
 ### How a proposal reaches the terminal
 
 `propose_changes` is an ordinary WASM tool with no file or network grants.
-Its input names the proposed agent, provider and tool. It can validate the
-shape of that input, but cannot apply it or claim that it was saved.
+Its input names the agent and provider, with separate lists for installed
+tools (`tools`) and catalog entries (`install`). The builder can write
+instructions in an optional `system_prompt`. The following proposal matches
+the briefing command above.
+
+```json
+{
+  "name": "briefing",
+  "provider": "anthropic",
+  "tools": ["web_search"],
+  "install": ["weather", "hacker-news"],
+  "system_prompt": "Summarize the local forecast and three technology stories."
+}
+```
+
+The tool can validate the input shape. Only the client can apply the change.
 
 During a live builder chat the local client captures the structured input
 from the proposal tool's `tool_started` event. After the matching successful
@@ -121,6 +144,7 @@ Zaun is ready to change zaun.toml
 
   Create agent   forecast
   Provider       anthropic (configured default model)
+  System prompt  "Ask for a location, then report the local forecast."
   Tools          weather only
 
   Install        ghcr.io/adam-james/zaun/weather:0.1.1
@@ -145,14 +169,20 @@ Typing “yes” in the conversation cannot approve a change.
 
 The local CLI owns these steps for both the direct command and builder chat.
 
-1. **Prepare.** Zaun resolves the catalog entry and uses the same checks as
+1. **Prepare.** Zaun resolves each catalog entry and uses the same checks as
    [tools add](tools.md). Check the catalog digest and build provenance before
    inspection. Derive permissions from the downloaded component's manifest.
    Show the verified build details or the applicable warning. A failed check
    stops the proposal. Reuse the validation in [agents add](configuration.md#adding-an-agent)
    to check the proposed agent against the combined configuration.
-2. **Review.** Show the target config, exact tool identity, agent settings,
-   and effective access. Preserve the CLI's individual grant decisions. If a
+2. **Review.** Show the target config, agent settings, each tool's identity
+   and grants, and the combined access. Distinguish reused tools from new
+   installations. Show the full effective system prompt, including the default
+   when omitted. Use the same review for `--system-prompt`, the contents of
+   `--system-prompt-file` and builder proposals. Treat instructions as untrusted
+   text. Quote them and visibly escape control characters, including line
+   breaks, so they cannot imitate review fields or terminal prompts. Save
+   the original reviewed text. Preserve individual grant decisions. If a
    grant is declined, show the resulting plan before final approval. Cancel,
    EOF or a rejected plan leaves the installed tools and config unchanged.
 3. **Apply.** Recheck that the config and selected artifacts still match the
@@ -195,11 +225,17 @@ Use a scripted provider and local registry so tests need no live account.
 - **PR 2.** Run the direct command without a model. Decline the final prompt
   or interrupt the command and check that neither entry exists. Accept,
   reload and verify that `forecast` can call only the reviewed tool.
+  Mix an installed tool with two new ones. Fail verification of the second
+  download and check that nothing was added and existing grants are intact.
+  Test duplicates and collisions across both lists.
 - **PR 3.** Compare the builder's review with the direct command for the
   same inputs. Preserve an existing agent named `builder`. Edit the config
   between turns and check that the read-only summary refreshes and excludes
   a test credential. Scheduled calls, failed calls and replayed events must
   leave the config and installed tools untouched. Reject self-grant changes.
+- Compare inline, file and builder prompts containing newlines, fake approval
+  text and terminal escapes. Check that the review shows every character
+  safely, the saved prompt matches the original, and omission uses the default.
 - Change the config during review or serve bytes with the wrong digest.
   Check that the original approval cannot apply the changed plan.
 - Put an instruction to approve in a tool description. Verify the terminal
