@@ -31,7 +31,8 @@ to GHCR (#116). In order, what's left:
      each new host, secret and directory; what was declined stays declined.
      `--yes` updates only tools whose access doesn't grow.
    - Keep the config's own settings, limits and comments.
-   - Refuse a version whose signer is missing or isn't the saved one.
+   - Refuse a version whose signer is missing or isn't the saved one, unless the
+     user explicitly overrides that.
    - Say which agents use the tool, as their schedules pause until approved.
 5. **Registries only.** Remove installing from URLs and `url` catalog entries;
    tools already installed keep working. Stop creating GitHub releases, and drop

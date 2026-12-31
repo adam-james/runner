@@ -28,8 +28,8 @@ pub struct Build {
 }
 
 /// The builds that `bundles` prove made the manifest with this digest. Any
-/// that doesn't verify is an error, not a tool without one; those that say
-/// something other than who built it are left out.
+/// that can't be read or doesn't verify is an error, not a tool without one;
+/// those that say something other than who built it are left out.
 pub fn builds(manifest_digest: &str, bundles: &[Vec<u8>]) -> Result<Vec<Build>> {
     let mut builds = Vec::new();
     for bundle in bundles {
@@ -37,7 +37,7 @@ pub fn builds(manifest_digest: &str, bundles: &[Vec<u8>]) -> Result<Vec<Build>> 
             .context("it isn't text")
             .and_then(|text| Ok(Bundle::from_json(text)?))
             .context("reading its build attestation")?;
-        if is_provenance(&bundle) {
+        if is_provenance(&bundle).context("reading its build attestation")? {
             builds
                 .push(verify(manifest_digest, &bundle).context("checking its build attestation")?);
         }
@@ -45,13 +45,20 @@ pub fn builds(manifest_digest: &str, bundles: &[Vec<u8>]) -> Result<Vec<Build>> 
     Ok(builds)
 }
 
-/// Whether it claims to say how something was built.
-fn is_provenance(bundle: &Bundle) -> bool {
+/// Whether it claims to say how something was built. A plain signature
+/// doesn't; a statement that doesn't say what it's about is an error.
+fn is_provenance(bundle: &Bundle) -> Result<bool> {
     let SignatureContent::DsseEnvelope(envelope) = &bundle.content else {
-        return false;
+        return Ok(false);
     };
-    serde_json::from_slice::<serde_json::Value>(envelope.payload.as_bytes())
-        .is_ok_and(|statement| statement["predicateType"] == PROVENANCE)
+    let statement: serde_json::Value =
+        serde_json::from_slice(envelope.payload.as_bytes()).context("its statement isn't JSON")?;
+    let kind = statement
+        .get("predicateType")
+        .and_then(|kind| kind.as_str())
+        .filter(|kind| !kind.is_empty())
+        .context("its statement has no predicateType")?;
+    Ok(kind == PROVENANCE)
 }
 
 fn verify(manifest_digest: &str, bundle: &Bundle) -> Result<Build> {
@@ -211,6 +218,26 @@ pub(crate) mod tests {
         // Another tool's.
         let other = format!("sha256:{}", "ab".repeat(32));
         assert!(check(&other, BUNDLE).is_err());
+    }
+
+    #[test]
+    fn a_statement_that_cannot_be_read_is_not_a_missing_one() {
+        // "not json", {}, {"predicateType":1}, {"predicateType":""} and [].
+        for payload in [
+            "bm90IGpzb24=",
+            "e30=",
+            "eyJwcmVkaWNhdGVUeXBlIjoxfQ==",
+            "eyJwcmVkaWNhdGVUeXBlIjoiIn0=",
+            "W10=",
+        ] {
+            let bundle = edited(|b| b["dsseEnvelope"]["payload"] = payload.into());
+            let error = check(DIGEST, &bundle).unwrap_err();
+            assert!(format!("{error:#}").contains("statement"), "{error:#}");
+        }
+        // {"predicateType":"https://spdx.dev/Document"} is about something else.
+        let payload = "eyJwcmVkaWNhdGVUeXBlIjoiaHR0cHM6Ly9zcGR4LmRldi9Eb2N1bWVudCJ9";
+        let other = edited(|b| b["dsseEnvelope"]["payload"] = payload.into());
+        assert_eq!(check(DIGEST, &other).unwrap(), []);
     }
 
     #[test]

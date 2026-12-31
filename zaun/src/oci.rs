@@ -25,7 +25,8 @@ const LAYER_MEDIA_TYPE: &str = "application/wasm";
 const MAX_METADATA: u64 = 4 * 1024 * 1024;
 /// What an attestation's type starts with; a version follows.
 const BUNDLE_MEDIA_TYPE: &str = "application/vnd.dev.sigstore.bundle";
-/// The most attestations read for one tool.
+/// The most attestations read for one tool, however they're spread over
+/// manifests.
 const MAX_BUNDLES: usize = 16;
 
 /// Where a tool is in a registry, e.g. `ghcr.io/owner/weather:0.1.0`, or
@@ -175,13 +176,16 @@ impl Registry {
             .into_iter()
             .filter(|entry| entry.artifact_type.as_deref().is_some_and(is_bundle))
             .collect();
-        if found.len() > MAX_BUNDLES {
-            bail!(
-                "{} has {} attestations; the limit is {MAX_BUNDLES}",
-                self.reference,
-                found.len()
-            );
-        }
+        let limit = |count: usize| {
+            if count > MAX_BUNDLES {
+                bail!(
+                    "{} has more than {MAX_BUNDLES} attestations",
+                    self.reference
+                );
+            }
+            Ok(())
+        };
+        limit(found.len())?;
         let mut bundles = Vec::new();
         for entry in found {
             let (raw, _) = self
@@ -194,7 +198,17 @@ impl Registry {
                 .await
                 .with_context(asking)?;
             let manifest: OciImageManifest = serde_json::from_slice(&raw).with_context(asking)?;
-            for layer in manifest.layers.iter().filter(|l| is_bundle(&l.media_type)) {
+            let layers: Vec<_> = manifest
+                .layers
+                .iter()
+                .filter(|layer| is_bundle(&layer.media_type))
+                .collect();
+            if layers.is_empty() {
+                bail!("{}: an attestation is missing its bundle", self.reference);
+            }
+            // Before downloading any of them, as they're all kept in memory.
+            limit(bundles.len() + layers.len())?;
+            for layer in layers {
                 let mut stream = self
                     .client
                     .pull_blob_stream(&subject, layer)
@@ -363,6 +377,10 @@ mod tests {
         cdn: Option<String>,
         /// Kept beside it, where registries like GHCR do.
         attestation: Option<Vec<u8>>,
+        /// How many times its manifest lists it.
+        copies: usize,
+        /// How many times it was downloaded.
+        downloads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         /// What asking for what's beside it gives; 404 is "not here, see the
         /// tag for it".
         referrers: u16,
@@ -392,6 +410,8 @@ mod tests {
                 blob: COMPONENT.into(),
                 cdn: None,
                 attestation: None,
+                copies: 1,
+                downloads: Default::default(),
                 referrers: 404,
             }
         }
@@ -400,6 +420,11 @@ mod tests {
         fn beside(&self) -> Option<(Vec<u8>, Vec<u8>)> {
             const KIND: &str = "application/vnd.dev.sigstore.bundle.v0.3+json";
             let bundle = self.attestation.as_ref()?;
+            let layer = serde_json::json!({
+                "mediaType": KIND,
+                "digest": host::install::digest(bundle),
+                "size": bundle.len(),
+            });
             let manifest = serde_json::to_vec(&serde_json::json!({
                 "schemaVersion": 2,
                 "mediaType": OCI_IMAGE_MEDIA_TYPE,
@@ -408,11 +433,7 @@ mod tests {
                     "digest": host::install::digest(b"{}"),
                     "size": 2,
                 },
-                "layers": [{
-                    "mediaType": KIND,
-                    "digest": host::install::digest(bundle),
-                    "size": bundle.len(),
-                }],
+                "layers": vec![layer; self.copies],
             }))
             .unwrap();
             let entry = |kind: &str| {
@@ -482,6 +503,8 @@ mod tests {
                             return (kind, manifest).into_response();
                         }
                         if path.ends_with(&host::install::digest(bundle)) {
+                            fake.downloads
+                                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                             return bundle.clone().into_response();
                         }
                     }
@@ -548,6 +571,21 @@ mod tests {
         fake.attestation = Some(bundle.clone());
         assert_eq!(attestations(fake).await.unwrap(), [bundle]);
         assert!(attestations(Fake::new(|_| {})).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_attestation_limit_covers_every_layer() {
+        for (copies, want) in [(0, None), (MAX_BUNDLES, Some(MAX_BUNDLES)), (17, None)] {
+            let mut fake = Fake::new(|_| {});
+            fake.attestation = Some(b"bundle".to_vec());
+            fake.copies = copies;
+            let downloads = fake.downloads.clone();
+            let found = attestations(fake).await;
+            assert_eq!(found.ok().map(|bundles| bundles.len()), want, "{copies}");
+            // Refused before downloading any.
+            let downloads = downloads.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(downloads, want.unwrap_or(0), "{copies}");
+        }
     }
 
     /// Or blocking the question would make a tool pass as one without any.
