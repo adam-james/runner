@@ -1,23 +1,29 @@
 # Conversational setup
 
-[Next on the roadmap](../todo.md#next-conversational-setup) are two commands
-with separate jobs. Run `zaun init` to get a working provider. Then use
-`zaun chat --agent builder` to describe the agent you want. Once the provider
-works, you can return to the builder directly.
+The [roadmap](../todo.md#next-conversational-setup) splits this proposal into
+three PRs. First configure a provider, then make it possible to install a tool
+and create an agent in one review. Finally let a builder agent propose the
+same change through chat. Each step works on its own.
 
 ## 1. Configure a provider with `zaun init`
 
-This proposed command runs locally and needs no model to guide it. On a
-fresh installation, it walks through [provider configuration](configuration.md)
-before starting a conversation.
+For the first version, [run `./build.sh`](configuration.md#build-and-run)
+first. Providers are local WebAssembly components and aren't published to
+GHCR yet. If the selected component is missing, show the expected path and
+build instructions. The build script also creates an example `zaun.toml`
+when none exists. Treat it as an existing config and review any edits.
+
+`init` guides the user through provider configuration locally, before chat.
 
 ```text
 $ zaun init
 Provider (Anthropic, OpenAI, Ollama)? Anthropic
 Model? Recommended
 Anthropic API key (hidden): ••••••••
-Connection verified. Saved zaun.toml.
-Start the daemon and chat with the builder? [Y/n] y
+Connection verified. Save provider anthropic in zaun.toml? [y/N] y
+Saved. Your key will last only for the daemon started here.
+Before restarting, set ANTHROPIC_API_KEY or the daemon won't start.
+Start the daemon? [Y/n] y
 ```
 
 - Offer a model that supports tool calls and let the user choose another.
@@ -25,19 +31,36 @@ Start the daemon and chat with the builder? [Y/n] y
   offer a retry and leave the existing configuration intact.
 - Use an existing environment variable when available. Otherwise collect
   any required key at a hidden terminal prompt. Save only the environment
-  reference in TOML. A key entered here can be passed to a daemon started
-  by this command. Explain how to supply it on the next start. A running
-  daemon needs a restart to pick up new environment variables.
-- On a fresh config, create a default agent with no tools and offer the
-  predefined builder. Show what will be saved. Declining chat leaves a
-  usable configuration.
-- On repeat runs, reuse a single configured provider. If several exist,
-  offer a choice starting with the default agent's provider. Allow adding
-  another provider without replacing existing entries or changing other
-  agents. If `builder` is already taken, offer another name and show the
-  corresponding chat command.
+  reference in TOML. Pass a key entered here only to the daemon that
+  `init` starts. At save time, name the required variable and explain that
+  the daemon will refuse to start without it. If the user declines startup,
+  discard the key. An existing daemon needs a restart to pick up new values.
+- On a fresh config, create a default agent with no tools. Show all proposed
+  edits before saving. On repeat runs, offer to reuse a single provider or
+  choose among several, starting with the default agent's provider. Allow
+  adding another without replacing existing entries or changing other agents.
 
-## 2. Chat with the builder
+## 2. Review an installation and an agent together
+
+Give the operation a CLI of its own so it can be used and tested without a
+model or a running daemon.
+
+```bash
+zaun agents add forecast --provider anthropic --install weather
+```
+
+Resolve `weather` from the catalog. Prepare the tool and the agent in memory,
+then run the [shared review](#shared-review-and-save) once. Calling
+`tools add` and `agents add` sequentially would save the tool before the user
+had agreed to create the agent. Keep `--tool` for selecting an existing tool
+and show its effective grants. Refuse name collisions without overwriting
+anything.
+
+## 3. Chat with the builder
+
+Once the builder ships, let `init` offer to configure it and start a chat.
+If the name `builder` is taken, offer another name and show the matching
+chat command. Users can also return to the builder directly.
 
 Ship the builder as a predefined agent with a system prompt and a small
 tool list. It uses the same provider, conversation loop, WebAssembly tool
@@ -52,8 +75,41 @@ The host enforces the grants on its tools.
 | `inspect_tool` | Explain requested or currently granted access |
 | `propose_changes` | Submit a structured proposal for the terminal to review |
 
-Here the user has
-finished `init` and has the daemon running.
+### How the tools see the setup
+
+Before each builder turn, the local client reads the selected config and
+catalog and writes a summary into a dedicated private directory outside the
+daemon's data directory. Replace the summary atomically. Refresh it after a
+save too. If refresh fails, tell the user and stop the turn so the builder
+doesn't rely on stale information. Label saved settings that may still need
+a reload.
+
+Include only provider names and models, agent names and tool assignments,
+catalog descriptions, and requested or configured grants. Omit raw TOML,
+header values, expanded environment variables, prompts and conversations.
+Treat descriptions as untrusted data. Give the read tools the ordinary
+read-only `dir` grant for that directory alone. They need no host API for
+reading configuration.
+
+### How a proposal reaches the terminal
+
+`propose_changes` is an ordinary WASM tool with no file or network grants.
+Its input names the proposed agent, provider and tool. It can validate the
+shape of that input, but cannot apply it or claim that it was saved.
+
+During a live builder chat the local client captures the structured input
+from the proposal tool's `tool_started` event. After the matching successful
+`tool_finished` and a completed turn, it offers the [same review](#shared-review-and-save)
+as the CLI. Accept only calls from the configured proposal tool in this live
+run. Ignore assistant prose, failed calls and replayed events. Validate the
+request against the current config and catalog. Never execute model-provided
+shell commands.
+
+A scheduled run can call the tool, but without a person reviewing the
+proposal in a live terminal nothing changes. Replaying the run later cannot
+trigger a review.
+
+### Example conversation
 
 ```text
 $ zaun chat --agent builder
@@ -86,52 +142,36 @@ The agent asks clarifying questions. Zaun prints the review from the actual
 configuration changes and collects approval in a separate terminal prompt.
 Typing “yes” in the conversation cannot approve a change.
 
-## How a request becomes a change
+## Shared review and save
 
-1. **Find a match.** Use the builder's read-only tools to
-   search the catalog and inspect configured provider names, agents, tools
-   and grants. Return only the fields each operation needs. Treat descriptions
-   and other tool-supplied text as untrusted data. Keep raw TOML, credentials,
-   environment values and unrelated conversations out of the model context.
-2. **Propose.** The builder calls `propose_changes` with an agent name,
-   provider name and tool selection. Use existing tools when the user chooses
-   them and show their effective grants. If a name is taken, ask before
-   choosing another. The first version never overwrites an existing entry.
-3. **Prepare.** Zaun resolves the catalog entry and uses the same checks as
+The local CLI owns these steps for both the direct command and builder chat.
+
+1. **Prepare.** Zaun resolves the catalog entry and uses the same checks as
    [tools add](tools.md). Check the catalog digest and build provenance before
    inspection. Derive permissions from the downloaded component's manifest.
    Show the verified build details or the applicable warning. A failed check
    stops the proposal. Reuse the validation in [agents add](configuration.md#adding-an-agent)
    to check the proposed agent against the combined configuration.
-4. **Review.** Show the target config, exact tool identity, agent settings,
+2. **Review.** Show the target config, exact tool identity, agent settings,
    and effective access. Preserve the CLI's individual grant decisions. If a
    grant is declined, show the resulting plan before final approval. Cancel,
    EOF or a rejected plan leaves the installed tools and config unchanged.
-5. **Apply.** Recheck that the config and selected artifacts still match the
+3. **Apply.** Recheck that the config and selected artifacts still match the
    review. If they changed, prepare a fresh review. Store the verified bytes
    and replace the config once, preserving unrelated settings and comments.
    A failed write must never leave a configured tool without its agent or an
    agent pointing at a missing file.
-6. **Activate.** Offer [config reload](configuration.md#reloading-the-config) separately. Reload
+4. **Activate.** Offer [config reload](configuration.md#reloading-the-config) separately. Reload
    can activate other pending edits too, so disclose them or leave reload to
    the user if their scope is unknown. If reload fails, explain that the file
    was saved and the daemon still uses its earlier config. Offer
    `zaun chat --agent forecast` only once the new agent is available.
 
-Calling the two existing CLI commands in sequence would save the tool before
-the user had reviewed the agent. Extract just enough preparation and validation
-from each to review and save the pair together.
-
-## Who can approve
-
-Only the person at an interactive terminal can approve a proposal. The
-host checks that the agent has the proposal tool and that the session is
-interactive. A scheduled run cannot use it, even if it runs the builder.
-No tool can answer the approval prompt. The builder has no shell or direct
-write access to the config and cannot change its own grants.
-
-Keep an audit record of what was proposed, approved or declined, what was
-saved and whether reload succeeded. Include the agent, tool digest, signer
+Only a person at the terminal can approve a proposal. The builder has
+no shell, config writer or approval operation. The client rejects attempts
+to alter the builder's own grants. The local client records the proposal,
+the user's decision, what was saved and whether reload succeeded.
+Include the agent, tool digest, signer
 and grant decisions. Exclude secret values and raw conversation text.
 
 ## Later work
@@ -139,21 +179,26 @@ and grant decisions. Exclude secret values and raw conversation text.
 Let people ask which agents can access a service, diagnose a denied
 request, change an existing agent or propose a schedule. Show every affected
 agent before changing a shared tool. Keep schedule approval separate.
-Binary installation, recipes and a full setup wizard can wait.
+Publishing provider components to GHCR, binary installation, recipes and a
+full setup wizard can wait.
 
 ## How to test the first version
 
 Use a scripted provider and local registry so tests need no live account.
 
-- Start without a config. Verify that a failed provider check saves nothing,
-  then retry and reach the builder. Check that the key stays out of TOML,
-  model-visible content, transcripts and audit records.
-- Run `init` again with one provider, then several. Preserve existing agents,
-  including a user-defined agent named `builder`.
-- Try to submit a proposal from a scheduled run and to change the builder's
-  own grants. Verify that the host refuses both.
-- Create `forecast`, reload, and verify it can call only the reviewed tool.
-- Decline the final prompt or interrupt the builder. Check that neither entry exists.
+- **PR 1.** Start with a missing component, a failed connection and a
+  cancelled save. Each leaves the config unchanged. Retry with a working
+  provider. Check that a prompted key stays out of TOML, transcripts and
+  logs. Restart without the variable and verify the expected failure, then
+  supply it and retry. Cover the example config and multiple providers.
+- **PR 2.** Run the direct command without a model. Decline the final prompt
+  or interrupt the command and check that neither entry exists. Accept,
+  reload and verify that `forecast` can call only the reviewed tool.
+- **PR 3.** Compare the builder's review with the direct command for the
+  same inputs. Preserve an existing agent named `builder`. Edit the config
+  between turns and check that the read-only summary refreshes and excludes
+  a test credential. Scheduled calls, failed calls and replayed events must
+  leave the config and installed tools untouched. Reject self-grant changes.
 - Change the config during review or serve bytes with the wrong digest.
   Check that the original approval cannot apply the changed plan.
 - Put an instruction to approve in a tool description. Verify the terminal

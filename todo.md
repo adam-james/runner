@@ -13,12 +13,13 @@ An agent can use only the tools in its list, and every tool is sandboxed.
 
 ## Next: conversational setup
 
-Build [conversational setup](docs/conversational-setup.md) in two steps.
+Build [conversational setup](docs/conversational-setup.md) in three PRs.
 
-1. `zaun init` configures and tests a provider before the first conversation.
-2. `zaun chat --agent builder` uses a predefined agent to propose changes.
-   Start with one request to install a catalog tool and create an agent.
-   The user reviews both changes together before Zaun saves either.
+1. `zaun init` configures and tests a locally built provider.
+2. `zaun agents add forecast --provider anthropic --install weather` lets
+   the user review and save a tool and an agent together without a model.
+3. `zaun chat --agent builder` uses ordinary sandboxed tools to propose
+   changes. The local client reuses the review and save logic from step 2.
 
 ## OCI migration complete
 
