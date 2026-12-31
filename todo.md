@@ -16,13 +16,12 @@ An agent can use only the tools in its list, and every tool is sandboxed.
 `zaun tools add` installs from a registry, and the release workflow publishes
 to GHCR (#116). In order, what's left:
 
-1. **Release `weather` 0.1.1 as a trial**, the workflow's first real run. Make
-   the package public, install it, check that its SHA-256 is the one CI built,
-   read it with `wkg oci pull`, and run an agent with it.
-2. **Release the rest:** `edit-file`, `files`, `hacker-news`, `job-boards`,
-   `rustdocs`, `search` and `write-file` 0.1.1, and `email` 0.1.0. Push tags one
-   at a time and make each package public. Then regenerate `tools/catalog.toml`
-   with their references.
+1. ~~Release `weather` 0.1.1 as a trial.~~ Done: it's public, installs with the
+   SHA-256 CI built, `wkg oci pull` reads it, and an agent has run it.
+2. **Release the rest**, one at a time and by hand, alongside the steps below:
+   `edit-file`, `files`, `hacker-news`, `job-boards`, `rustdocs`, `search` and
+   `write-file` 0.1.1, and `email` 0.1.0. See
+   [Releasing this repo's tools](docs/tools.md#releasing-this-repos-tools).
 3. **Check who built a tool.** A digest says a file didn't change, not who made
    it. The workflow already signs a build attestation; `tools add` should check
    it.

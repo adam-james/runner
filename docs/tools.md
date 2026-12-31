@@ -117,48 +117,65 @@ Use a [semantic version](https://semver.org) without a `v` as the tag, and never
 push another file to one you've published. On GitHub's registry, a new package
 is private until you make it public in its settings.
 
-To release one of this repo's tools, give it a
-`tools/<name>/manifest.toml`, set its version in `Cargo.toml`, and once that's
-on `main`, push a tag naming both:
-
-```bash
-git fetch origin
-git tag weather-v0.1.0 origin/main && git push origin weather-v0.1.0
-```
-
-Fetch first: `origin/main` is only as new as your last fetch, and a tag on an
-older commit can miss the manifest. Push tags one at a time, even when
-releasing several: GitHub starts no workflow for a push of more than three
-tags.
-
-```bash
-for t in files search; do
-  git tag "$t-v0.1.0" origin/main && git push origin "$t-v0.1.0"
-done
-```
-
-If a release fails before anything is published, fix it on `main`, then delete the
-tag (`git push origin --delete TAG`), tag again and push.
-
-Once it's published, add it to the catalog `zaun tools search` uses, or
-update its entry, and commit that. The entry comes from the released file:
-
-```bash
-zaun tools catalog weather ghcr.io/adam-james/zaun/weather:0.1.1 \
-  --catalog tools/catalog.toml
-```
-
-A workflow builds it with `tools/release.sh`, which you can run yourself first
-to check that it builds, pushes it to `ghcr.io/adam-james/zaun/<name>`, and
-creates a release with the install command and digest. It also attests which commit and workflow built the file;
-the release notes have the `gh attestation verify` command that checks it.
-`tools add` doesn't check it itself. A release is never replaced: to change a
-tool, release a new version.
-
 `sha256` works on any `[tools.<name>]` or `[providers.<name>]` table, not just
 installed ones, as hex with or without `sha256:` in front: if it's set, the
 daemon refuses the file when its digest doesn't match,
 before compiling it.
+
+### Releasing this repo's tools
+
+Release them one at a time. The tool needs a `tools/<name>/manifest.toml`, and
+its version in `Cargo.toml` must be one that hasn't been released. With both on
+`main`, set these for the commands below:
+
+```bash
+tool=files version=0.1.1
+```
+
+1. Check that it builds. This publishes nothing:
+
+   ```bash
+   git switch main && git pull
+   tools/release.sh "$tool-v$version"
+   ```
+
+2. Push a tag naming the tool and version:
+
+   ```bash
+   git tag "$tool-v$version" origin/main && git push origin "$tool-v$version"
+   ```
+
+   The [release workflow](https://github.com/adam-james/zaun/actions/workflows/release-tool.yml)
+   builds it again, pushes it to `ghcr.io/adam-james/zaun/<name>`, attests which
+   commit and workflow built it, and creates a GitHub release with the install
+   command and SHA-256. Wait for it to pass.
+
+3. The first time a tool is released, make its package public: open it from the
+   [packages page](https://github.com/adam-james?tab=packages), then **Package
+   settings**, **Danger Zone**, **Change visibility**. Until then nobody else
+   can install it. Later versions stay public.
+
+4. Install it with the command in the release notes, which includes the SHA-256
+   CI built, so any other file is refused. Answer no at the end if you only want
+   to check it.
+
+5. Update its entry in the catalog `zaun tools search` uses, on a branch, and
+   open a pull request. The entry comes from the published file:
+
+   ```bash
+   git switch -c "catalog-$tool"
+   zaun tools catalog "$tool" "ghcr.io/adam-james/zaun/$tool:$version" \
+     --catalog tools/catalog.toml
+   ```
+
+A published version is never replaced: to change a tool, release a new version.
+If the workflow fails before pushing to the registry, fix it on `main`, delete
+the tag (`git tag -d TAG && git push origin --delete TAG`), and tag again. If it
+fails after, re-run the failed job; it carries on if the same file is already
+there.
+
+The release notes also have the `gh attestation verify` command that checks who
+built the file. `tools add` doesn't check it itself.
 
 ## Python
 

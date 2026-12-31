@@ -1,8 +1,8 @@
 # This repo's released tools, for `zaun tools search`; built into zaun.
 # Written by `zaun tools catalog` from the released files (docs/tools.md,
-# "Publishing one"). Each `manifest` is a copy of the one inside the wasm, so
-# search can show what a tool asks for without downloading it. It grants
-# nothing: `zaun tools add` reads the one in the file itself. Those released
+# "Releasing this repo's tools"). Each `manifest` is a copy of the one inside
+# the wasm, so search can show what a tool asks for without downloading it. It
+# grants nothing: `zaun tools add` reads the one in the file itself. Those released
 # before zaun was renamed from runner ask for directories under ~/.runner.
 
 [edit-file]
@@ -62,15 +62,6 @@ timeout_secs = 30
 hosts = ["api.tavily.com"]
 value = "Bearer ${TAVILY_API_KEY}"
 
-[weather]
-description = "Get the current weather for a named location, and optionally an hourly forecast for the hours ahead, in the location's local time."
-sha256 = "sha256:47c8169434ad6e5e202c48965103a144f13a1596374a353f0aae55b0e6b2ae85"
-url = "https://github.com/adam-james/runner/releases/download/weather-v0.1.0/weather.wasm"
-
-[weather.manifest]
-allowed_hosts = ["api.open-meteo.com", "geocoding-api.open-meteo.com"]
-timeout_secs = 30
-
 [write-file]
 description = "Write a text file, replacing everything in it if it already exists. Missing parent directories are created. Paths start at /. To change part of an existing file, use edit_file instead."
 sha256 = "sha256:2325abdc2a38e1601586b7d70cc5ccec4608d8188ae334c16de162e09f0ded58"
@@ -79,3 +70,12 @@ url = "https://github.com/adam-james/runner/releases/download/write-file-v0.1.0/
 [write-file.manifest]
 dir = "${HOME}/.runner/files"
 dir_writable = true
+
+[weather]
+description = "Get the current weather for a named location, and optionally an hourly forecast for the hours ahead, in the location's local time."
+ref = "ghcr.io/adam-james/zaun/weather:0.1.1"
+sha256 = "sha256:b94656633114d11d915a7ffb21a5fa1fa0684282adef42ca48d8449182aef20e"
+
+[weather.manifest]
+allowed_hosts = ["api.open-meteo.com", "geocoding-api.open-meteo.com"]
+timeout_secs = 30
