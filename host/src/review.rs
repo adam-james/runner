@@ -108,8 +108,6 @@ pub struct Configured {
     /// The default agent's provider and the model it overrides that
     /// provider's with, if there is a default agent.
     pub default_agent: Option<(String, Option<String>)>,
-    /// Every env var the whole config refers to.
-    pub env_vars: Vec<String>,
 }
 
 /// Reads the providers in the config `text`, without its env vars or files.
@@ -139,19 +137,12 @@ pub fn configured(text: &str) -> Result<Configured> {
             })
         })
         .collect::<Result<_>>()?;
-    let mut all = Vec::new();
-    for (entry, component) in crate::config_entries(&config) {
-        all.extend(env_vars(component).map_err(|e| Error::msg(format!("{entry}: {e}")))?);
-    }
-    all.sort();
-    all.dedup();
     Ok(Configured {
         providers,
         default_agent: config
             .agents
             .get(crate::DEFAULT_AGENT)
             .map(|agent| (agent.provider.clone(), agent.model.clone())),
-        env_vars: all,
     })
 }
 
@@ -291,7 +282,6 @@ mod tests {
             found.default_agent,
             Some(("gateway".into(), Some("n".into())))
         );
-        assert_eq!(found.env_vars, ["A_KEY", "HOME"]);
         assert_eq!(configured("").unwrap(), Configured::default());
     }
 }

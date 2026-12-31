@@ -21,17 +21,16 @@ The script prints the server and chat commands when the build finishes. It
 builds everything without running tests or starting the server. Install the
 `wasm32-wasip2` target first (see [Setup](#setup)).
 
-Set the key for the provider you want, then [choose it](#choose-a-provider).
-Local Ollama needs no key:
+[Choose a provider](#choose-a-provider):
 
 ```bash
-export ANTHROPIC_API_KEY='your-api-key'
 cargo run --release -p zaun -- init
 ```
 
-Start the server from the same terminal:
+Set its key, which local Ollama doesn't need, and start the server:
 
 ```bash
+export ANTHROPIC_API_KEY='your-api-key'
 cargo run --release -p zaun -- serve --config zaun.toml
 ```
 
@@ -54,15 +53,13 @@ The daemon continues running.
 
 `zaun init` sets up Anthropic, OpenAI or Ollama. It asks for a provider and a
 model, shows what it will add to `zaun.toml`, and saves only if you say yes. It
-checks that the provider is built, its key is set and the config is valid, but
-doesn't contact the provider: a wrong key or model name shows up in your first
-chat.
+checks that the provider is built and the config is valid, but doesn't look for
+its key or contact it: a wrong key or model name shows up in your first chat.
 
 - It never asks for an API key. The config refers to one by name, such as
-  `${ANTHROPIC_API_KEY}`, and `init` stops with that name if it isn't set. The
-  daemon reads the variable when it starts, so set it there too.
-- Only variables the provider's own table refers to are needed. One that goes
-  through a [gateway](#sending-requests-through-a-gateway) that adds the key needs none.
+  `${ANTHROPIC_API_KEY}`, and `init` says which to set where the daemon starts.
+- To have a [gateway](#sending-requests-through-a-gateway) add the key instead,
+  edit the provider's table afterwards. Then there's no variable to set.
 - A new config gets a default agent with no tools. The untouched example that
   `./build.sh` makes counts as new and is replaced.
 - With providers already configured, it offers to use one of them or add

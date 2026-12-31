@@ -46,10 +46,7 @@ pub async fn init(init: Init) -> Result<()> {
     if !std::io::stdin().is_terminal() {
         bail!("not a terminal, so nobody to ask");
     }
-    init_asking(init, &mut ask, |name| {
-        std::env::var_os(name).is_some_and(|value| !value.is_empty())
-    })
-    .await
+    init_asking(init, &mut ask).await
 }
 
 fn ask(question: &str, default: &str) -> Result<Option<String>> {
@@ -70,12 +67,8 @@ fn ask(question: &str, default: &str) -> Result<Option<String>> {
     ))
 }
 
-/// `init`, asking with `ask`. `is_set` says whether an env var has a value.
-pub async fn init_asking(
-    init: Init,
-    ask: &mut Ask<'_>,
-    is_set: impl Fn(&str) -> bool,
-) -> Result<()> {
+/// `init`, asking with `ask`.
+pub async fn init_asking(init: Init, ask: &mut Ask<'_>) -> Result<()> {
     let path = init.config;
     let shown = printable(&path.display().to_string());
     let read = || match std::fs::read_to_string(&path) {
@@ -123,18 +116,6 @@ pub async fn init_asking(
             printable(&provider.path)
         );
     }
-    let missing: Vec<_> = provider.env_vars.iter().filter(|v| !is_set(v)).collect();
-    if !missing.is_empty() {
-        let names: Vec<_> = missing.iter().map(|name| name.as_str()).collect();
-        bail!(
-            "provider '{name}' needs {}, which {} set. Set {} in your shell and run `zaun init` \
-             again. No changes saved.",
-            names.join(" and "),
-            if names.len() == 1 { "isn't" } else { "aren't" },
-            if names.len() == 1 { "it" } else { "them" },
-        );
-    }
-
     // Such as for a name that can't be one, before asking more.
     if is_new {
         review(&new, &name, &shown).await?;
@@ -161,7 +142,7 @@ pub async fn init_asking(
     let same = |a: &str, b: &str| configured(a).ok() == configured(b).ok();
     if new == text || (example && same(&new, BASE)) {
         println!("{shown} already has it, so there's nothing to save.");
-        return next(&shown, &new, &name, &is_set);
+        return next(&shown, &new, &name);
     }
     let mut added = String::new();
     if is_new {
@@ -188,7 +169,7 @@ pub async fn init_asking(
     }
     replace(&path, &new)?;
     println!("Saved.");
-    next(&shown, &new, &name, &is_set)
+    next(&shown, &new, &name)
 }
 
 /// Checks the config `text`, its default agent and the provider `name`, as
@@ -287,7 +268,7 @@ fn stopped() -> Result<()> {
 }
 
 /// What to do once the config is as it should be.
-fn next(shown: &str, text: &str, name: &str, is_set: &impl Fn(&str) -> bool) -> Result<()> {
+fn next(shown: &str, text: &str, name: &str) -> Result<()> {
     let found = configured(text).map_err(|e| anyhow::anyhow!("{e}"))?;
     let chosen = provider(text, name)?;
     if let Some((of, _)) = &found.default_agent
@@ -304,23 +285,14 @@ fn next(shown: &str, text: &str, name: &str, is_set: &impl Fn(&str) -> bool) -> 
             }
         );
     }
-    let needed = chosen.env_vars;
-    if !needed.is_empty() {
+    if !chosen.env_vars.is_empty() {
+        println!("\nSet this where the daemon starts, with your own key:");
+        for name in &chosen.env_vars {
+            println!("  export {name}='...'");
+        }
         println!(
-            "The daemon reads {} when it starts, so set it there too.",
-            needed.join(" and ")
-        );
-    }
-    // The daemon needs every one that the config names, used or not.
-    let others: Vec<_> = found
-        .env_vars
-        .into_iter()
-        .filter(|name| !needed.contains(name) && !is_set(name))
-        .collect();
-    if !others.is_empty() {
-        println!(
-            "It won't start without {} either, which other parts of {shown} use.",
-            others.join(" and ")
+            "If a gateway adds the key instead, set base_url and remove headers in \
+             [providers.{name}]. See docs/configuration.md."
         );
     }
     println!(
@@ -380,7 +352,6 @@ mod tests {
     /// A config folder with built components, and what `init` was told.
     struct Setup {
         dir: tempfile::TempDir,
-        set: Vec<&'static str>,
     }
 
     struct Outcome {
@@ -390,7 +361,7 @@ mod tests {
     }
 
     impl Setup {
-        fn new(set: &[&'static str]) -> Self {
+        fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let built = dir.path().join("built/wasm32-wasip2/release");
             std::fs::create_dir_all(&built).unwrap();
@@ -398,10 +369,7 @@ mod tests {
                 // The smallest component.
                 std::fs::write(built.join(format!("{kind}.wasm")), b"\0asm\x0d\0\x01\0").unwrap();
             }
-            Self {
-                dir,
-                set: set.to_vec(),
-            }
+            Self { dir }
         }
 
         fn path(&self) -> PathBuf {
@@ -435,7 +403,6 @@ mod tests {
                         if answer.is_empty() { default } else { answer }.to_string()
                     }))
                 },
-                |name| self.set.contains(&name),
             )
             .await;
             Outcome {
@@ -451,7 +418,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_fresh_config_gets_the_provider_and_a_default_agent() {
-        let setup = Setup::new(&["ANTHROPIC_API_KEY"]);
+        let setup = Setup::new();
         let done = setup.run(&["", "", "y"]).await;
         done.result.unwrap();
         let text = done.config.unwrap();
@@ -464,22 +431,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_missing_key_is_named_and_never_asked_for() {
-        let done = Setup::new(&[]).run(&[OPENAI, "", "y"]).await;
-        let error = done.result.unwrap_err().to_string();
-        assert!(error.contains("OPENAI_API_KEY"), "{error}");
-        assert_eq!(done.asked, ["Which one?"]);
-        assert!(done.config.is_none());
-
-        // A local model needs none.
-        let done = Setup::new(&[]).run(&[OLLAMA, "qwen3:4b", "y"]).await;
+    async fn a_local_model_needs_no_key() {
+        let done = Setup::new().run(&[OLLAMA, "qwen3:4b", "y"]).await;
         done.result.unwrap();
-        assert!(done.config.unwrap().contains("model = \"qwen3:4b\""));
+        let text = done.config.unwrap();
+        assert!(text.contains("model = \"qwen3:4b\""), "{text}");
+        assert!(configured(&text).unwrap().providers[0].env_vars.is_empty());
     }
 
     #[tokio::test]
     async fn a_missing_component_says_how_to_build_it() {
-        let setup = Setup::new(&["ANTHROPIC_API_KEY"]);
+        let setup = Setup::new();
         std::fs::remove_dir_all(setup.target()).unwrap();
         let done = setup.run(&["", "", "y"]).await;
         let error = done.result.unwrap_err().to_string();
@@ -491,20 +453,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_missing_key_is_named_even_if_another_provider_is_broken() {
-        let setup = Setup::new(&[]);
-        let path = setup.target().join("wasm32-wasip2/release/anthropic.wasm");
-        let text = existing(&setup).replace(path.to_str().unwrap(), "/missing.wasm");
-        setup.write(&text);
-        let done = setup.run(&["3", "1", "new", "", "y"]).await;
-        let error = done.result.unwrap_err().to_string();
-        assert!(error.contains("ANTHROPIC_API_KEY"), "{error}");
-        assert_eq!(done.config, Some(text));
-    }
-
-    #[tokio::test]
     async fn a_corrupt_component_is_refused_even_if_the_default_agent_uses_another() {
-        let setup = Setup::new(&[]);
+        let setup = Setup::new();
         let text = existing(&setup);
         setup.write(&text);
         let built = setup.target().join("wasm32-wasip2/release/ollama.wasm");
@@ -518,7 +468,7 @@ mod tests {
     #[tokio::test]
     async fn anything_but_yes_saves_nothing() {
         for answers in [&["", "", "n"][..], &["", "", ""], &["", ""], &[""], &[]] {
-            let done = Setup::new(&["ANTHROPIC_API_KEY"]).run(answers).await;
+            let done = Setup::new().run(answers).await;
             done.result.unwrap();
             assert!(done.config.is_none(), "{answers:?}");
         }
@@ -526,7 +476,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_untouched_example_is_replaced_so_its_key_is_not_needed() {
-        let setup = Setup::new(&["OPENAI_API_KEY"]);
+        let setup = Setup::new();
         setup.write(BASE);
         let done = setup.run(&[OPENAI, "", "n"]).await;
         assert_eq!(done.config.as_deref(), Some(BASE));
@@ -534,7 +484,7 @@ mod tests {
         done.result.unwrap();
         let found = configured(&done.config.unwrap()).unwrap();
         assert_eq!(found.default_agent, Some(("openai".into(), None)));
-        assert_eq!(found.env_vars, ["OPENAI_API_KEY"]);
+        assert_eq!(found.providers.len(), 1);
     }
 
     /// Two providers and an agent for each, through a gateway that adds the
@@ -551,7 +501,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_configured_provider_is_left_alone() {
-        let setup = Setup::new(&[]);
+        let setup = Setup::new();
         let text = existing(&setup);
         setup.write(&text);
         for answer in ["1", "2"] {
@@ -564,7 +514,7 @@ mod tests {
 
     #[tokio::test]
     async fn adding_another_provider_keeps_what_was_there() {
-        let setup = Setup::new(&["ANTHROPIC_API_KEY"]);
+        let setup = Setup::new();
         let text = existing(&setup);
         setup.write(&text);
         // Both the usual name and the first one typed are taken.
@@ -586,7 +536,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_name_that_cannot_be_one_is_refused() {
-        let setup = Setup::new(&["ANTHROPIC_API_KEY"]);
+        let setup = Setup::new();
         let text = existing(&setup);
         setup.write(&text);
         let done = setup.run(&["3", "1", "not a name", "", "y"]).await;
@@ -596,7 +546,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_config_without_a_default_agent_gets_one() {
-        let setup = Setup::new(&[]);
+        let setup = Setup::new();
         let text = existing(&setup);
         let text = text.split("[agents.default]").next().unwrap();
         let text = text.replace("model = \"a\"\n", "");
@@ -612,7 +562,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_edit_while_asking_is_not_overwritten() {
-        let setup = Setup::new(&["ANTHROPIC_API_KEY"]);
+        let setup = Setup::new();
         let done = setup.run(&["", "", "edit:# theirs\n"]).await;
         assert!(done.result.unwrap_err().to_string().contains("changed"));
         assert_eq!(done.config.as_deref(), Some("# theirs\n"));

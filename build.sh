@@ -20,10 +20,10 @@ printf '\nBuild complete. Run these commands from the repository root:\n\n'
 printf '  cd %q\n' "$PWD"
 cat <<'INSTRUCTIONS'
 
-Terminal 1 — choose a provider (Anthropic, OpenAI or Ollama), then start the
-server. Set its API key first; Ollama needs none:
-  export ANTHROPIC_API_KEY='your-api-key'
+Terminal 1 — choose a provider (Anthropic, OpenAI or Ollama), then set
+its API key and start the server. Ollama needs no key:
   cargo run --locked --release -p zaun -- init
+  export ANTHROPIC_API_KEY='your-api-key'
   cargo run --locked --release -p zaun -- serve --config zaun.toml
 
 Terminal 2 — start chat from the same repository:

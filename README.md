@@ -77,18 +77,18 @@ rustup target add wasm32-wasip2
 ./build.sh                    # also creates zaun.toml
 ```
 
-Choose a provider. Its key stays in your shell; the
-config only names the variable:
+Choose a provider. `init` never asks for its key; the config only names the
+variable that holds it:
 
 ```bash
-export ANTHROPIC_API_KEY='your-api-key'
 ./target/release/zaun init
 ```
 
 Add the two tables above to `zaun.toml`, using your provider's name in the
-agent's, then start the daemon:
+agent's, then set the key and start the daemon:
 
 ```bash
+export ANTHROPIC_API_KEY='your-api-key'
 ./target/release/zaun serve
 ```
 
