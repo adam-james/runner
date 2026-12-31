@@ -1,4 +1,4 @@
-# Publishes a tool when its tag is pushed, e.g. weather-v0.1.0.
+# Publishes a tool to ghcr.io when its tag is pushed, e.g. weather-v0.1.0.
 name: Release tool
 
 on:
@@ -40,7 +40,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      contents: write
       packages: write # to push to ghcr.io
       id-token: write # to sign the attestation as this workflow
       attestations: write
@@ -109,30 +108,16 @@ jobs:
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
           create-storage-record: false
-      # The same, for the file on the release.
-      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-path: dist/*.wasm
-      # As the release notes tell people to, so they're known to work.
-      - name: Verify the attestations
+      # As the notes tell people to, so it's known to work.
+      - name: Verify the attestation
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
           IMAGE: ${{ steps.push.outputs.name }}@${{ steps.push.outputs.digest }}
         run: |
-          verify() {
-            gh attestation verify "$@" --repo "$GITHUB_REPOSITORY" \
-              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release-tool.yml" \
-              --source-ref "refs/tags/$TAG"
-          }
-          verify "oci://$IMAGE" --bundle-from-oci
-          verify dist/*.wasm
-      # Fails if the release exists: a published file never changes.
-      - name: Publish
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          gh release create "$TAG" dist/*.wasm --verify-tag \
-            --title "${TAG%-v*} ${TAG##*-v}" --notes-file dist/notes.md
+          gh attestation verify "oci://$IMAGE" --bundle-from-oci \
+            --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release-tool.yml" \
+            --source-ref "refs/tags/$TAG"
+      - name: Show how to install it
+        run: cat dist/notes.md >> "$GITHUB_STEP_SUMMARY"
