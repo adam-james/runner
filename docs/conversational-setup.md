@@ -1,6 +1,6 @@
 # Conversational setup
 
-Proposal for after the [OCI migration](../todo.md#next-finish-moving-tools-to-oci-registries).
+This proposal is [next on the roadmap](../todo.md#next-conversational-setup).
 `zaun setup` would let someone describe an agent, review what it could do,
 and start using it without editing TOML. The same command would help someone
 returning to an existing installation understand and change it.

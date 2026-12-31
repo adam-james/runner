@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds a tool for release from its tag, e.g. `tools/release.sh weather-v0.1.0`:
+# Builds a tool for release from its tag, e.g. `tools/release.sh weather-v0.1.1`:
 # dist/weather.wasm, with tools/weather/manifest.toml inside, and dist/notes.md,
 # how to install it.
 # Publishes nothing; .github/workflows/release-tool.yml does, when a tag is pushed.
@@ -10,7 +10,7 @@ fail() { echo "release.sh: $*" >&2; exit 1; }
 
 tag=${1:-}
 [[ $tag =~ ^([a-z][a-z0-9-]*)-v([0-9]+\.[0-9]+\.[0-9]+)$ ]] ||
-    fail "'$tag' isn't a tool's tag, like weather-v0.1.0"
+    fail "'$tag' isn't a tool's tag, like weather-v0.1.1"
 tool=${BASH_REMATCH[1]} version=${BASH_REMATCH[2]}
 
 manifest=tools/$tool/manifest.toml

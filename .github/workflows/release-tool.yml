@@ -1,4 +1,4 @@
-# Publishes a tool to ghcr.io when its tag is pushed, e.g. weather-v0.1.0.
+# Publishes a tool to ghcr.io when its tag is pushed, e.g. weather-v0.1.1.
 name: Release tool
 
 on:
