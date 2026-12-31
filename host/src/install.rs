@@ -217,6 +217,24 @@ pub fn listed(manifest: &toml::Table) -> Result<(Vec<String>, Vec<Grant>)> {
     Ok((config.allowed_hosts, grants))
 }
 
+/// The manifest inside a component; empty if there's none.
+pub fn requested(bytes: &[u8]) -> Result<toml::Table> {
+    let text = manifest(bytes)?;
+    Ok(parse(text.as_deref().unwrap_or_default())?.1)
+}
+
+/// The hosts and grants a config's `[tools.<name>]` table has, checked as
+/// the daemon would, short of the env vars and the file itself.
+pub fn configured(table: &toml::Table) -> Result<(Vec<String>, Vec<Grant>)> {
+    let config: ComponentConfig = table
+        .clone()
+        .try_into()
+        .map_err(|e: toml::de::Error| Error::msg(e.to_string()))?;
+    SandboxHooks::new(&config)?;
+    let grants = grants(&config)?;
+    Ok((config.allowed_hosts, grants))
+}
+
 /// `component` with the manifest `text` embedded, for publishing. Checks
 /// both as installing it would, short of where a `dir` is.
 pub fn pack(component: &[u8], text: &str) -> Result<Vec<u8>> {

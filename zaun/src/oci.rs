@@ -63,6 +63,24 @@ impl Reference {
         self.0.digest()
     }
 
+    pub fn tag(&self) -> Option<&str> {
+        self.0.tag()
+    }
+
+    /// Another version of it.
+    pub fn with_tag(&self, tag: &str) -> Self {
+        Self(oci_client::Reference::with_tag(
+            self.0.registry().into(),
+            self.0.repository().into(),
+            tag.into(),
+        ))
+    }
+
+    /// The same version, but only as this exact upload.
+    pub fn with_digest(&self, digest: &str) -> Result<Self> {
+        Self::parse(&format!("{self}@{digest}"))
+    }
+
     /// Plain HTTP, but only to this machine.
     fn is_local(&self) -> bool {
         let registry = self.0.registry();
@@ -109,6 +127,15 @@ impl Registry {
             client: oci_client::Client::new_with_transport(config, transport()?),
             reference: reference.clone(),
         })
+    }
+
+    /// Every tag it has there: its versions, and anything else.
+    pub async fn tags(&self) -> Result<Vec<String>> {
+        self.client
+            .list_tags(&self.reference.0, &RegistryAuth::Anonymous, None, None)
+            .await
+            .map(|found| found.tags)
+            .map_err(|e| explain(&self.reference, e))
     }
 
     pub async fn pull(&self) -> Result<Pulled> {

@@ -184,7 +184,12 @@ pub(crate) fn highlight(text: &str, color: bool) -> String {
 }
 
 /// What the tool is and asks for, one line each.
-fn summary(request: &Request, digest: &str, checked: &str, build: Option<&Build>) -> String {
+pub(crate) fn summary(
+    request: &Request,
+    digest: &str,
+    checked: &str,
+    build: Option<&Build>,
+) -> String {
     let digest = digest.strip_prefix("sha256:").unwrap_or(digest);
     let mut out = format!(
         "  Purpose: {}\n{}  SHA-256: {digest} ({checked})\n",
@@ -272,7 +277,7 @@ pub fn pack(component: &Path, manifest: &Path, out: &Path) -> Result<()> {
 }
 
 /// Every env var the config's headers use, and which tables use it.
-fn env_users(config: &str) -> Result<BTreeMap<String, Vec<String>>> {
+pub(crate) fn env_users(config: &str) -> Result<BTreeMap<String, Vec<String>>> {
     let config: toml::Table = toml::from_str(config).context("parsing config")?;
     let mut users: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for kind in ["providers", "tools"] {
@@ -299,7 +304,7 @@ fn env_users(config: &str) -> Result<BTreeMap<String, Vec<String>>> {
     Ok(users)
 }
 
-fn env_of(grant: &Grant) -> Vec<String> {
+pub(crate) fn env_of(grant: &Grant) -> Vec<String> {
     match grant {
         Grant::Header { env_vars, .. } => env_vars.clone(),
         Grant::Dir { dir, .. } => host::install::env_vars(dir).unwrap_or_default(),
@@ -333,52 +338,17 @@ fn approve(
     }
     let mut approved = Vec::new();
     for grant in grants {
-        let (request, question, flagged, hint) = match grant {
-            Grant::Header {
-                name,
-                value,
-                hosts,
-                env_vars,
-            } => {
-                let mut request = format!("Secret: {name}: {value}  ->  {}", hosts.join(", "));
-                for env in env_vars {
-                    if let Some(users) = users.get(env) {
-                        request +=
-                            &format!("\n  Warning: {env} is already used by {}", users.join(", "));
-                    }
-                }
-                (
-                    request,
-                    format!("Send {} to {}?", env_vars.join(" and "), hosts.join(", ")),
-                    env_vars.iter().all(|env| add.allow_env.contains(env)),
-                    env_vars
-                        .iter()
-                        .map(|env| format!("--allow-env {env}"))
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                )
-            }
-            Grant::Dir {
-                dir,
-                resolved,
-                writable,
-            } => {
-                let place = match resolved {
-                    Some(resolved) if resolved != dir => format!("{dir} ({resolved})"),
-                    _ => dir.clone(),
-                };
-                let access = if *writable {
-                    "read, change, add and delete"
-                } else {
-                    "read"
-                };
-                (
-                    format!("Files: {access} everything under {place}"),
-                    format!("Let it {access} those files?"),
-                    add.allow_dir.contains(dir),
-                    format!("--allow-dir '{dir}'"),
-                )
-            }
+        let (request, question) = describe(grant, users);
+        let (flagged, hint) = match grant {
+            Grant::Header { env_vars, .. } => (
+                env_vars.iter().all(|env| add.allow_env.contains(env)),
+                env_vars
+                    .iter()
+                    .map(|env| format!("--allow-env {env}"))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            ),
+            Grant::Dir { dir, .. } => (add.allow_dir.contains(dir), format!("--allow-dir '{dir}'")),
         };
         println!("\n{}", highlight(&printable(&request), color()));
         if flagged {
@@ -394,6 +364,48 @@ fn approve(
         approved.push(grant.clone());
     }
     Ok(approved)
+}
+
+/// What a grant would give a tool, and the question to ask about it. `users`
+/// is what else in the config uses each env var.
+pub(crate) fn describe(grant: &Grant, users: &BTreeMap<String, Vec<String>>) -> (String, String) {
+    match grant {
+        Grant::Header {
+            name,
+            value,
+            hosts,
+            env_vars,
+        } => {
+            let mut request = format!("Secret: {name}: {value}  ->  {}", hosts.join(", "));
+            for env in env_vars {
+                if let Some(users) = users.get(env) {
+                    request +=
+                        &format!("\n  Warning: {env} is already used by {}", users.join(", "));
+                }
+            }
+            let question = format!("Send {} to {}?", env_vars.join(" and "), hosts.join(", "));
+            (request, question)
+        }
+        Grant::Dir {
+            dir,
+            resolved,
+            writable,
+        } => {
+            let place = match resolved {
+                Some(resolved) if resolved != dir => format!("{dir} ({resolved})"),
+                _ => dir.clone(),
+            };
+            let access = if *writable {
+                "read, change, add and delete"
+            } else {
+                "read"
+            };
+            (
+                format!("Files: {access} everything under {place}"),
+                format!("Let it {access} those files?"),
+            )
+        }
+    }
 }
 
 pub(crate) fn ask(question: &str) -> Result<bool> {
@@ -539,14 +551,14 @@ pub(crate) async fn fetch(client: &reqwest::Client, url: &Url, max: u64) -> Resu
 }
 
 /// Where a component is kept: `<store>/sha256-<hex>.wasm`.
-fn stored_path(store: &Path, digest: &str) -> Result<PathBuf> {
+pub(crate) fn stored_path(store: &Path, digest: &str) -> Result<PathBuf> {
     let store =
         std::path::absolute(store).with_context(|| format!("resolving {}", store.display()))?;
     Ok(store.join(format!("{}.wasm", digest.replace(':', "-"))))
 }
 
 /// Saves `bytes` at `path`, unless they're already there.
-fn store(path: &Path, digest: &str, bytes: &[u8]) -> Result<()> {
+pub(crate) fn store(path: &Path, digest: &str, bytes: &[u8]) -> Result<()> {
     if std::fs::read(path).is_ok_and(|existing| host::install::digest(&existing) == digest) {
         return Ok(());
     }

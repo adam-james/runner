@@ -2166,6 +2166,156 @@ async fn a_packed_tool_installs_with_only_what_was_allowed() {
     );
 }
 
+/// A registry with one tool, `t`, in these versions; returns `<registry>/t`.
+async fn serve_registry(versions: Vec<(&'static str, Vec<u8>)>) -> String {
+    use axum::http::{StatusCode, Uri, header};
+    use axum::response::IntoResponse;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let versions = Arc::new(versions);
+    let app = axum::Router::new().fallback(move |uri: Uri| {
+        let versions = versions.clone();
+        async move {
+            let path = uri.path();
+            if path == "/v2/" {
+                return StatusCode::OK.into_response();
+            }
+            if path == "/v2/t/tags/list" {
+                let tags: Vec<_> = versions.iter().map(|(tag, _)| tag).collect();
+                return axum::Json(serde_json::json!({ "name": "t", "tags": tags }))
+                    .into_response();
+            }
+            for (tag, bytes) in versions.iter() {
+                let digest = host::install::digest(bytes);
+                if path == format!("/v2/t/blobs/{digest}") {
+                    return bytes.clone().into_response();
+                }
+                if path == format!("/v2/t/manifests/{tag}") {
+                    let kind = "application/vnd.oci.image.manifest.v1+json";
+                    let manifest = serde_json::json!({
+                        "schemaVersion": 2,
+                        "mediaType": kind,
+                        "config": {
+                            "mediaType": "application/vnd.wasm.config.v0+json",
+                            "digest": host::install::digest(b"{}"),
+                            "size": 2,
+                        },
+                        "layers": [{
+                            "mediaType": "application/wasm",
+                            "digest": digest,
+                            "size": bytes.len(),
+                        }],
+                    });
+                    return ([(header::CONTENT_TYPE, kind)], manifest.to_string()).into_response();
+                }
+            }
+            StatusCode::NOT_FOUND.into_response()
+        }
+    });
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("{address}/t")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires WASM fixture build"]
+async fn a_tool_updates_without_getting_more_than_it_had() {
+    let fixture = Fixture::new();
+    let dir = fixture.dir.path();
+    let original = std::fs::read_to_string(&fixture.config).unwrap();
+    let parsed: toml::Table = toml::from_str(&original).unwrap();
+    let component = std::fs::read(parsed["tools"]["fixture"]["path"].as_str().unwrap()).unwrap();
+    let version = |manifest: &str| host::install::pack(&component, manifest).unwrap();
+    let secret = "[headers.authorization]\nvalue = \"Bearer ${UPDATE_KEY}\"\nhosts = [\"api.example.com\"]\n";
+    let first = version(&format!("allowed_hosts = [\"api.example.com\"]\n{secret}"));
+    let second = version(&format!(
+        "allowed_hosts = [\"api.example.com\"]\ntimeout_secs = 60\n{secret}"
+    ));
+    let third = version("allowed_hosts = [\"api.example.com\", \"more.example.com\"]\n");
+    let old = serve_registry(vec![("1.0.0", first.clone())]).await;
+    let new = serve_registry(vec![
+        ("1.0.0", first.clone()),
+        ("1.1.0", second.clone()),
+        ("2.0.0-rc.1", third.clone()),
+    ])
+    .await;
+    let wants_more = serve_registry(vec![("1.1.0", second.clone()), ("2.0.0", third)]).await;
+
+    let config = fixture.config.to_str().unwrap();
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_zaun"))
+            .env("HOME", dir.join("home"))
+            .env_remove("ZAUN_DATA_DIR")
+            .arg("tools")
+            .args(args)
+            .args(["--config", config])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned()
+            + &String::from_utf8_lossy(&output.stderr);
+        (output.status.success(), text)
+    };
+    let digest = host::install::digest(&first);
+    let from = format!("{old}:1.0.0");
+    let (ok, text) = run(&["add", "t", &from, "--yes", "--sha256", &digest]);
+    assert!(ok, "{text}");
+    let (ok, text) = run(&["update"]);
+    assert!(!ok && text.contains("not a terminal"), "{text}");
+    let (ok, text) = run(&["update", "--check"]);
+    assert!(ok && text.contains("t 1.0.0 is the newest"), "{text}");
+
+    let read = || std::fs::read_to_string(&fixture.config).unwrap();
+    let move_to = |from: &str, to: &str| {
+        std::fs::write(&fixture.config, read().replace(from, to)).unwrap();
+    };
+    move_to(&old, &new);
+    let before = read();
+    let (ok, text) = run(&["update", "--check"]);
+    assert!(ok && text.contains("t 1.0.0 -> 1.1.0"), "{text}");
+    // Nobody signed the first one, so nobody can be compared with.
+    let (ok, text) = run(&["update", "--yes"]);
+    assert!(!ok && text.contains("nobody would check"), "{text}");
+    for names in [&["fixture"][..], &["missing"], &["t", "missing"]] {
+        let (ok, text) = run(&[&["update", "--yes"], names].concat());
+        assert!(!ok, "{text}");
+    }
+    assert_eq!(read(), before);
+
+    let (ok, text) = run(&["update", "t", "--yes", "--unsigned"]);
+    assert!(ok, "{text}");
+    assert!(
+        text.contains("Still left out: header authorization"),
+        "{text}"
+    );
+    assert!(
+        text.contains("timeout_secs = 60; yours stays unset"),
+        "{text}"
+    );
+    let table = || toml::from_str::<toml::Table>(&read()).unwrap()["tools"]["t"].clone();
+    let updated = table();
+    assert_eq!(updated["source"].as_str(), Some(&*format!("{new}:1.1.0")));
+    assert_eq!(
+        updated["sha256"].as_str(),
+        Some(&*host::install::digest(&second))
+    );
+    assert!(updated.get("headers").is_none() && updated.get("timeout_secs").is_none());
+    host::Runtime::new(config).await.unwrap();
+
+    move_to(&new, &wants_more);
+    let before = read();
+    let (ok, text) = run(&["update", "t", "--yes", "--unsigned"]);
+    assert!(
+        !ok && text.contains("Wants more: network more.example.com"),
+        "{text}"
+    );
+    assert_eq!(read(), before);
+
+    // What was turned down is only known from the file that asked for it.
+    std::fs::write(updated["path"].as_str().unwrap(), b"changed").unwrap();
+    let (ok, text) = run(&["update", "t", "--yes", "--unsigned"]);
+    assert!(!ok && text.contains("missing or changed"), "{text}");
+}
+
 #[tokio::test]
 #[ignore = "requires WASM fixture build"]
 async fn a_catalog_written_from_a_tool_finds_it_until_it_is_installed() {
