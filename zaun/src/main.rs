@@ -189,8 +189,8 @@ enum Tools {
         #[arg(long, value_name = "WORKFLOW")]
         signer: Option<String>,
         /// Accept a version with nothing to say who built it, even if
-        /// earlier ones had. Needs one NAME.
-        #[arg(long, conflicts_with = "signer")]
+        /// earlier ones had. Needs one NAME, and asks.
+        #[arg(long, conflicts_with_all = ["signer", "yes"])]
         unsigned: bool,
         #[arg(long, default_value = "zaun.toml")]
         config: PathBuf,

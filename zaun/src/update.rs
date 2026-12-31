@@ -4,7 +4,8 @@
 //! Each version says what it asks for in its manifest. Comparing the new one
 //! with the installed one's and the config tells what's already allowed, what
 //! was turned down (asked for before, but not in the config), and what's new.
-//! Only the last is asked about.
+//! Only the last is asked about. A request that differs from the one that was
+//! turned down, such as for another secret, is new.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::IsTerminal;
@@ -16,7 +17,7 @@ use semver::Version;
 use toml_edit::TableLike;
 
 use crate::attest;
-use crate::install::{self, ask, color, highlight};
+use crate::install::{self, color, highlight};
 use crate::oci::{Reference, Registry};
 
 pub struct Update {
@@ -27,7 +28,8 @@ pub struct Update {
     pub yes: bool,
     /// The workflow to accept instead of the saved one.
     pub signer: Option<String>,
-    /// Accept a version without an attestation.
+    /// Accept a version without an attestation. Not with `yes`: somebody has
+    /// to agree to it.
     pub unsigned: bool,
     pub config: PathBuf,
     pub store: PathBuf,
@@ -35,13 +37,21 @@ pub struct Update {
     pub data_dir: PathBuf,
 }
 
-/// Updates each tool on its own, so one that can't be doesn't stop the rest.
 pub async fn update(update: Update) -> Result<()> {
-    if (update.signer.is_some() || update.unsigned) && update.names.len() != 1 {
-        bail!("--signer and --unsigned are for one tool; name it");
-    }
     if !update.check && !update.yes && !std::io::stdin().is_terminal() {
         bail!("not a terminal, so nobody to ask; pass --check or --yes");
+    }
+    update_asking(update, install::ask).await
+}
+
+/// `update`, with `ask` to answer its questions. Updates each tool on its
+/// own, so one that can't be doesn't stop the rest.
+pub async fn update_asking(
+    update: Update,
+    mut ask: impl FnMut(&str) -> Result<bool>,
+) -> Result<()> {
+    if (update.signer.is_some() || update.unsigned) && update.names.len() != 1 {
+        bail!("--signer and --unsigned are for one tool; name it");
     }
     let config = parse_config(&read(&update.config)?)?;
     let names = if update.names.is_empty() {
@@ -62,7 +72,7 @@ pub async fn update(update: Update) -> Result<()> {
     let mut updated = Vec::new();
     let mut failed = 0;
     for name in &names {
-        match one(&update, name).await {
+        match one(&update, name, &mut ask).await {
             Ok(true) => updated.push(name.as_str()),
             Ok(false) => {}
             Err(error) => {
@@ -92,7 +102,11 @@ pub async fn update(update: Update) -> Result<()> {
 }
 
 /// Updates one tool, if there's a newer version and it's wanted.
-async fn one(update: &Update, name: &str) -> Result<bool> {
+async fn one(
+    update: &Update,
+    name: &str,
+    ask: &mut impl FnMut(&str) -> Result<bool>,
+) -> Result<bool> {
     let text = read(&update.config)?;
     let config = parse_config(&text)?;
     let table = tool(&config, name)?.clone();
@@ -173,6 +187,18 @@ async fn one(update: &Update, name: &str) -> Result<bool> {
         &Access::new(request.allowed_hosts.clone(), request.grants.clone()),
     );
     plan.notes.extend(limits(&before, &table, &after));
+    if let Some(saved) = field("signer") {
+        match &build {
+            Some(build) if build.signer == saved => {}
+            Some(build) => plan.notes.push(format!(
+                "Its signer changes from {saved} to {}",
+                build.signer
+            )),
+            None => plan.notes.push(format!(
+                "Its signer {saved} is removed, so later versions won't be compared with it"
+            )),
+        }
+    }
     println!("{}", printable(&plan.to_string()));
     if update.yes && !plan.asks.is_empty() {
         bail!("it wants more access; run it without --yes to decide");
@@ -295,6 +321,9 @@ fn accept(
     builds: Vec<attest::Build>,
 ) -> Result<Option<attest::Build>> {
     if update.unsigned && builds.is_empty() {
+        if update.yes {
+            bail!("nothing says who built this version; run it without --yes to accept that");
+        }
         return Ok(None);
     }
     let given = update.signer.as_deref();
@@ -391,6 +420,13 @@ fn parts(header: &Grant) -> (&str, &[String]) {
     }
 }
 
+/// Whether `wanted` gives nothing that `have` doesn't: the same value, to no
+/// other hosts.
+fn covers(have: &Grant, wanted: &Grant) -> bool {
+    let ((value, hosts), (wanted, to)) = (parts(have), parts(wanted));
+    value == wanted && to.iter().all(|host| has(hosts, host))
+}
+
 /// Something new a version wants.
 #[derive(Clone, Debug, PartialEq)]
 enum Ask {
@@ -434,17 +470,14 @@ impl Plan {
         for (key, header) in &after.headers {
             let (value, hosts) = parts(header);
             match now.headers.get(key) {
-                None if before.headers.contains_key(key) => {
+                None if before.headers.get(key).is_some_and(|b| covers(b, header)) => {
                     plan.notes.push(format!("Still left out: header {key}"));
                 }
                 None => plan.asks.push(Ask::Grant(header.clone())),
                 // Theirs, or the user's own version of what it asked before.
                 Some(have) if parts(have) == (value, hosts) => {}
                 Some(_) if before.headers.get(key).map(parts) == Some((value, hosts)) => {}
-                Some(have)
-                    if parts(have).0 == value
-                        && hosts.iter().all(|host| has(parts(have).1, host)) =>
-                {
+                Some(have) if covers(have, header) => {
                     plan.less.headers.insert(key.clone(), Some(header.clone()));
                 }
                 Some(_) => plan.asks.push(Ask::Grant(header.clone())),
@@ -473,7 +506,9 @@ impl Plan {
             }
             (_, None) => return,
             (None, Some(after)) => {
-                if before.is_some() {
+                if before.is_some_and(|before| {
+                    before.dir == after.dir && (before.writable || !after.writable)
+                }) {
                     self.notes
                         .push(format!("Still left out: files in {}", after.dir));
                 } else {
@@ -486,25 +521,28 @@ impl Plan {
         // A directory the user picked stays, wherever it asks for.
         let own = before.is_none_or(|before| before.dir != now.dir);
         let place = if own { now } else { after };
+        let moves = place.dir != now.dir;
         let could_write = before.is_some_and(|before| before.writable);
-        let writable = match (now.writable, after.writable) {
-            (false, true) if could_write => {
-                self.notes
-                    .push(format!("Still left out: changing files in {}", place.dir));
-                false
-            }
-            (true, false) if could_write => false,
-            (false, true) => true,
-            (writable, _) => writable,
-        };
-        let wanted = Dir {
+        let at = |writable: bool| Dir {
             writable,
             ..place.clone()
         };
-        if wanted.dir != now.dir || (wanted.writable && !now.writable) {
-            self.asks.push(Ask::Grant(wanted.grant()));
-        } else if wanted.writable != now.writable {
-            self.less.dir = Some(Some(wanted));
+        if moves {
+            // Apart, so that changing files can be turned down again.
+            self.asks
+                .push(Ask::Grant(at(now.writable && after.writable).grant()));
+            if after.writable && !now.writable {
+                self.asks.push(Ask::Grant(at(true).grant()));
+            }
+        } else if after.writable && !now.writable {
+            if could_write {
+                self.notes
+                    .push(format!("Still left out: changing files in {}", place.dir));
+            } else {
+                self.asks.push(Ask::Grant(at(true).grant()));
+            }
+        } else if now.writable && !after.writable && could_write {
+            self.less.dir = Some(Some(at(false)));
         }
     }
 
@@ -512,6 +550,8 @@ impl Plan {
     /// to stays as it is in the config.
     fn approve(&self, now: &Access, mut ask: impl FnMut(&Ask) -> Result<bool>) -> Result<Change> {
         let mut change = self.less.clone();
+        // Someone who won't let it read a directory won't let it change it.
+        let mut refused_dir = None;
         for question in &self.asks {
             if let Ask::Grant(header @ Grant::Header { name, .. }) = question {
                 let allowed = |host: &String| has(&now.hosts, host) || has(&change.add_hosts, host);
@@ -525,7 +565,15 @@ impl Plan {
                     continue;
                 }
             }
+            if let Ask::Grant(Grant::Dir { dir, .. }) = question
+                && refused_dir.as_ref() == Some(dir)
+            {
+                continue;
+            }
             if !ask(question)? {
+                if let Ask::Grant(Grant::Dir { dir, .. }) = question {
+                    refused_dir = Some(dir.clone());
+                }
                 println!("Left as it was.");
                 continue;
             }
@@ -815,6 +863,61 @@ mod tests {
     }
 
     #[test]
+    fn a_request_that_differs_from_the_one_turned_down_is_asked_about() {
+        let old = header("authorization", "Bearer ${OLD}", &["a"]);
+        let before = access(&["a", "b"], &[old.clone(), dir("/old", false)]);
+        let now = access(&["a", "b"], &[]);
+        let same = Plan::new(&before, &now, &before);
+        assert!(same.asks.is_empty() && same.notes.len() == 2, "{same}");
+
+        for wanted in [
+            header("authorization", "Bearer ${NEW}", &["a"]),
+            header("authorization", "Bearer ${OLD}", &["a", "b"]),
+            dir("/new", false),
+            dir("/old", true),
+        ] {
+            let after = access(&["a", "b"], std::slice::from_ref(&wanted));
+            let plan = Plan::new(&before, &now, &after);
+            assert_eq!(plan.asks, [Ask::Grant(wanted)]);
+            let change = all(&plan, &now, false);
+            assert!(change.headers.is_empty() && change.dir.is_none());
+        }
+
+        // Asking for less than what was turned down isn't new.
+        let before = access(
+            &["a", "b"],
+            &[header("x", "${K}", &["a", "b"]), dir("/d", true)],
+        );
+        let after = access(&["a"], &[header("x", "${K}", &["a"]), dir("/d", false)]);
+        let plan = Plan::new(&before, &access(&["a", "b"], &[]), &after);
+        assert!(plan.asks.is_empty(), "{plan}");
+    }
+
+    #[test]
+    fn changing_files_somewhere_else_is_asked_about_on_its_own() {
+        // Changing them in the old place was turned down.
+        let before = access(&[], &[dir("/old", true)]);
+        let now = access(&[], &[dir("/old", false)]);
+        let plan = Plan::new(&before, &now, &access(&[], &[dir("/new", true)]));
+        let (read, change) = (dir("/new", false), dir("/new", true));
+        assert_eq!(
+            plan.asks,
+            [Ask::Grant(read.clone()), Ask::Grant(change.clone())]
+        );
+        let given = |answers: &[bool]| {
+            let mut answers = answers.iter();
+            let change = plan
+                .approve(&now, |_| Ok(*answers.next().unwrap()))
+                .unwrap();
+            assert!(answers.next().is_none());
+            change.dir.map(|dir| dir.unwrap().grant())
+        };
+        assert_eq!(given(&[true, true]), Some(change));
+        assert_eq!(given(&[true, false]), Some(read));
+        assert_eq!(given(&[false]), None);
+    }
+
+    #[test]
     fn a_header_that_changes_is_asked_about_unless_it_shrinks() {
         let old = header("Authorization", "Bearer ${KEY}", &["a", "b"]);
         let now = access(&["a", "b"], std::slice::from_ref(&old));
@@ -999,6 +1102,12 @@ tools = ["t"]
         let unsigned = options(false, None, true);
         assert_eq!(accept(&unsigned, Some(OLD), vec![]).unwrap(), None);
         assert!(accept(&unsigned, Some(OLD), vec![build(NEW)]).is_err());
+
+        // And somebody has to agree to it, saved signer or not.
+        let unattended = options(true, None, true);
+        for saved in [Some(OLD), None] {
+            assert!(accept(&unattended, saved, vec![]).is_err(), "{saved:?}");
+        }
 
         // Without a saved one, somebody has to look.
         assert!(accept(&plain, None, vec![build(NEW)]).unwrap().is_some());

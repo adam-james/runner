@@ -2230,6 +2230,10 @@ async fn a_tool_updates_without_getting_more_than_it_had() {
     let second = version(&format!(
         "allowed_hosts = [\"api.example.com\"]\ntimeout_secs = 60\n{secret}"
     ));
+    let other_secret = version(&format!(
+        "allowed_hosts = [\"api.example.com\"]\n{}",
+        secret.replace("UPDATE_KEY", "OTHER_KEY")
+    ));
     let third = version("allowed_hosts = [\"api.example.com\", \"more.example.com\"]\n");
     let old = serve_registry(vec![("1.0.0", first.clone())]).await;
     let new = serve_registry(vec![
@@ -2239,6 +2243,8 @@ async fn a_tool_updates_without_getting_more_than_it_had() {
     ])
     .await;
     let wants_more = serve_registry(vec![("1.1.0", second.clone()), ("2.0.0", third)]).await;
+    let wants_other =
+        serve_registry(vec![("1.1.0", second.clone()), ("1.2.0", other_secret)]).await;
 
     let config = fixture.config.to_str().unwrap();
     let run = |args: &[&str]| {
@@ -2281,16 +2287,40 @@ async fn a_tool_updates_without_getting_more_than_it_had() {
     }
     assert_eq!(read(), before);
 
+    // Accepting that takes a person, whatever is saved.
     let (ok, text) = run(&["update", "t", "--yes", "--unsigned"]);
-    assert!(ok, "{text}");
-    assert!(
-        text.contains("Still left out: header authorization"),
-        "{text}"
+    assert!(!ok && text.contains("cannot be used with"), "{text}");
+
+    // Answers the questions in turn, returning them.
+    let update = async |answers: &[bool]| {
+        let mut asked = Vec::new();
+        let update = zaun::update::Update {
+            names: vec!["t".into()],
+            check: false,
+            yes: false,
+            signer: None,
+            unsigned: true,
+            config: fixture.config.clone(),
+            store: dir.join("components"),
+            data_dir: dir.join("data"),
+        };
+        let result = zaun::update::update_asking(update, |question| {
+            asked.push(question.trim().to_string());
+            Ok(answers[asked.len() - 1])
+        })
+        .await;
+        (result.is_ok(), asked)
+    };
+    // What was turned down before isn't asked about again.
+    assert_eq!(
+        update(&[false]).await,
+        (true, vec!["Update tool 't'?".into()])
     );
-    assert!(
-        text.contains("timeout_secs = 60; yours stays unset"),
-        "{text}"
-    );
+    assert_eq!(read(), before);
+    let signer = "github.com/o/r/.github/workflows/w.yml";
+    let source = format!("source = \"{new}:1.0.0\"\n");
+    move_to(&source, &format!("{source}signer = \"{signer}\"\n"));
+    assert!(update(&[true]).await.0);
     let table = || toml::from_str::<toml::Table>(&read()).unwrap()["tools"]["t"].clone();
     let updated = table();
     assert_eq!(updated["source"].as_str(), Some(&*format!("{new}:1.1.0")));
@@ -2298,21 +2328,37 @@ async fn a_tool_updates_without_getting_more_than_it_had() {
         updated["sha256"].as_str(),
         Some(&*host::install::digest(&second))
     );
-    assert!(updated.get("headers").is_none() && updated.get("timeout_secs").is_none());
+    for gone in ["headers", "timeout_secs", "signer"] {
+        assert!(updated.get(gone).is_none(), "{gone}");
+    }
     host::Runtime::new(config).await.unwrap();
 
-    move_to(&new, &wants_more);
+    // Another secret than the one turned down is a new question.
+    move_to(&new, &wants_other);
     let before = read();
-    let (ok, text) = run(&["update", "t", "--yes", "--unsigned"]);
-    assert!(
-        !ok && text.contains("Wants more: network more.example.com"),
-        "{text}"
-    );
+    let send = "Send OTHER_KEY to api.example.com?".to_string();
+    let go = "Update tool 't'?".to_string();
+    let asked = vec![send, go.clone()];
+    assert_eq!(update(&[true, false]).await, (true, asked.clone()));
     assert_eq!(read(), before);
+    assert_eq!(update(&[true, true]).await, (true, asked));
+    assert_eq!(
+        table()["headers"]["authorization"]["value"].as_str(),
+        Some("Bearer ${OTHER_KEY}")
+    );
 
+    std::fs::write(&fixture.config, &before).unwrap();
+    move_to(&wants_other, &wants_more);
+    let asked = vec!["Let it connect to more.example.com?".to_string(), go];
+    assert_eq!(update(&[false, true]).await, (true, asked));
+    let hosts = table()["allowed_hosts"].as_array().unwrap().len();
+    assert_eq!(hosts, 1);
+
+    std::fs::write(&fixture.config, &before).unwrap();
     // What was turned down is only known from the file that asked for it.
+    move_to(&wants_other, &wants_more);
     std::fs::write(updated["path"].as_str().unwrap(), b"changed").unwrap();
-    let (ok, text) = run(&["update", "t", "--yes", "--unsigned"]);
+    let (ok, text) = run(&["update", "t", "--yes"]);
     assert!(!ok && text.contains("missing or changed"), "{text}");
 }
 
