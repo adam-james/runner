@@ -105,7 +105,7 @@ zaun tools add forecast ghcr.io/example/forecast:1.0.0 \
 
 With `--yes` you still need `--sha256` or a digest too. Sigstore's keys are
 built into zaun, so when Sigstore changes them, newer tools are refused until
-you update zaun. A tool from a URL has no attestation to check.
+you update zaun. For a tool from a URL, who built it isn't checked, and it says so.
 
 ### Updating
 

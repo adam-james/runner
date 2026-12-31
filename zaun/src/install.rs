@@ -111,7 +111,13 @@ pub async fn add(add: Add) -> Result<()> {
     print!(
         "{}",
         highlight(
-            &summary(&request, &digest, checked, build.as_ref()),
+            &summary(
+                &request,
+                &digest,
+                checked,
+                published.is_some(),
+                build.as_ref()
+            ),
             color()
         )
     );
@@ -188,6 +194,7 @@ pub(crate) fn summary(
     request: &Request,
     digest: &str,
     checked: &str,
+    from_registry: bool,
     build: Option<&Build>,
 ) -> String {
     let digest = digest.strip_prefix("sha256:").unwrap_or(digest);
@@ -203,7 +210,13 @@ pub(crate) fn summary(
                 build.signer, build.commit, build.git_ref
             );
         }
-        None => out += "  Warning: nothing says who built it: it has no build attestation\n",
+        None if from_registry => {
+            out += "  Warning: nothing says who built it: no build attestation was found\n";
+        }
+        None => {
+            out += "  Warning: who built it wasn't checked, which only works for tools from a \
+                    registry\n";
+        }
     }
     for warning in &request.warnings {
         out += &format!("  Warning: {warning}\n");
@@ -847,17 +860,23 @@ mod tests {
             env_vars: vec![env.into()],
         };
         request.grants = vec![header("ONE"), header("TWO")];
-        let text = summary(&request, "sha256:ab", "not checked", None);
+        let text = summary(&request, "sha256:ab", "not checked", true, None);
         assert!(
             text.contains("  Warning: nothing says who built it"),
             "{text}"
+        );
+        let from_url = summary(&request, "sha256:ab", "not checked", false, None);
+        assert!(
+            from_url.contains("  Warning: who built it wasn't checked, which only works for tools from a registry\n")
+                && !from_url.contains("attestation"),
+            "{from_url}"
         );
         let build = Build {
             signer: "github.com/o/r/.github/workflows/w.yml".into(),
             commit: "c0ffee".into(),
             git_ref: "refs/tags/v1".into(),
         };
-        let built = summary(&request, "sha256:ab", "not checked", Some(&build));
+        let built = summary(&request, "sha256:ab", "not checked", true, Some(&build));
         assert!(
             built.contains(
                 "  Built by: github.com/o/r/.github/workflows/w.yml\n  Built from: c0ffee (refs/tags/v1)\n"
@@ -874,7 +893,7 @@ mod tests {
             resolved: None,
             writable: true,
         }];
-        let files = summary(&request, "sha256:ab", "not checked", None);
+        let files = summary(&request, "sha256:ab", "not checked", true, None);
         assert!(
             files.contains("\n  Secrets: none\n  Files:   /notes (read and write)\n"),
             "{files}"
