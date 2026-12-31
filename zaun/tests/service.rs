@@ -128,8 +128,9 @@ impl Harness {
                 })
                 .into(),
         );
+        let router = service.router();
         let http = tokio::spawn(async move {
-            axum::serve(listener, service.router()).await.unwrap();
+            axum::serve(listener, router).await.unwrap();
         });
         Self {
             _dir: dir,
@@ -1497,6 +1498,62 @@ async fn resuming_needs_unchanged_agents_and_approving_re_pins() {
         h.db.fire_due(db_now(), &pin_of(&h.executor)).unwrap().len(),
         1
     );
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_changed_schedule_is_reviewed_and_only_that_review_is_approved() {
+    let h = Harness::new(1).await;
+    h.due_schedule("brief", "morning brief").await;
+    let version = |id: &str, digest: &str| host::version::AgentVersion {
+        id: id.into(),
+        definition: json!({"agent":"default", "model":"m", "tools":[
+            {"kind":"tool", "name":"search", "digest":digest, "path":"search.wasm"}]}),
+    };
+    // The harness's agents have the version "".
+    let (old, new) = (version("sha256:old", "sha256:a1"), version("", "sha256:a2"));
+    h.db.store_agent_versions(&[old, new]).unwrap();
+    h.db.store_component_sources(
+        &[
+            ("sha256:a1".into(), "ghcr.io/o/search:0.1.0".into()),
+            ("sha256:a2".into(), "ghcr.io/o/search:0.1.1".into()),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let conn = rusqlite::Connection::open(h._dir.path().join("state.sqlite3")).unwrap();
+    conn.execute(
+        "UPDATE schedules SET status='paused', pinned_versions='{\"default\":\"sha256:old\"}'",
+        [],
+    )
+    .unwrap();
+
+    let get = "/v1/schedules/brief/changes";
+    let (status, review) = h.api(reqwest::Method::GET, get, None).await;
+    assert_eq!(status, StatusCode::OK, "{review}");
+    assert_eq!(review["versions"], json!({"default":""}));
+    let component = &review["changes"][0]["diff"]["components"][0];
+    assert_eq!(component["from"]["source"], "ghcr.io/o/search:0.1.0");
+    assert_eq!(component["to"]["source"], "ghcr.io/o/search:0.1.1");
+    // Looking changes nothing.
+    assert_eq!(h.db.schedule("brief").unwrap().unwrap().status, "paused");
+
+    let approve = |versions: Value| {
+        h.api(
+            reqwest::Method::POST,
+            "/v1/schedules/brief/approve",
+            Some(json!({"versions":versions})),
+        )
+    };
+    // The agent changed again while the question was open.
+    let (status, error) = approve(json!({"default":"sha256:reviewed"})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(h.db.schedule("brief").unwrap().unwrap().status, "paused");
+    let (status, approval) = approve(review["versions"].clone()).await;
+    assert_eq!(status, StatusCode::OK, "{approval}");
+    assert_eq!(approval["schedule"]["status"], "active");
+    let (_, review) = h.api(reqwest::Method::GET, get, None).await;
+    assert_eq!(review["changes"], json!([]));
     h.close().await;
 }
 

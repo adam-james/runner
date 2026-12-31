@@ -195,13 +195,27 @@ quietly widen what an unattended run can do. The check happens when the
 daemon starts or [reloads its config](configuration.md#reloading-the-config), when the schedule
 falls due, and again just before its run starts, so a run queued before a
 restart or reload can't start under the new config.
-`list` and `show` name the changed agents. `zaun agents list` shows each
-agent's current version, and `zaun agents version ID` shows what any version
-allows, old or current, so you can compare the two before approving:
+`list` and `show` name the changed agents, and `approve` shows what changed
+and asks before it pins the schedule to the current versions and makes it
+active:
 
-```bash
-zaun schedules approve ID   # pin it to the current versions and make it active
 ```
+$ zaun schedules approve morning-news
+ai_news changed since it was approved:
+  hacker_news  no version  (file c4c9e37cf60f -> dd6463a038d5)
+  web_search   0.1.0 -> 0.1.1  (file f54441c8886f -> a3d2bf680ad9)
+    allowed_hosts: added "example.com"
+Approve? [y/N]
+```
+
+- Version numbers come from the registry release a tool was installed from. A
+  tool you built yourself has none, so it shows only its file's fingerprint,
+  as does a file the daemon last ran before it kept them.
+- `zaun schedules changes ID` shows the same without asking. `--yes` approves
+  without asking, and is needed when there's no terminal.
+- If an agent changes again while the question is open, approving is refused.
+- For everything a version allows, use `zaun agents version ID`; `zaun agents
+  list` shows each agent's current one.
 
 A run that was refused because its agent changed doesn't use up the
 schedule's time: once approved, it runs.

@@ -440,7 +440,7 @@ impl Database {
 
     fn from_connection(conn: Connection) -> Result<Self> {
         let version = conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?;
-        if version > 13 {
+        if version > 14 {
             bail!("service database was created by a newer zaun version");
         }
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -648,6 +648,17 @@ impl Database {
                 tx.execute_batch("ALTER TABLE notifications DROP COLUMN delivered_at;")?;
             }
             tx.execute_batch("PRAGMA user_version=13;")?;
+            tx.commit()?;
+        }
+        if version < 14 {
+            let tx = conn.unchecked_transaction()?;
+            // The release each component file came from, by its digest. Apart
+            // from agent versions, whose ids would change if they held it.
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS component_sources (digest TEXT PRIMARY KEY,
+                     source TEXT NOT NULL);
+                 PRAGMA user_version=14;",
+            )?;
             tx.commit()?;
         }
         Ok(Self(
@@ -878,6 +889,39 @@ impl Database {
         store_versions(&tx, versions)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Stores the release each component file came from, by digest, so a
+    /// file can still be named once the config has moved on from it.
+    pub fn store_component_sources(
+        &self,
+        sources: &std::collections::BTreeMap<String, String>,
+    ) -> Result<()> {
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction()?;
+        for (digest, source) in sources {
+            tx.execute(
+                "INSERT INTO component_sources (digest, source) VALUES (?1, ?2)
+                 ON CONFLICT (digest) DO UPDATE SET source=excluded.source",
+                params![digest, source],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The release the component file with this digest came from, if known.
+    pub fn component_source(&self, digest: &str) -> Result<Option<String>> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT source FROM component_sources WHERE digest=?1",
+                [digest],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     /// Stores agent version `version` (if it's new) and links run `id` to it.

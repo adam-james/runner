@@ -259,9 +259,21 @@ impl Client {
         Ok(marked["marked"].as_u64().unwrap_or(0))
     }
 
-    /// Re-pins a schedule to its agents' current versions.
-    pub async fn approve_schedule(&self, id: &str) -> Result<Approval> {
-        self.json(Method::POST, &format!("/v1/schedules/{id}/approve"), None)
+    /// How a schedule's agents differ from what it was approved for.
+    pub async fn schedule_changes(&self, id: &str) -> Result<crate::service::ScheduleChanges> {
+        self.json(Method::GET, &format!("/v1/schedules/{id}/changes"), None)
+            .await
+    }
+
+    /// Re-pins a schedule to its agents' current versions, if they're still
+    /// `versions`.
+    pub async fn approve_schedule(
+        &self,
+        id: &str,
+        versions: &host::version::Pin,
+    ) -> Result<Approval> {
+        let path = format!("/v1/schedules/{id}/approve");
+        self.json(Method::POST, &path, Some(json!({"versions":versions})))
             .await
     }
 

@@ -233,6 +233,9 @@ struct ComponentConfig {
     /// daemon refuses to start when the file's bytes don't match, so a file
     /// replaced on disk can't silently change what runs.
     sha256: Option<String>,
+    /// The release the file was installed from, e.g.
+    /// `ghcr.io/owner/tool:1.0.0`. Only a label: `sha256` says what runs.
+    source: Option<String>,
     #[serde(default)]
     allowed_hosts: Vec<String>,
     /// Where the host sends this component's requests instead of to its one
@@ -1626,6 +1629,18 @@ impl Runtime {
         self.versions.as_ref().clone()
     }
 
+    /// The release each component file came from, by the file's digest. Only
+    /// for files the config pins: another file at the same path isn't that
+    /// release.
+    pub fn sources(&self) -> BTreeMap<String, String> {
+        sandboxed_components(&self.config)
+            .filter(|component| component.sha256.is_some())
+            .filter_map(|component| {
+                Some((self.digest(&component.path)?, component.source.clone()?))
+            })
+            .collect()
+    }
+
     /// What runs of `agent` would use now; see `version::pin`.
     pub fn pin(&self, agent: &str) -> Option<version::Pin> {
         version::pin(&self.agents(), agent)
@@ -2936,6 +2951,9 @@ mod tests {
         };
         let source = "source = \"ghcr.io/owner/t:1.0.0\"";
         assert_eq!(capabilities(source), capabilities(""));
+        let config: ComponentConfig =
+            toml::from_str(&format!("path = \"t.wasm\"\n{source}")).unwrap();
+        assert_eq!(config.source.as_deref(), Some("ghcr.io/owner/t:1.0.0"));
     }
 
     #[test]

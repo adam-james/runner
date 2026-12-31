@@ -333,9 +333,17 @@ enum Schedules {
         id: String,
     },
     /// Pin a schedule to its agents' current versions and make it active,
-    /// e.g. after a config change paused it. Inspect what changed first
-    /// with `schedules show` and `agents version`.
+    /// e.g. after a config change paused it. Shows what changed since it was
+    /// last approved, and asks.
     Approve {
+        id: String,
+        /// Approve without asking.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// What changed in a schedule's agents since it was approved, changing
+    /// nothing.
+    Changes {
         id: String,
     },
     Rm {
@@ -775,21 +783,26 @@ async fn schedules(client: &Client, command: Schedules) -> Result<()> {
         }))?,
         Schedules::Pause { id } => print(&client.schedule_action(&id, "pause").await?)?,
         Schedules::Resume { id } => print(&client.schedule_action(&id, "resume").await?)?,
-        Schedules::Approve { id } => {
-            let approval = client.approve_schedule(&id).await?;
-            for change in &approval.changes {
-                let fields = change
-                    .fields
-                    .as_ref()
-                    .map_or("definition not stored".into(), |f| f.join(", "));
-                eprintln!(
-                    "{}: {} -> {} ({fields})",
-                    change.agent,
-                    change.from.as_deref().unwrap_or("none"),
-                    change.to.as_deref().unwrap_or("none"),
-                );
+        Schedules::Approve { id, yes } => {
+            let review = client.schedule_changes(&id).await?;
+            eprint!("{}", zaun::changes::render(&review.changes));
+            if !review.changes.is_empty() && !yes {
+                if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                    bail!("not a terminal, so nobody to ask; pass --yes to approve it anyway");
+                }
+                if !zaun::changes::ask("Approve?")? {
+                    eprintln!("Not approved.");
+                    return Ok(());
+                }
             }
-            print(&approval)?
+            print(&client.approve_schedule(&id, &review.versions).await?)?
+        }
+        Schedules::Changes { id } => {
+            let review = client.schedule_changes(&id).await?;
+            if review.changes.is_empty() {
+                println!("Nothing has changed since it was approved.");
+            }
+            print!("{}", zaun::changes::render(&review.changes));
         }
         Schedules::Rm { id } => print(&client.delete_schedule(&id).await?)?,
         Schedules::Notify { id, level } => print(&client.set_schedule_notify(&id, &level).await?)?,

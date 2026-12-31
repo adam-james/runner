@@ -137,7 +137,8 @@ directory; a descriptor left by a crash is replaced at the next startup.
 | `GET /v1/schedules/{id}/history` | What was done to it and what it did, oldest first |
 | `POST /v1/schedules/{id}/pause` | Pause an active schedule; cancels its occurrence if queued; 409 otherwise |
 | `POST /v1/schedules/{id}/resume` | Resume a paused schedule; 409 if its agents changed |
-| `POST /v1/schedules/{id}/approve` | Pin an active or paused schedule to its agents' current versions and make it active: `{"schedule", "changes": [{"agent", "from", "to", "fields"}]}` |
+| `GET /v1/schedules/{id}/changes` | How its agents differ from what it was approved for: `{"changes": [{"agent", "from", "to", "fields", "diff"}], "versions"}`. `diff` is `{"settings", "components"}`, where each component's `from` and `to` are `{"digest", "source"}`; it's left out if either definition isn't stored |
+| `POST /v1/schedules/{id}/approve` | Pin an active or paused schedule to its agents' current versions and make it active: `{"schedule", "changes": [{"agent", "from", "to", "fields", "diff"}]}`. Optional body `{"versions": {...}}`, from `changes`: 409 if those aren't the current versions any more |
 | `DELETE /v1/schedules/{id}` | Delete it; cancels its occurrence if queued; returns it |
 | `POST /v1/schedules/{id}/notify` | `{"notify": "all" \| "problems" \| "never"}`: which of its runs notify; returns schedule. Creating a schedule takes `notify` too (default `problems`) |
 | `GET /v1/notifications` | Newest first, at most `limit` (1–1000, default 100); `?unread=true` for unread only: `[{"id", "run_id", "created_at", "read_at", "schedule_id", "agent", "status", "duration_ms", "alerts", "schedule_status"}]`, with `schedule_id` and `schedule_status` null for a run outside a schedule |
