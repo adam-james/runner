@@ -1,3 +1,8 @@
+# This repo's released tools, for `zaun tools search`; built into zaun.
+# Written by `zaun tools catalog` from the released files (docs/tools.md,
+# "Releasing this repo's tools"). Each `manifest` is a copy of the one inside
+# the wasm, so search can show what a tool asks for without downloading it. It
+# grants nothing: `zaun tools add` reads the one in the file itself.
 
 [weather]
 description = "Get the current weather for a named location, and optionally an hourly forecast for the hours ahead, in the location's local time."

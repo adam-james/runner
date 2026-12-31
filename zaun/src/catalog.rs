@@ -323,9 +323,17 @@ fn set(
     if !manifest.is_empty() {
         entry.insert("manifest".into(), manifest.into());
     }
-    let mut document: toml_edit::DocumentMut = text.parse().context("parsing catalog")?;
+    // What's above the first entry is about the file, so it isn't removed
+    // with that entry.
+    let start = text
+        .split_inclusive('\n')
+        .take_while(|line| !line.starts_with('['))
+        .map(str::len)
+        .sum();
+    let (header, entries) = text.split_at(start);
+    let mut document: toml_edit::DocumentMut = entries.parse().context("parsing catalog")?;
     document.remove(name);
-    let mut rest = document.to_string();
+    let mut rest = format!("{header}{}", document.to_string().trim_start());
     if !rest.is_empty() {
         rest = format!("{}\n\n", rest.trim_end());
     }
@@ -447,5 +455,11 @@ mod tests {
         assert!(text.contains("\nref = \"example.com/b:2.0.0\"\n"), "{text}");
         assert_eq!(entries[1].manifest, manifest);
         assert!(report(&[], &entries, &[]).contains("Secrets: KEY -> example.com"));
+
+        // The first entry moves to the end; the comment above it stays.
+        let from = Source::parse("example.com/a:2.0.0").unwrap();
+        let text = super::set(&text, "a", "Does a.", &from, &digest, manifest.clone()).unwrap();
+        assert!(text.starts_with("# Ours.\n\n[b]\n"), "{text}");
+        assert_eq!(names(&parse(&text).unwrap()), ["a", "b"]);
     }
 }
