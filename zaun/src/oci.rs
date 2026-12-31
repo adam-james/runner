@@ -23,6 +23,10 @@ const CONFIG_MEDIA_TYPE: &str = "application/vnd.wasm.config.v0+json";
 const LAYER_MEDIA_TYPE: &str = "application/wasm";
 /// The largest manifest or token accepted.
 const MAX_METADATA: u64 = 4 * 1024 * 1024;
+/// What an attestation's type starts with; a version follows.
+const BUNDLE_MEDIA_TYPE: &str = "application/vnd.dev.sigstore.bundle";
+/// The most attestations read for one tool.
+const MAX_BUNDLES: usize = 16;
 
 /// Where a tool is in a registry, e.g. `ghcr.io/owner/weather:0.1.0`, or
 /// with `@sha256:<hex>` after or instead of the tag.
@@ -152,6 +156,67 @@ impl Registry {
             bytes,
             manifest_digest,
         })
+    }
+
+    /// The Sigstore bundles kept beside the manifest `pull` got. None is what
+    /// the registry says, which can't be checked; failing to ask is an error.
+    /// Asks with the token `pull` was given, so call that first.
+    pub async fn attestations(&self, manifest_digest: &str) -> Result<Vec<Vec<u8>>> {
+        let asking = || format!("asking the registry who built {}", self.reference);
+        let subject = self.at(manifest_digest);
+        let found = self
+            .client
+            .pull_referrers(&subject, None)
+            .await
+            .with_context(asking)?;
+        let is_bundle = |kind: &str| kind.starts_with(BUNDLE_MEDIA_TYPE);
+        let found: Vec<_> = found
+            .manifests
+            .into_iter()
+            .filter(|entry| entry.artifact_type.as_deref().is_some_and(is_bundle))
+            .collect();
+        if found.len() > MAX_BUNDLES {
+            bail!(
+                "{} has {} attestations; the limit is {MAX_BUNDLES}",
+                self.reference,
+                found.len()
+            );
+        }
+        let mut bundles = Vec::new();
+        for entry in found {
+            let (raw, _) = self
+                .client
+                .pull_manifest_raw(
+                    &self.at(&entry.digest),
+                    &RegistryAuth::Anonymous,
+                    &[OCI_IMAGE_MEDIA_TYPE],
+                )
+                .await
+                .with_context(asking)?;
+            let manifest: OciImageManifest = serde_json::from_slice(&raw).with_context(asking)?;
+            for layer in manifest.layers.iter().filter(|l| is_bundle(&l.media_type)) {
+                let mut stream = self
+                    .client
+                    .pull_blob_stream(&subject, layer)
+                    .await
+                    .with_context(asking)?;
+                let mut bundle = Vec::new();
+                while let Some(chunk) = stream.next().await {
+                    let chunk = chunk.with_context(asking)?;
+                    if (bundle.len() + chunk.len()) as u64 > MAX_METADATA {
+                        bail!("{}: an attestation is too large", self.reference);
+                    }
+                    bundle.extend_from_slice(&chunk);
+                }
+                bundles.push(bundle);
+            }
+        }
+        Ok(bundles)
+    }
+
+    /// Another manifest in the same place.
+    fn at(&self, digest: &str) -> oci_client::Reference {
+        self.reference.0.clone_with_digest(digest.to_string())
     }
 }
 
@@ -296,6 +361,11 @@ mod tests {
         blob: Vec<u8>,
         /// Where a download is sent, if not to this server's `/cdn`.
         cdn: Option<String>,
+        /// Kept beside it, where registries like GHCR do.
+        attestation: Option<Vec<u8>>,
+        /// What asking for what's beside it gives; 404 is "not here, see the
+        /// tag for it".
+        referrers: u16,
     }
 
     const COMPONENT: &[u8] = b"component";
@@ -321,7 +391,45 @@ mod tests {
                 manifest: serde_json::to_vec(&manifest).unwrap(),
                 blob: COMPONENT.into(),
                 cdn: None,
+                attestation: None,
+                referrers: 404,
             }
+        }
+
+        /// The attestation's manifest, and the index that lists it.
+        fn beside(&self) -> Option<(Vec<u8>, Vec<u8>)> {
+            const KIND: &str = "application/vnd.dev.sigstore.bundle.v0.3+json";
+            let bundle = self.attestation.as_ref()?;
+            let manifest = serde_json::to_vec(&serde_json::json!({
+                "schemaVersion": 2,
+                "mediaType": OCI_IMAGE_MEDIA_TYPE,
+                "config": {
+                    "mediaType": "application/vnd.oci.empty.v1+json",
+                    "digest": host::install::digest(b"{}"),
+                    "size": 2,
+                },
+                "layers": [{
+                    "mediaType": KIND,
+                    "digest": host::install::digest(bundle),
+                    "size": bundle.len(),
+                }],
+            }))
+            .unwrap();
+            let entry = |kind: &str| {
+                serde_json::json!({
+                    "mediaType": OCI_IMAGE_MEDIA_TYPE,
+                    "digest": host::install::digest(&manifest),
+                    "size": manifest.len(),
+                    "artifactType": kind,
+                })
+            };
+            let index = serde_json::json!({
+                "schemaVersion": 2,
+                "mediaType": "application/vnd.oci.image.index.v1+json",
+                // Something else kept there is left alone.
+                "manifests": [entry("application/spdx+json"), entry(KIND)],
+            });
+            Some((manifest, serde_json::to_vec(&index).unwrap()))
         }
 
         /// Serves it, returning `<registry>/w`.
@@ -353,6 +461,29 @@ mod tests {
                             [(header::WWW_AUTHENTICATE, challenge)],
                         )
                             .into_response();
+                    }
+                    if path.starts_with("/v2/w/referrers/") {
+                        return StatusCode::from_u16(fake.referrers)
+                            .unwrap()
+                            .into_response();
+                    }
+                    let subject = host::install::digest(&fake.manifest).replace(':', "-");
+                    if path == format!("/v2/w/manifests/{subject}") {
+                        let Some((_, index)) = fake.beside() else {
+                            return StatusCode::NOT_FOUND.into_response();
+                        };
+                        let kind = "application/vnd.oci.image.index.v1+json";
+                        return ([(header::CONTENT_TYPE, kind)], index).into_response();
+                    }
+                    if let (Some((manifest, _)), Some(bundle)) = (fake.beside(), &fake.attestation)
+                    {
+                        if path.ends_with(&host::install::digest(&manifest)) {
+                            let kind = [(header::CONTENT_TYPE, OCI_IMAGE_MEDIA_TYPE)];
+                            return (kind, manifest).into_response();
+                        }
+                        if path.ends_with(&host::install::digest(bundle)) {
+                            return bundle.clone().into_response();
+                        }
                     }
                     if path.starts_with("/v2/w/manifests/") {
                         let kind = [(header::CONTENT_TYPE, OCI_IMAGE_MEDIA_TYPE)];
@@ -401,6 +532,32 @@ mod tests {
         }
         let other = format!("{name}@sha256:{}", "ab".repeat(32));
         assert!(pull(&other).await.is_err());
+    }
+
+    async fn attestations(fake: Fake) -> Result<Vec<Vec<u8>>> {
+        let reference = Reference::parse(&format!("{}:0.1.0", fake.serve().await))?;
+        let registry = Registry::new(&reference)?;
+        let pulled = registry.pull().await?;
+        registry.attestations(&pulled.manifest_digest).await
+    }
+
+    #[tokio::test]
+    async fn attestations_are_found_beside_a_component() {
+        let bundle = crate::attest::tests::BUNDLE.as_bytes().to_vec();
+        let mut fake = Fake::new(|_| {});
+        fake.attestation = Some(bundle.clone());
+        assert_eq!(attestations(fake).await.unwrap(), [bundle]);
+        assert!(attestations(Fake::new(|_| {})).await.unwrap().is_empty());
+    }
+
+    /// Or blocking the question would make a tool pass as one without any.
+    #[tokio::test]
+    async fn not_finding_out_about_attestations_is_an_error() {
+        for status in [403, 429, 500] {
+            let mut fake = Fake::new(|_| {});
+            fake.referrers = status;
+            assert!(attestations(fake).await.is_err(), "{status}");
+        }
     }
 
     #[tokio::test]

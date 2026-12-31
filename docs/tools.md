@@ -40,21 +40,22 @@ works too.
 
 1. It downloads the component, over HTTPS or plain HTTP to `localhost`. A
    remote server can't redirect it to plain HTTP, even on `localhost`.
-2. It refuses a component zaun can't load, or a request that would stop
+2. It checks [who built it](#who-built-it), if it came from a registry.
+3. It refuses a component zaun can't load, or a request that would stop
    the daemon from starting, like a `dir` that holds zaun's own data.
-3. It prints a short summary: what the tool says it does (its own words, so
+4. It prints a short summary: what the tool says it does (its own words, so
    don't rely on them), the hosts it would reach, the secrets and files it
-   wants, and its SHA-256.
-4. It asks about each header that carries a secret, showing which env var goes
+   wants, its SHA-256, and who built it.
+5. It asks about each header that carries a secret, showing which env var goes
    to which hosts and whether something else in the config already uses it, and
    about access to a directory. Anything you decline is left out of the config;
    the tool may not fully work without it.
-5. It shows the exact `[tools.<name>]` table and asks before adding it to the
+6. It shows the exact `[tools.<name>]` table and asks before adding it to the
    config (`--config`, default `zaun.toml`), keeping your comments and
    layout. The component is kept as `~/.zaun/components/sha256-<hex>.wasm`
    (`--store DIR` to change that), and the table's `source` says which
-   reference it came from; the daemon ignores that. Nothing is saved if you
-   say no.
+   reference it came from and `signer` what built it; the daemon ignores those.
+   Nothing is saved if you say no.
 
 The tool isn't added to any agent: put it in an agent's `tools` to use it, then
 run `zaun config reload`.
@@ -65,8 +66,7 @@ its author published a digest somewhere you trust, pass `--sha256 HEX` and
 anything else is refused. A version in a registry can be moved to another file,
 but a digest can't: `ghcr.io/example/forecast@sha256:HEX` names one exact
 upload. That HEX is the digest of the registry's manifest, which names the
-file, so it isn't the one `--sha256` takes. There are no signatures yet, so neither says who made
-a tool.
+file, so it isn't the one `--sha256` takes. Neither digest says who made a tool.
 
 In a script, `--yes` skips the questions. It needs `--sha256` or a reference
 with a digest, and leaves out secrets and directories unless you name them:
@@ -75,6 +75,37 @@ with a digest, and leaves out secrets and directories unless you name them:
 zaun tools add forecast ghcr.io/example/forecast:1.0.0 \
   --sha256 HEX --yes --allow-env EXAMPLE_API_KEY --allow-dir '${HOME}/.zaun/example'
 ```
+
+### Who built it
+
+A tool in a registry can have a build attestation beside it: a signed statement
+of which GitHub Actions workflow built it, from which commit. `zaun tools add`
+checks it before running anything in the tool, and shows what it says:
+
+```
+  Built by: github.com/example/forecast/.github/workflows/release.yml
+  Built from: 462878e9c8f507f191e2e2eecb3ad0fac1c516be (refs/tags/v1.0.0)
+```
+
+- **Verified:** the signature, its certificate and its entry in Sigstore's
+  public log are all good, and it's for this exact upload. The workflow is saved
+  as the tool's `signer`. That says where the tool came from, not that it's
+  safe: check that it's the repository you expected.
+- **None:** it warns you, and you can still add it. A registry could also hide
+  an attestation, so if you know there should be one, use `--signer`.
+- **Not valid, or it couldn't find out:** it refuses, and nothing is installed.
+  That includes build attestations from anything but GitHub Actions.
+
+`--signer` refuses anything that workflow didn't build:
+
+```bash
+zaun tools add forecast ghcr.io/example/forecast:1.0.0 \
+  --signer github.com/example/forecast/.github/workflows/release.yml
+```
+
+With `--yes` you still need `--sha256` or a digest too. Sigstore's keys are
+built into zaun, so when Sigstore changes them, newer tools are refused until
+you update zaun. A tool from a URL has no attestation to check.
 
 ### Publishing one
 
@@ -174,8 +205,8 @@ the tag (`git tag -d TAG && git push origin --delete TAG`), and tag again. If it
 fails after, re-run the failed job; it carries on if the same file is already
 there.
 
-The release notes also have the `gh attestation verify` command that checks who
-built the file. `tools add` doesn't check it itself.
+`tools add` checks who built the file; the release notes also have the
+`gh attestation verify` command that does.
 
 ## Python
 

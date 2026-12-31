@@ -1,4 +1,5 @@
 pub mod agents;
+pub mod attest;
 pub mod audit;
 pub mod catalog;
 pub mod client;
