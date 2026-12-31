@@ -24,6 +24,10 @@ and never mentions it. zaun blocks the request, tells you, and records it:
   environment variables.
 - **Keys stay out of the sandbox.** The host adds credentials to a request on
   its way out, and only for the hosts you name.
+- **Pull tools from [OCI registries](docs/tools.md#installing-a-tool).** Install
+  a WebAssembly tool straight from GHCR without a container runtime. zaun
+  verifies build attestations when available, pins the file by SHA-256, and
+  asks before an update gets more access.
 - **A record of every run.** What each tool asked for and what was allowed or
   denied, written by the host, not the tool.
 - **Safe to leave running.** A schedule is pinned to the exact agent you
