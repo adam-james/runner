@@ -5,6 +5,7 @@ pub mod catalog;
 pub mod changes;
 pub mod client;
 pub mod db;
+pub mod init;
 pub mod install;
 pub mod notify;
 pub mod oci;

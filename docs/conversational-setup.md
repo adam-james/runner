@@ -11,29 +11,35 @@ For the first version, [run `./build.sh`](configuration.md#build-and-run)
 first. Providers are local WebAssembly components and aren't published to
 GHCR yet. If the selected component is missing, show the expected path and
 build instructions. The build script also creates an example `zaun.toml`
-when none exists. Treat it as an existing config and review any edits.
+when none exists. Replace it if it's unchanged, so its provider's key isn't
+needed for another one. Otherwise treat it as an existing config.
 
 `init` guides the user through provider configuration locally, before chat.
 
 ```text
 $ zaun init
-Provider (Anthropic, OpenAI, Ollama)? Anthropic
-Model? Recommended
-Anthropic requires ANTHROPIC_API_KEY.
-Set it in your shell and run zaun init again. No changes saved.
+Providers:
+  1. Anthropic
+  2. OpenAI
+  3. Ollama (local, no API key)
+Which one? [1] 1
+Model? [claude-sonnet-5]
+...
+Save zaun.toml? [y/N] y
+Saved.
+
+Set this where the daemon starts, with your own key:
+  export ANTHROPIC_API_KEY='...'
 ```
 
-- Never ask for a key in the terminal or in chat. Name the variable the
-  provider uses, such as `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`. If it is
-  missing or empty, stop before testing the connection or writing changes.
-  Skip this check for providers that need no key, such as local Ollama.
-- When the variable is set, use it for the connection check without printing
-  its value. Save only the reference (for example, `${ANTHROPIC_API_KEY}`)
-  in TOML. Remind the user to set the variable wherever the daemon starts.
-  A running daemon needs a restart to pick up a changed value.
+- Never ask for a key in the terminal or in chat, and don't check for one: it
+  may be set elsewhere, or added by a gateway. Save only the reference (for
+  example, `${ANTHROPIC_API_KEY}`) in TOML. After saving, name the variable
+  the provider's table refers to and say to set it wherever the daemon
+  starts. A running daemon needs a restart to pick up a changed value.
 - Offer a model that supports tool calls and let the user choose another.
-  Check the selected provider and model before saving. If the check fails,
-  offer a retry and leave the existing configuration intact.
+  Don't contact the provider: a wrong key or model name shows up in the
+  first chat.
 - On a fresh config, create a default agent with no tools. Show all proposed
   edits before saving. On repeat runs, offer to reuse a single provider or
   choose among several, starting with the default agent's provider. Allow
@@ -215,13 +221,10 @@ full setup wizard can wait.
 
 Use a scripted provider and local registry so tests need no live account.
 
-- **PR 1.** Start with a missing component, a failed connection and a
-  cancelled save. Each leaves the config unchanged. Retry with a working
-  provider. For a missing or empty key, verify that `init` names the variable
-  and exits without prompting for a key or saving changes. Set the variable
-  and verify that only its reference reaches TOML and its value stays out of
-  output, transcripts and logs. Cover local Ollama without a key, the example
-  config and multiple providers.
+- **PR 1.** Start with a missing component and a cancelled save. Each leaves
+  the config unchanged. Verify that `init` never prompts for a key and that
+  only its reference reaches TOML. Cover local Ollama, the example config and
+  multiple providers.
 - **PR 2.** Run the direct command without a model. Decline the final prompt
   or interrupt the command and check that neither entry exists. Accept,
   reload and verify that `forecast` can call only the reviewed tool.

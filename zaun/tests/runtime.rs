@@ -129,6 +129,20 @@ impl TestRuntime {
     }
 }
 
+#[test]
+fn init_needs_a_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_zaun"))
+        .arg("init")
+        .current_dir(dir.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("not a terminal"));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
 #[tokio::test]
 #[ignore = "requires WASM fixture build"]
 async fn real_components_stream_save_resume_and_enforce_capabilities() {

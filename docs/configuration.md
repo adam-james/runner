@@ -21,8 +21,13 @@ The script prints the server and chat commands when the build finishes. It
 builds everything without running tests or starting the server. Install the
 `wasm32-wasip2` target first (see [Setup](#setup)).
 
-In one terminal, start the server using the base config, which needs only an
-Anthropic key:
+[Choose a provider](#choose-a-provider):
+
+```bash
+cargo run --release -p zaun -- init
+```
+
+Set its key, which local Ollama doesn't need, and start the server:
 
 ```bash
 export ANTHROPIC_API_KEY='your-api-key'
@@ -35,7 +40,7 @@ In another terminal, from the same repository, start an interactive client:
 cargo run --release -p zaun -- chat
 ```
 
-To use another provider or enable more tools, edit `zaun.toml` and run
+To enable more tools, edit `zaun.toml` and run
 `zaun config reload`. Set any credentials that config references in the
 server's terminal; a new one needs a restart, since the server's environment is
 fixed when it starts.
@@ -43,6 +48,26 @@ Add enabled tools to `[agents.default].tools` to make them available in chat.
 
 Type `exit` or `quit`, or send EOF (Ctrl-D), to end the client session.
 The daemon continues running.
+
+### Choose a provider
+
+`zaun init` sets up Anthropic, OpenAI or Ollama. It asks for a provider and a
+model, shows what it will add to `zaun.toml`, and saves only if you say yes. It
+checks that the provider is built and the config is valid, but doesn't look for
+its key or contact it: a wrong key or model name shows up in your first chat.
+
+- It never asks for an API key. The config refers to one by name, such as
+  `${ANTHROPIC_API_KEY}`, and `init` says which to set where the daemon starts. It also names any other
+  variables the config refers to, since the daemon needs them all to start.
+- To have a [gateway](#sending-requests-through-a-gateway) add the key instead,
+  edit the provider's table afterwards. Then there's no variable to set.
+- A new config gets a default agent with no tools. The untouched example that
+  `./build.sh` makes counts as new and is replaced.
+- With providers already configured, it offers to use one of them or add
+  another. What's there stays as it was, and existing agents keep their provider.
+
+Run it from the repository root, where `./build.sh` puts the providers.
+`CARGO_TARGET_DIR` is respected.
 
 Note: if `target/` lives on a filesystem that doesn't support `mmap` for
 rlib archiving (e.g. a virtiofs-mounted directory on macOS-hosted sandboxes),

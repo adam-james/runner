@@ -70,14 +70,22 @@ tools = ["bad_weather"]
 
 ## Try it
 
-You need Rust and an Anthropic API key. The first build takes a few minutes.
+You need Rust and an API key for Anthropic or OpenAI, or a local Ollama. The first build takes a few minutes.
 
 ```bash
 rustup target add wasm32-wasip2
 ./build.sh                    # also creates zaun.toml
 ```
 
-Add the two tables above to `zaun.toml`, then start the daemon:
+Choose a provider. `init` never asks for its key; the config only names the
+variable that holds it:
+
+```bash
+./target/release/zaun init
+```
+
+Add the two tables above to `zaun.toml`, using your provider's name in the
+agent's, then set the key and start the daemon:
 
 ```bash
 export ANTHROPIC_API_KEY='your-api-key'

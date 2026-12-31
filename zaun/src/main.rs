@@ -31,6 +31,13 @@ fn default_data_dir() -> PathBuf {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Set up a model provider: save it to the config, with a default agent
+    /// if there's none. Asks before saving, and never for an API key: it names
+    /// the variable to set. No daemon needed.
+    Init {
+        #[arg(long, default_value = "zaun.toml")]
+        config: PathBuf,
+    },
     /// Start the daemon in the foreground. Keep it running for detached jobs.
     Serve {
         #[arg(long, default_value = "zaun.toml")]
@@ -448,6 +455,13 @@ async fn main() -> Result<()> {
             .init();
         return service::serve(&config, &args.data_dir, concurrency).await;
     }
+    if let Command::Init { config } = args.command {
+        return zaun::init::init(zaun::init::Init {
+            config,
+            target: zaun::init::default_target(),
+        })
+        .await;
+    }
     if let Command::Tools {
         command:
             Tools::Add {
@@ -594,7 +608,8 @@ async fn main() -> Result<()> {
         }
         | Command::Agents {
             command: Agents::Add { .. },
-        } => unreachable!(),
+        }
+        | Command::Init { .. } => unreachable!(),
         Command::Run {
             prompt,
             session,
