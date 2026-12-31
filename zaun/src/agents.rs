@@ -1,16 +1,23 @@
-//! `zaun agents add`: add an agent definition to the config, after
+//! `zaun agents add`: add an agent definition to the config, with any tools
+//! from the catalog it should get, after
 //! showing everything it could reach and asking. What it reaches comes
 //! from the config and the components it names, checked by the host as the
 //! daemon would, never from what was asked for. Works without the daemon;
 //! `zaun config reload` loads the agent.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::IsTerminal;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use host::install::printable;
 
-use crate::install::{ask, color, highlight, insert_table, replace};
+use crate::catalog::{self, Entry};
+use crate::install::{
+    Allow, Downloaded, approve, ask, check_allowed, color, env_users, highlight, insert_table,
+    remind_env, render, replace,
+};
+use crate::oci::Reference;
 
 pub struct Add {
     pub name: String,
@@ -21,8 +28,17 @@ pub struct Add {
     pub include_date: bool,
     pub max_tokens: Option<u32>,
     pub max_model_calls: Option<u32>,
+    /// Catalog entries to install and give it.
+    pub install: Vec<String>,
+    /// Instead of the built-in one.
+    pub catalog: Option<PathBuf>,
+    /// Where installed components are kept.
+    pub store: PathBuf,
+    /// The daemon's, which no tool may be given.
+    pub data_dir: PathBuf,
+    /// For every tool being installed.
+    pub allow: Allow,
     pub config: PathBuf,
-    pub yes: bool,
 }
 
 pub async fn add(add: Add) -> Result<()> {
@@ -31,39 +47,167 @@ pub async fn add(add: Add) -> Result<()> {
             .with_context(|| format!("reading config {}", add.config.display()))
     };
     let config = add.config.display().to_string();
+    let original = read_config()?;
+    let entries = select(&add, &original).with_context(|| config.clone())?;
     let table = agent_table(&add)?;
-    let text = insert(&read_config()?, &add.name, table.clone()).with_context(|| config.clone())?;
-    let review = host::review::agent(&text, &add.name)
-        .await
-        .map_err(|e| anyhow::anyhow!("{config} with this agent: {e}"))?;
-    print!("{}", highlight(&printable(&review), color()));
+    // Everything that can be checked before downloading anything.
+    let mut known = table.clone();
+    known.insert("tools", list(&add.tools));
+    review(
+        &insert(&original, &add.name, known).with_context(|| config.clone())?,
+        &add.name,
+        &config,
+        &BTreeMap::new(),
+    )
+    .await?;
+    if !entries.is_empty() && !add.allow.yes {
+        check_terminal()?;
+    }
+
+    // Downloaded before any question, so a failure costs no answers.
+    let mut tools = Vec::new();
+    for entry in entries {
+        let from = Reference::parse(&entry.from)?;
+        tools.push(
+            Downloaded::get(
+                &entry.name,
+                from,
+                Some(&entry.sha256),
+                None,
+                &add.store,
+                &add.data_dir,
+            )
+            .await?,
+        );
+    }
+    let grants: Vec<_> = tools.iter().flat_map(|tool| &tool.request.grants).collect();
+    check_allowed(&grants, &add.allow)?;
+
+    let mut text = original.clone();
+    let mut added = String::new();
+    let mut approved = Vec::new();
+    let mut new = BTreeMap::new();
+    for tool in &tools {
+        tool.show("matches the catalog");
+        // With the tools before it, which may use the same secret.
+        let users = env_users(&text)?;
+        let grants = approve(&tool.request.grants, &add.allow, &users, |question| {
+            add.allow.ask(question)
+        })?;
+        println!();
+        let table = tool.table(&grants)?;
+        text = insert_table(&text, "tools", "tool", &tool.name, table.clone())?;
+        added += &format!("{}\n", render(&tool.name, &table));
+        approved.extend(grants);
+        new.insert(tool.name.clone(), tool.bytes.clone());
+    }
+    text = insert(&text, &add.name, table.clone()).with_context(|| config.clone())?;
+    let reviewed = review(&text, &add.name, &config, &new).await?;
+    print!("{}", highlight(&printable(&reviewed), color()));
+    // The review has it in full, quoted; as TOML its lines could pass for
+    // other settings.
+    let mut shown = table;
+    let prompt = shown.remove("system_prompt").is_some();
+    added += &printable(&insert("", &add.name, shown)?);
     println!(
-        "\nTo be added to {config}:\n\n{}",
-        printable(&insert("", &add.name, table.clone())?)
-    );
-    if !add.yes {
-        if !std::io::stdin().is_terminal() {
-            bail!("not a terminal, so nobody to ask; pass --yes to add it anyway");
+        "\nTo be added to {config}{}:\n\n{added}",
+        if prompt {
+            ", with the prompt above"
+        } else {
+            ""
         }
-        if !ask(&format!("Add agent '{}'?", add.name))? {
+    );
+    if !add.allow.yes {
+        check_terminal()?;
+        let question = match &tools[..] {
+            [] => format!("Add agent '{}'?", add.name),
+            [tool] => format!("Add agent '{}' and tool '{}'?", add.name, tool.name),
+            _ => format!("Add agent '{}' and {} tools?", add.name, tools.len()),
+        };
+        if !ask(&question)? {
             println!("Not added.");
             return Ok(());
         }
     }
 
-    // Read again: it may have been edited while the question was open. What
-    // was reviewed still holds, as the rest of the config is checked again.
-    let text = insert(&read_config()?, &add.name, table).with_context(|| config.clone())?;
-    host::review::agent(&text, &add.name)
-        .await
-        .map_err(|e| anyhow::anyhow!("{config} changed, and with this agent: {e}"))?;
+    // Either may have been edited while the questions were open.
+    if read_config()? != original || review(&text, &add.name, &config, &new).await? != reviewed {
+        bail!("{config} or a component it uses changed in the meantime; nothing was added");
+    }
+    // The config last, so it never names a file that isn't there.
+    for tool in &tools {
+        tool.store()?;
+    }
     replace(&add.config, &text)?;
+    for tool in &tools {
+        println!("Added [tools.{}] to {config}.", tool.name);
+    }
     println!(
         "Added [agents.{}] to {config}. Load it with `zaun config reload`, then try `zaun \
          chat --agent {}`.",
         add.name, add.name,
     );
+    remind_env(&approved);
     Ok(())
+}
+
+async fn review(
+    text: &str,
+    name: &str,
+    config: &str,
+    new: &BTreeMap<String, Vec<u8>>,
+) -> Result<String> {
+    host::review::agent_with(text, name, new)
+        .await
+        .map_err(|e| anyhow::anyhow!("{config} with this agent: {e}"))
+}
+
+fn check_terminal() -> Result<()> {
+    if !std::io::stdin().is_terminal() {
+        bail!("not a terminal, so nobody to ask; pass --yes to add it anyway");
+    }
+    Ok(())
+}
+
+/// The catalog's entries for `--install`, once each tool is known to be
+/// named once and to be new, or for `--tool`, to be there.
+fn select(add: &Add, config: &str) -> Result<Vec<Entry>> {
+    let mut seen = BTreeSet::new();
+    for tool in add.tools.iter().chain(&add.install) {
+        if !seen.insert(tool) {
+            bail!("tool '{tool}' is named more than once");
+        }
+    }
+    let parsed: toml::Table = toml::from_str(config).context("parsing config")?;
+    let configured = |tool: &str| {
+        let tools = parsed.get("tools").and_then(|tools| tools.as_table());
+        tools.is_some_and(|tools| tools.contains_key(tool))
+    };
+    let mut entries = if add.install.is_empty() && add.tools.iter().all(|tool| configured(tool)) {
+        Vec::new()
+    } else {
+        catalog::load(add.catalog.as_deref())?
+    };
+    let has = |entries: &[Entry], tool: &str| entries.iter().any(|entry| entry.name == tool);
+    for tool in &add.tools {
+        if !configured(tool) && has(&entries, tool) {
+            bail!("no tool named '{tool}'. The catalog has one: use --install {tool}");
+        }
+    }
+    for tool in &add.install {
+        if configured(tool) {
+            bail!(
+                "it already has a tool named '{tool}'. To use that one: --tool {tool}. To install \
+                 another beside it, use `zaun tools add` with a new name"
+            );
+        }
+        if !has(&entries, tool) {
+            bail!("the catalog has no tool named '{tool}'. Find one with `zaun tools search`");
+        }
+    }
+    entries.retain(|entry| add.install.contains(&entry.name));
+    entries.sort_by_key(|entry| add.install.iter().position(|name| *name == entry.name));
+    Ok(entries)
 }
 
 fn insert(text: &str, name: &str, table: toml_edit::Table) -> Result<String> {
@@ -78,16 +222,9 @@ fn agent_table(add: &Add) -> Result<toml_edit::Table> {
     if let Some(model) = &add.model {
         table.insert("model", toml_edit::value(model));
     }
-    let list = |items: &[String]| {
-        toml_edit::value(
-            items
-                .iter()
-                .map(String::as_str)
-                .collect::<toml_edit::Array>(),
-        )
-    };
-    if !add.tools.is_empty() {
-        table.insert("tools", list(&add.tools));
+    let tools: Vec<_> = add.tools.iter().chain(&add.install).cloned().collect();
+    if !tools.is_empty() {
+        table.insert("tools", list(&tools));
     }
     if add.include_date {
         table.insert("include_date", toml_edit::value(true));
@@ -108,6 +245,15 @@ fn agent_table(add: &Add) -> Result<toml_edit::Table> {
     Ok(table)
 }
 
+fn list(items: &[String]) -> toml_edit::Item {
+    toml_edit::value(
+        items
+            .iter()
+            .map(String::as_str)
+            .collect::<toml_edit::Array>(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -122,8 +268,12 @@ mod tests {
             include_date: false,
             max_tokens: None,
             max_model_calls: None,
+            install: vec![],
+            catalog: None,
+            store: PathBuf::new(),
+            data_dir: PathBuf::new(),
+            allow: Allow::default(),
             config: PathBuf::new(),
-            yes: false,
         }
     }
 
@@ -170,5 +320,38 @@ mod tests {
             ..options()
         };
         assert!(agent_table(&add).is_err());
+    }
+
+    fn select_names(tools: &[&str], install: &[&str]) -> Result<Vec<String>> {
+        let own = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let add = Add {
+            tools: own(tools),
+            install: own(install),
+            ..options()
+        };
+        let entries = select(&add, "[tools.files]\npath = \"mine.wasm\"\n")?;
+        Ok(entries.into_iter().map(|entry| entry.name).collect())
+    }
+
+    #[test]
+    fn catalog_tools_are_taken_in_the_order_given() {
+        let names = select_names(&["files"], &["weather", "hacker-news"]).unwrap();
+        assert_eq!(names, ["weather", "hacker-news"]);
+        assert!(select_names(&["files"], &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_tool_must_be_named_once_and_with_the_right_flag() {
+        for (tools, install, want) in [
+            (&["files", "files"][..], &[][..], "more than once"),
+            (&[], &["weather", "weather"], "more than once"),
+            (&["weather"], &["weather"], "more than once"),
+            (&[], &["files"], "--tool files"),
+            (&["weather"], &[], "--install weather"),
+            (&[], &["nope"], "no tool named 'nope'"),
+        ] {
+            let error = select_names(tools, install).unwrap_err().to_string();
+            assert!(error.contains(want), "{tools:?} {install:?}: {error}");
+        }
     }
 }

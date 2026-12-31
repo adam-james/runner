@@ -11,13 +11,20 @@ use wasmtime::{Error, Result};
 use crate::inspect::{Capabilities, ComponentKind};
 use crate::{AgentDefinition, ComponentConfig, ZaunConfig};
 
-/// The most of a system prompt shown, in characters.
-const MAX_PROMPT: usize = 200;
-
 /// Checks the config `text` as the daemon would, without its env vars or
 /// compiling anything, and describes what `agent` could reach. Component
 /// files are read, and must match their pinned SHA-256.
 pub async fn agent(text: &str, agent: &str) -> Result<String> {
+    agent_with(text, agent, &BTreeMap::new()).await
+}
+
+/// `agent`, with the bytes of tools that aren't saved yet, by name. They're
+/// marked as new.
+pub async fn agent_with(
+    text: &str,
+    agent: &str,
+    new: &BTreeMap<String, Vec<u8>>,
+) -> Result<String> {
     let config: ZaunConfig =
         toml::from_str(text).map_err(|e| Error::msg(format!("parsing config: {e}")))?;
     let agents = crate::resolve_agents(&config)?;
@@ -37,10 +44,13 @@ pub async fn agent(text: &str, agent: &str) -> Result<String> {
     );
     let mut components = Components::new();
     for (kind, name, component) in needed {
-        let caps = capabilities(kind, name, component).await?;
+        let caps = match new.get(name).filter(|_| kind == ComponentKind::Tool) {
+            Some(bytes) => examine(kind, name, component, bytes)?,
+            None => read(kind, name, component).await?.1,
+        };
         components.insert((kind == ComponentKind::Tool, name.clone()), caps);
     }
-    let mut out = describe(agent, definition, &components);
+    let mut out = describe(agent, definition, &components, new);
 
     // Everything at once.
     let all: Vec<&Capabilities> = components.values().collect();
@@ -203,14 +213,6 @@ pub async fn tools(text: &str) -> Result<Vec<Installed>> {
     Ok(tools)
 }
 
-async fn capabilities(
-    kind: ComponentKind,
-    name: &str,
-    component: &ComponentConfig,
-) -> Result<Capabilities> {
-    Ok(read(kind, name, component).await?.1)
-}
-
 /// The component's file, checked against its pinned SHA-256, and what it can
 /// reach.
 async fn read(
@@ -223,30 +225,39 @@ async fn read(
         .await
         .map_err(|e| Error::msg(e.to_string()))?
         .map_err(|e| Error::msg(format!("reading {kind} {name} ({}): {e}", component.path)))?;
-    crate::check_sha256(component, &crate::audit::digest(&bytes))?;
-    let imports = crate::component::imports(&bytes)
-        .map_err(|e| Error::msg(format!("{kind} {name} ({}): {e}", component.path)))?;
-    let capabilities = Capabilities::from_imports(imports, kind, name, component);
+    let capabilities = examine(kind, name, component, &bytes)?;
     Ok((bytes, capabilities))
+}
+
+/// What a component's `bytes`, checked against its pinned SHA-256, can reach.
+fn examine(
+    kind: ComponentKind,
+    name: &str,
+    component: &ComponentConfig,
+    bytes: &[u8],
+) -> Result<Capabilities> {
+    crate::check_sha256(component, &crate::audit::digest(bytes))?;
+    let imports = crate::component::imports(bytes)
+        .map_err(|e| Error::msg(format!("{kind} {name} ({}): {e}", component.path)))?;
+    Ok(Capabilities::from_imports(imports, kind, name, component))
 }
 
 /// Components' capabilities by whether they're a tool, and name.
 type Components = BTreeMap<(bool, String), Capabilities>;
 
 /// One agent's own reach, a field per line.
-fn describe(name: &str, definition: &AgentDefinition, components: &Components) -> String {
+fn describe(
+    name: &str,
+    definition: &AgentDefinition,
+    components: &Components,
+    new: &BTreeMap<String, Vec<u8>>,
+) -> String {
     let provider = &components[&(false, definition.provider_name.clone())];
     let prompt = match &definition.system_prompt {
         None => format!("the default, {:?}", crate::DEFAULT_SYSTEM_PROMPT),
-        Some(text) => {
-            // On one line, so it can't pass for the lines below it.
-            let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            let mut short: String = words.chars().take(MAX_PROMPT).collect();
-            if short.len() < words.len() {
-                short.push('…');
-            }
-            format!("{short:?}")
-        }
+        // All of it, with line breaks escaped so it can't pass for the lines
+        // below it.
+        Some(text) => format!("{text:?}"),
     };
     let tools = if definition.tools.is_empty() {
         "none".to_string()
@@ -254,7 +265,13 @@ fn describe(name: &str, definition: &AgentDefinition, components: &Components) -
         definition
             .tools
             .keys()
-            .map(|name| format!("{name}: {}", components[&(true, name.clone())].summary()))
+            .map(|name| {
+                format!(
+                    "{name}{}: {}",
+                    if new.contains_key(name) { " (new)" } else { "" },
+                    components[&(true, name.clone())].summary()
+                )
+            })
             .collect::<Vec<_>>()
             .join("\n             ")
     };

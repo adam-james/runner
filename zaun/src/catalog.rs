@@ -31,12 +31,12 @@ struct RawEntry {
 }
 
 #[derive(Debug, serde::Serialize)]
-struct Entry {
-    name: String,
+pub(crate) struct Entry {
+    pub name: String,
     description: String,
     /// An OCI reference.
-    from: String,
-    sha256: String,
+    pub from: String,
+    pub sha256: String,
     manifest: toml::Table,
     /// The command that installs it.
     add: String,
@@ -140,15 +140,18 @@ fn matching<T>(items: Vec<T>, score: impl Fn(&T) -> Option<usize>) -> Vec<T> {
     found.into_iter().map(|(_, item)| item).collect()
 }
 
-pub async fn search(query: &str, config: &Path, catalog: Option<&Path>, json: bool) -> Result<()> {
-    let entries = match catalog {
-        None => parse(BUILT_IN)?,
-        Some(path) => {
-            let text = std::fs::read_to_string(path)
-                .with_context(|| format!("reading catalog {}", path.display()))?;
-            parse(&text).with_context(|| path.display().to_string())?
-        }
+/// The entries in the catalog at `path`, or the built-in one.
+pub(crate) fn load(path: Option<&Path>) -> Result<Vec<Entry>> {
+    let Some(path) = path else {
+        return parse(BUILT_IN);
     };
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("reading catalog {}", path.display()))?;
+    parse(&text).with_context(|| path.display().to_string())
+}
+
+pub async fn search(query: &str, config: &Path, catalog: Option<&Path>, json: bool) -> Result<()> {
+    let entries = load(catalog)?;
     let installed = match std::fs::read_to_string(config) {
         Ok(text) => host::review::tools(&text)
             .await

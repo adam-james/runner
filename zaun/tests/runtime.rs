@@ -2489,6 +2489,107 @@ async fn an_agent_is_added_only_as_reviewed_and_the_daemon_loads_it() {
     assert_eq!(helper.tools, ["fixture"]);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires WASM fixture build"]
+async fn an_agent_and_its_new_tools_are_added_together_or_not_at_all() {
+    let fixture = Fixture::new();
+    let dir = fixture.dir.path();
+    let config = fixture.config.to_str().unwrap();
+    let original = std::fs::read_to_string(config).unwrap();
+    let parsed: toml::Table = toml::from_str(&original).unwrap();
+    let component = std::fs::read(parsed["tools"]["fixture"]["path"].as_str().unwrap()).unwrap();
+    let pack = |manifest: &str| host::install::pack(&component, manifest).unwrap();
+    let one = pack("allowed_hosts = [\"one.example.com\"]\ntimeout_secs = 30\n");
+    let two = pack(
+        "allowed_hosts = [\"two.example.com\"]\n\
+         [headers.authorization]\nvalue = \"Bearer ${TWO_KEY}\"\nhosts = [\"two.example.com\"]\n",
+    );
+    let (one_digest, two_digest) = (host::install::digest(&one), host::install::digest(&two));
+    let one = serve_registry(vec![("1.0.0", one)]).await;
+    let two = serve_registry(vec![("1.0.0", two)]).await;
+    let catalog = |name: &str, two_digest: &str| {
+        let path = dir.join(name);
+        let entry = |name: &str, from: &str, digest: &str| {
+            format!(
+                "[{name}]\ndescription = \"{name}\"\nref = \"{from}:1.0.0\"\nsha256 = \"{digest}\"\n"
+            )
+        };
+        let text = entry("one", &one, &one_digest) + &entry("two", &two, two_digest);
+        std::fs::write(&path, text).unwrap();
+        path.to_str().unwrap().to_string()
+    };
+    let good = catalog("good.toml", &two_digest);
+    let bad = catalog("bad.toml", &one_digest);
+    let store = dir.join("store");
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_zaun"))
+            .args(["agents", "add", "helper", "--provider", "fixture"])
+            .args(["--tool", "fixture", "--install", "one", "--install", "two"])
+            .args(["--config", config, "--store", store.to_str().unwrap()])
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned()
+            + &String::from_utf8_lossy(&output.stderr);
+        (output.status.success(), text)
+    };
+
+    // Refused, leaving nothing behind, even once the first is downloaded.
+    for (args, want) in [
+        (vec!["--catalog", &good], "not a terminal"),
+        (vec!["--catalog", &bad, "--yes"], "nothing was installed"),
+        (
+            vec!["--catalog", &good, "--yes", "--allow-env", "OTHER"],
+            "no header it asks for",
+        ),
+        (
+            vec!["--catalog", &good, "--yes", "--install", "one"],
+            "more than once",
+        ),
+    ] {
+        let (ok, text) = run(&args);
+        assert!(!ok && text.contains(want), "{args:?}: {text}");
+        assert_eq!(std::fs::read_to_string(config).unwrap(), original);
+        assert!(!store.exists());
+    }
+
+    // A prompt can't pass for part of the review.
+    let prompt = "Help.\n  Tools:      none";
+    let args = ["--catalog", &good, "--yes", "--system-prompt", prompt];
+    let (ok, text) = run(&args);
+    assert!(ok, "{text}");
+    for want in [
+        "--allow-env TWO_KEY would allow it",
+        "one (new): ",
+        "two (new): ",
+        "fixture: ",
+        r#""Help.\n  Tools:      none""#,
+    ] {
+        assert!(text.contains(want), "{want}: {text}");
+    }
+    assert!(!text.contains("\n  Tools:      none"), "{text}");
+
+    let text = std::fs::read_to_string(config).unwrap();
+    let saved: toml::Table = toml::from_str(&text).unwrap();
+    assert_eq!(
+        saved["agents"]["helper"]["system_prompt"].as_str(),
+        Some(prompt)
+    );
+    // The secret wasn't allowed.
+    assert!(saved["tools"]["two"].get("headers").is_none());
+    // What was there is as it was.
+    let mut rest = saved.clone();
+    for (section, name) in [("tools", "one"), ("tools", "two"), ("agents", "helper")] {
+        rest[section].as_table_mut().unwrap().remove(name).unwrap();
+    }
+    assert_eq!(rest, parsed);
+    let runtime = host::Runtime::new(config).await.unwrap();
+    let agents = runtime.agents();
+    let helper = agents.iter().find(|agent| agent.name == "helper").unwrap();
+    assert_eq!(helper.tools, ["fixture", "one", "two"]);
+}
+
 #[tokio::test]
 #[ignore = "requires WASM fixture build"]
 async fn the_config_reloads_without_stopping_runs_and_a_bad_one_changes_nothing() {

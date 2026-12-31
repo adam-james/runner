@@ -192,7 +192,7 @@ The local CLI owns these steps for both the direct command and builder chat.
    grant is declined, show the resulting plan before final approval. Cancel,
    EOF or a rejected plan leaves the installed tools and config unchanged.
 3. **Apply.** Recheck that the config and selected artifacts still match the
-   review. If they changed, prepare a fresh review. Store the verified bytes
+   review. If they changed, stop without saving. Store the verified bytes
    and replace the config once, preserving unrelated settings and comments.
    A failed write must never leave a configured tool without its agent or an
    agent pointing at a missing file.
