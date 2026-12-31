@@ -25,6 +25,8 @@ pub struct Build {
     pub commit: String,
     /// What it was built for, like `refs/tags/v1.0.0`.
     pub git_ref: String,
+    /// The page of the run that built it, with its log while GitHub keeps it.
+    pub run: Option<String>,
 }
 
 /// The builds that `bundles` prove made the manifest with this digest. Any
@@ -88,6 +90,7 @@ fn verify(manifest_digest: &str, bundle: &Bundle) -> Result<Build> {
         )?,
         commit: claim(&claims.source_repository_digest, "commit")?,
         git_ref: claim(&claims.source_repository_ref, "branch or tag")?,
+        run: claims.run_invocation_uri.clone(),
     })
 }
 
@@ -179,6 +182,9 @@ pub(crate) mod tests {
             signer: SIGNER.into(),
             commit: "462878e9c8f507f191e2e2eecb3ad0fac1c516be".into(),
             git_ref: "refs/tags/weather-v0.1.1".into(),
+            run: Some(
+                "https://github.com/adam-james/zaun/actions/runs/52847772102/attempts/2".into(),
+            ),
         };
         assert_eq!(check(DIGEST, BUNDLE).unwrap(), [build]);
     }
@@ -275,6 +281,7 @@ pub(crate) mod tests {
             signer: signer.into(),
             commit: "c".into(),
             git_ref: "r".into(),
+            run: None,
         };
         let (a, b) = (build("a"), build("b"));
         assert_eq!(choose(vec![], None).unwrap(), None);

@@ -170,6 +170,34 @@ enum Tools {
         #[arg(long, value_name = "DIR")]
         allow_dir: Vec<String>,
     },
+    /// Update tools added from a registry to their newest version, keeping
+    /// what you've allowed and turned down. Asks about anything new a version
+    /// wants. No daemon needed; `config reload` loads them.
+    Update {
+        /// Tools by their names in the config; without any, every one that
+        /// came from a registry.
+        names: Vec<String>,
+        /// Only say which have newer versions.
+        #[arg(long, conflicts_with_all = ["yes", "signer", "unsigned"])]
+        check: bool,
+        /// Update without asking, but only tools that want no more access
+        /// and were built by the same workflow as before.
+        #[arg(long)]
+        yes: bool,
+        /// Accept this workflow as the one that builds it from now on. Needs
+        /// one NAME.
+        #[arg(long, value_name = "WORKFLOW")]
+        signer: Option<String>,
+        /// Accept a version with nothing to say who built it, even if
+        /// earlier ones had. Needs one NAME, and asks.
+        #[arg(long, conflicts_with_all = ["signer", "yes"])]
+        unsigned: bool,
+        #[arg(long, default_value = "zaun.toml")]
+        config: PathBuf,
+        /// Where installed components are kept, named by digest.
+        #[arg(long, default_value_os_t = zaun::install::default_store())]
+        store: PathBuf,
+    },
     /// Find a tool: the config's own first, then ones in a catalog that
     /// `tools add` can install, with what each may do. No daemon or network
     /// needed.
@@ -443,6 +471,31 @@ async fn main() -> Result<()> {
     }
     if let Command::Tools {
         command:
+            Tools::Update {
+                names,
+                check,
+                yes,
+                signer,
+                unsigned,
+                config,
+                store,
+            },
+    } = args.command
+    {
+        return zaun::update::update(zaun::update::Update {
+            names,
+            check,
+            yes,
+            signer,
+            unsigned,
+            config,
+            store,
+            data_dir: args.data_dir,
+        })
+        .await;
+    }
+    if let Command::Tools {
+        command:
             Tools::Pack {
                 component,
                 manifest,
@@ -525,7 +578,11 @@ async fn main() -> Result<()> {
         Command::Serve { .. }
         | Command::Tools {
             command:
-                Tools::Add { .. } | Tools::Search { .. } | Tools::Catalog { .. } | Tools::Pack { .. },
+                Tools::Add { .. }
+                | Tools::Update { .. }
+                | Tools::Search { .. }
+                | Tools::Catalog { .. }
+                | Tools::Pack { .. },
         }
         | Command::Agents {
             command: Agents::Add { .. },

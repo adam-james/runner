@@ -85,7 +85,11 @@ checks it before running anything in the tool, and shows what it says:
 ```
   Built by: github.com/example/forecast/.github/workflows/release.yml
   Built from: 462878e9c8f507f191e2e2eecb3ad0fac1c516be (refs/tags/v1.0.0)
+  Build log: https://github.com/example/forecast/actions/runs/1234567890/attempts/1
 ```
+
+The last is the run that built it. GitHub deletes old logs, so for an older
+version it may have none.
 
 - **Verified:** the signature, its certificate and its entry in Sigstore's
   public log are all good, and it's for this exact upload. The workflow is saved
@@ -105,7 +109,48 @@ zaun tools add forecast ghcr.io/example/forecast:1.0.0 \
 
 With `--yes` you still need `--sha256` or a digest too. Sigstore's keys are
 built into zaun, so when Sigstore changes them, newer tools are refused until
-you update zaun. A tool from a URL has no attestation to check.
+you update zaun. For a tool from a URL, who built it isn't checked, and it says so.
+
+### Updating
+
+`zaun tools update` moves tools that came from a registry to their newest
+version. Name some, or leave the names out for all of them:
+
+```bash
+zaun tools update --check     # only say what's newer
+zaun tools update forecast
+zaun config reload
+```
+
+It takes the highest version that isn't a pre-release, even if that's a new
+major version, and shows the same summary as `tools add`. Then it compares what
+the new version asks for with what the installed one did:
+
+- **What you allowed** stays allowed, and what the tool no longer asks for is
+  removed.
+- **What you turned down** stays out of the config, as long as the tool asks for
+  the same thing or less.
+- **Anything new**, such as another host, a secret or a directory, it asks about
+  one by one. That includes a different secret or directory from the one you
+  turned down. Say no and that part stays as it was.
+
+Your own settings, limits and comments stay. If the new version suggests another
+`timeout_secs`, `max_memory_mb` or `fresh_per_call`, it says so and leaves
+yours.
+
+It refuses a version that wasn't built by the saved [`signer`](#who-built-it).
+If the project really moved, name the tool and pass `--signer WORKFLOW` to
+accept the new one, or `--unsigned` for a version without an attestation, which
+also removes the saved `signer`.
+
+With `--yes` it doesn't ask, and updates only tools that want no more access and
+have a `signer` to compare with, or get one from `--signer`. It can't be used
+with `--unsigned`, which needs you to agree. If any tool
+couldn't be updated, the rest still are, and it exits with an error.
+
+An update changes the version of every agent that uses the tool, so it lists
+them: their schedules pause at the reload until you run
+`zaun schedules approve ID`.
 
 ### Publishing one
 

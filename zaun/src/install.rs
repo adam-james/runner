@@ -111,7 +111,13 @@ pub async fn add(add: Add) -> Result<()> {
     print!(
         "{}",
         highlight(
-            &summary(&request, &digest, checked, build.as_ref()),
+            &summary(
+                &request,
+                &digest,
+                checked,
+                published.is_some(),
+                build.as_ref()
+            ),
             color()
         )
     );
@@ -184,7 +190,13 @@ pub(crate) fn highlight(text: &str, color: bool) -> String {
 }
 
 /// What the tool is and asks for, one line each.
-fn summary(request: &Request, digest: &str, checked: &str, build: Option<&Build>) -> String {
+pub(crate) fn summary(
+    request: &Request,
+    digest: &str,
+    checked: &str,
+    from_registry: bool,
+    build: Option<&Build>,
+) -> String {
     let digest = digest.strip_prefix("sha256:").unwrap_or(digest);
     let mut out = format!(
         "  Purpose: {}\n{}  SHA-256: {digest} ({checked})\n",
@@ -197,8 +209,17 @@ fn summary(request: &Request, digest: &str, checked: &str, build: Option<&Build>
                 "  Built by: {}\n  Built from: {} ({})\n",
                 build.signer, build.commit, build.git_ref
             );
+            if let Some(run) = &build.run {
+                out += &format!("  Build log: {run}\n");
+            }
         }
-        None => out += "  Warning: nothing says who built it: it has no build attestation\n",
+        None if from_registry => {
+            out += "  Warning: nothing says who built it: no build attestation was found\n";
+        }
+        None => {
+            out += "  Warning: who built it wasn't checked, which only works for tools from a \
+                    registry\n";
+        }
     }
     for warning in &request.warnings {
         out += &format!("  Warning: {warning}\n");
@@ -272,7 +293,7 @@ pub fn pack(component: &Path, manifest: &Path, out: &Path) -> Result<()> {
 }
 
 /// Every env var the config's headers use, and which tables use it.
-fn env_users(config: &str) -> Result<BTreeMap<String, Vec<String>>> {
+pub(crate) fn env_users(config: &str) -> Result<BTreeMap<String, Vec<String>>> {
     let config: toml::Table = toml::from_str(config).context("parsing config")?;
     let mut users: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for kind in ["providers", "tools"] {
@@ -299,7 +320,7 @@ fn env_users(config: &str) -> Result<BTreeMap<String, Vec<String>>> {
     Ok(users)
 }
 
-fn env_of(grant: &Grant) -> Vec<String> {
+pub(crate) fn env_of(grant: &Grant) -> Vec<String> {
     match grant {
         Grant::Header { env_vars, .. } => env_vars.clone(),
         Grant::Dir { dir, .. } => host::install::env_vars(dir).unwrap_or_default(),
@@ -333,52 +354,17 @@ fn approve(
     }
     let mut approved = Vec::new();
     for grant in grants {
-        let (request, question, flagged, hint) = match grant {
-            Grant::Header {
-                name,
-                value,
-                hosts,
-                env_vars,
-            } => {
-                let mut request = format!("Secret: {name}: {value}  ->  {}", hosts.join(", "));
-                for env in env_vars {
-                    if let Some(users) = users.get(env) {
-                        request +=
-                            &format!("\n  Warning: {env} is already used by {}", users.join(", "));
-                    }
-                }
-                (
-                    request,
-                    format!("Send {} to {}?", env_vars.join(" and "), hosts.join(", ")),
-                    env_vars.iter().all(|env| add.allow_env.contains(env)),
-                    env_vars
-                        .iter()
-                        .map(|env| format!("--allow-env {env}"))
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                )
-            }
-            Grant::Dir {
-                dir,
-                resolved,
-                writable,
-            } => {
-                let place = match resolved {
-                    Some(resolved) if resolved != dir => format!("{dir} ({resolved})"),
-                    _ => dir.clone(),
-                };
-                let access = if *writable {
-                    "read, change, add and delete"
-                } else {
-                    "read"
-                };
-                (
-                    format!("Files: {access} everything under {place}"),
-                    format!("Let it {access} those files?"),
-                    add.allow_dir.contains(dir),
-                    format!("--allow-dir '{dir}'"),
-                )
-            }
+        let (request, question) = describe(grant, users);
+        let (flagged, hint) = match grant {
+            Grant::Header { env_vars, .. } => (
+                env_vars.iter().all(|env| add.allow_env.contains(env)),
+                env_vars
+                    .iter()
+                    .map(|env| format!("--allow-env {env}"))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            ),
+            Grant::Dir { dir, .. } => (add.allow_dir.contains(dir), format!("--allow-dir '{dir}'")),
         };
         println!("\n{}", highlight(&printable(&request), color()));
         if flagged {
@@ -394,6 +380,48 @@ fn approve(
         approved.push(grant.clone());
     }
     Ok(approved)
+}
+
+/// What a grant would give a tool, and the question to ask about it. `users`
+/// is what else in the config uses each env var.
+pub(crate) fn describe(grant: &Grant, users: &BTreeMap<String, Vec<String>>) -> (String, String) {
+    match grant {
+        Grant::Header {
+            name,
+            value,
+            hosts,
+            env_vars,
+        } => {
+            let mut request = format!("Secret: {name}: {value}  ->  {}", hosts.join(", "));
+            for env in env_vars {
+                if let Some(users) = users.get(env) {
+                    request +=
+                        &format!("\n  Warning: {env} is already used by {}", users.join(", "));
+                }
+            }
+            let question = format!("Send {} to {}?", env_vars.join(" and "), hosts.join(", "));
+            (request, question)
+        }
+        Grant::Dir {
+            dir,
+            resolved,
+            writable,
+        } => {
+            let place = match resolved {
+                Some(resolved) if resolved != dir => format!("{dir} ({resolved})"),
+                _ => dir.clone(),
+            };
+            let access = if *writable {
+                "read, change, add and delete"
+            } else {
+                "read"
+            };
+            (
+                format!("Files: {access} everything under {place}"),
+                format!("Let it {access} those files?"),
+            )
+        }
+    }
 }
 
 pub(crate) fn ask(question: &str) -> Result<bool> {
@@ -539,14 +567,14 @@ pub(crate) async fn fetch(client: &reqwest::Client, url: &Url, max: u64) -> Resu
 }
 
 /// Where a component is kept: `<store>/sha256-<hex>.wasm`.
-fn stored_path(store: &Path, digest: &str) -> Result<PathBuf> {
+pub(crate) fn stored_path(store: &Path, digest: &str) -> Result<PathBuf> {
     let store =
         std::path::absolute(store).with_context(|| format!("resolving {}", store.display()))?;
     Ok(store.join(format!("{}.wasm", digest.replace(':', "-"))))
 }
 
 /// Saves `bytes` at `path`, unless they're already there.
-fn store(path: &Path, digest: &str, bytes: &[u8]) -> Result<()> {
+pub(crate) fn store(path: &Path, digest: &str, bytes: &[u8]) -> Result<()> {
     if std::fs::read(path).is_ok_and(|existing| host::install::digest(&existing) == digest) {
         return Ok(());
     }
@@ -835,20 +863,27 @@ mod tests {
             env_vars: vec![env.into()],
         };
         request.grants = vec![header("ONE"), header("TWO")];
-        let text = summary(&request, "sha256:ab", "not checked", None);
+        let text = summary(&request, "sha256:ab", "not checked", true, None);
         assert!(
             text.contains("  Warning: nothing says who built it"),
             "{text}"
+        );
+        let from_url = summary(&request, "sha256:ab", "not checked", false, None);
+        assert!(
+            from_url.contains("  Warning: who built it wasn't checked, which only works for tools from a registry\n")
+                && !from_url.contains("attestation"),
+            "{from_url}"
         );
         let build = Build {
             signer: "github.com/o/r/.github/workflows/w.yml".into(),
             commit: "c0ffee".into(),
             git_ref: "refs/tags/v1".into(),
+            run: Some("https://github.com/o/r/actions/runs/1".into()),
         };
-        let built = summary(&request, "sha256:ab", "not checked", Some(&build));
+        let built = summary(&request, "sha256:ab", "not checked", true, Some(&build));
         assert!(
             built.contains(
-                "  Built by: github.com/o/r/.github/workflows/w.yml\n  Built from: c0ffee (refs/tags/v1)\n"
+                "  Built by: github.com/o/r/.github/workflows/w.yml\n  Built from: c0ffee (refs/tags/v1)\n  Build log: https://github.com/o/r/actions/runs/1\n"
             ) && !built.contains("nothing says who"),
             "{built}"
         );
@@ -862,7 +897,7 @@ mod tests {
             resolved: None,
             writable: true,
         }];
-        let files = summary(&request, "sha256:ab", "not checked", None);
+        let files = summary(&request, "sha256:ab", "not checked", true, None);
         assert!(
             files.contains("\n  Secrets: none\n  Files:   /notes (read and write)\n"),
             "{files}"
