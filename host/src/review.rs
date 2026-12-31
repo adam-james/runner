@@ -76,6 +76,20 @@ pub async fn agent(text: &str, agent: &str) -> Result<String> {
     Ok(out)
 }
 
+/// Checks the provider `name`'s component file in the config `text`: that it
+/// can be read, matches its pinned SHA-256 and is a component. `agent` only
+/// covers the providers its agent uses, but the daemon loads them all.
+pub async fn provider(text: &str, name: &str) -> Result<()> {
+    let config: ZaunConfig =
+        toml::from_str(text).map_err(|e| Error::msg(format!("parsing config: {e}")))?;
+    let provider = config
+        .providers
+        .get(name)
+        .ok_or_else(|| Error::msg(format!("no provider named '{name}'")))?;
+    read(ComponentKind::Provider, name, &provider.component).await?;
+    Ok(())
+}
+
 /// A provider in a config.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Provider {

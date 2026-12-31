@@ -137,7 +137,7 @@ pub async fn init_asking(
 
     // Such as for a name that can't be one, before asking more.
     if is_new {
-        review(&new, &shown).await?;
+        review(&new, &name, &shown).await?;
     }
 
     // One that's already there keeps its model, or its lack of one: then the
@@ -157,7 +157,7 @@ pub async fn init_asking(
         };
     }
     // As the daemon will read it.
-    review(&new, &shown).await?;
+    review(&new, &name, &shown).await?;
     let same = |a: &str, b: &str| configured(a).ok() == configured(b).ok();
     if new == text || (example && same(&new, BASE)) {
         println!("{shown} already has it, so there's nothing to save.");
@@ -191,12 +191,14 @@ pub async fn init_asking(
     next(&shown, &new, &name, &is_set)
 }
 
-/// Checks the config `text` as the daemon would.
-async fn review(text: &str, shown: &str) -> Result<()> {
-    host::review::agent(text, host::DEFAULT_AGENT)
-        .await
-        .map_err(|e| anyhow::anyhow!("the daemon couldn't load {shown}: {e}. No changes saved."))?;
-    Ok(())
+/// Checks the config `text`, its default agent and the provider `name`, as
+/// the daemon would.
+async fn review(text: &str, name: &str, shown: &str) -> Result<()> {
+    let checked = match host::review::agent(text, host::DEFAULT_AGENT).await {
+        Ok(_) => host::review::provider(text, name).await,
+        Err(e) => Err(e),
+    };
+    checked.map_err(|e| anyhow::anyhow!("the daemon couldn't load {shown}: {e}. No changes saved."))
 }
 
 enum Choice {
@@ -287,15 +289,22 @@ fn stopped() -> Result<()> {
 /// What to do once the config is as it should be.
 fn next(shown: &str, text: &str, name: &str, is_set: &impl Fn(&str) -> bool) -> Result<()> {
     let found = configured(text).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let chosen = provider(text, name)?;
     if let Some((of, _)) = &found.default_agent
         && *of != name
     {
         println!(
             "The default agent uses {of}. For an agent that uses this one: \
-             `zaun agents add NAME --provider {name}`."
+             `zaun agents add NAME --provider {name}{}`.",
+            // Without a model of its own, each agent has to say which.
+            if chosen.model.is_none() {
+                " --model MODEL"
+            } else {
+                ""
+            }
         );
     }
-    let needed = provider(text, name)?.env_vars;
+    let needed = chosen.env_vars;
     if !needed.is_empty() {
         println!(
             "The daemon reads {} when it starts, so set it there too.",
@@ -490,6 +499,19 @@ mod tests {
         let done = setup.run(&["3", "1", "new", "", "y"]).await;
         let error = done.result.unwrap_err().to_string();
         assert!(error.contains("ANTHROPIC_API_KEY"), "{error}");
+        assert_eq!(done.config, Some(text));
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_component_is_refused_even_if_the_default_agent_uses_another() {
+        let setup = Setup::new(&[]);
+        let text = existing(&setup);
+        setup.write(&text);
+        let built = setup.target().join("wasm32-wasip2/release/ollama.wasm");
+        std::fs::write(built, "not a component").unwrap();
+        let done = setup.run(&["3", OLLAMA, "", "y"]).await;
+        let error = done.result.unwrap_err().to_string();
+        assert!(error.contains("ollama.wasm"), "{error}");
         assert_eq!(done.config, Some(text));
     }
 
