@@ -15,7 +15,17 @@ use crate::{AgentDefinition, ComponentConfig, ZaunConfig};
 /// compiling anything, and describes what `agent` could reach. Component
 /// files are read, and must match their pinned SHA-256.
 pub async fn agent(text: &str, agent: &str) -> Result<String> {
-    agent_with(text, agent, &BTreeMap::new()).await
+    Ok(agent_with(text, agent, &BTreeMap::new()).await?.text)
+}
+
+/// What an agent could reach, and exactly which files that was read from.
+/// Two are equal only if both are the same, so a rebuilt component that
+/// reaches the same things still counts as changed.
+#[derive(Debug, PartialEq)]
+pub struct Review {
+    pub text: String,
+    /// Each component's SHA-256, from the same read as its access.
+    digests: BTreeMap<(bool, String), String>,
 }
 
 /// `agent`, with the bytes of tools that aren't saved yet, by name. They're
@@ -24,7 +34,7 @@ pub async fn agent_with(
     text: &str,
     agent: &str,
     new: &BTreeMap<String, Vec<u8>>,
-) -> Result<String> {
+) -> Result<Review> {
     let config: ZaunConfig =
         toml::from_str(text).map_err(|e| Error::msg(format!("parsing config: {e}")))?;
     let agents = crate::resolve_agents(&config)?;
@@ -43,12 +53,21 @@ pub async fn agent_with(
             .map(|(tool, component)| (ComponentKind::Tool, tool, component)),
     );
     let mut components = Components::new();
+    let mut digests = BTreeMap::new();
     for (kind, name, component) in needed {
-        let caps = match new.get(name).filter(|_| kind == ComponentKind::Tool) {
-            Some(bytes) => examine(kind, name, component, bytes)?,
-            None => read(kind, name, component).await?.1,
+        let key = (kind == ComponentKind::Tool, name.clone());
+        let (digest, caps) = match new.get(name).filter(|_| key.0) {
+            Some(bytes) => (
+                crate::audit::digest(bytes),
+                examine(kind, name, component, bytes)?,
+            ),
+            None => {
+                let (bytes, caps) = read(kind, name, component).await?;
+                (crate::audit::digest(&bytes), caps)
+            }
         };
-        components.insert((kind == ComponentKind::Tool, name.clone()), caps);
+        digests.insert(key.clone(), digest);
+        components.insert(key, caps);
     }
     let mut out = describe(agent, definition, &components, new);
 
@@ -83,7 +102,7 @@ pub async fn agent_with(
         list(headers.into_iter().collect()),
         list(files.into_iter().collect()),
     );
-    Ok(out)
+    Ok(Review { text: out, digests })
 }
 
 /// Checks the provider `name`'s component file in the config `text`: that it

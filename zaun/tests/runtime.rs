@@ -2592,6 +2592,56 @@ async fn an_agent_and_its_new_tools_are_added_together_or_not_at_all() {
 
 #[tokio::test]
 #[ignore = "requires WASM fixture build"]
+async fn a_component_that_changes_during_the_review_is_not_what_was_approved() {
+    let fixture = Fixture::new();
+    let original = std::fs::read_to_string(&fixture.config).unwrap();
+    let parsed: toml::Table = toml::from_str(&original).unwrap();
+    for section in ["providers", "tools"] {
+        // Its own copy, which nothing pins.
+        let built = parsed[section]["fixture"]["path"].as_str().unwrap();
+        let copy = fixture.dir.path().join(format!("{section}.wasm"));
+        std::fs::copy(built, &copy).unwrap();
+        let text = original.replace(built, copy.to_str().unwrap());
+        std::fs::write(&fixture.config, &text).unwrap();
+        let add = |name: &str| zaun::agents::Add {
+            name: name.into(),
+            provider: "fixture".into(),
+            model: None,
+            tools: vec!["fixture".into()],
+            install: vec![],
+            catalog: None,
+            store: fixture.dir.path().join("store"),
+            data_dir: fixture.dir.path().join("service"),
+            allow: Default::default(),
+            system_prompt: None,
+            include_date: false,
+            max_tokens: None,
+            max_model_calls: None,
+            config: fixture.config.clone(),
+        };
+        // An empty custom section: other bytes, but the same access.
+        let error = zaun::agents::add_asking(add("helper"), |_| {
+            let mut bytes = std::fs::read(&copy).unwrap();
+            bytes.extend([0, 2, 1, b'x']);
+            std::fs::write(&copy, bytes).unwrap();
+            Ok(true)
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("changed in the meantime"), "{error}");
+        assert_eq!(std::fs::read_to_string(&fixture.config).unwrap(), text);
+
+        // The changed file is fine once it's what was reviewed.
+        zaun::agents::add_asking(add("helper"), |_| Ok(true))
+            .await
+            .unwrap();
+        assert_ne!(std::fs::read_to_string(&fixture.config).unwrap(), text);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires WASM fixture build"]
 async fn the_config_reloads_without_stopping_runs_and_a_bad_one_changes_nothing() {
     let fixture = Fixture::new();
     let data = fixture.dir.path().join("service");

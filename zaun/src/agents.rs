@@ -11,6 +11,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use host::install::printable;
+use host::review::Review;
 
 use crate::catalog::{self, Entry};
 use crate::install::{
@@ -42,6 +43,19 @@ pub struct Add {
 }
 
 pub async fn add(add: Add) -> Result<()> {
+    // Before downloading what nobody could then approve.
+    if !add.install.is_empty() && !add.allow.yes {
+        check_terminal()?;
+    }
+    add_asking(add, |question| {
+        check_terminal()?;
+        ask(question)
+    })
+    .await
+}
+
+/// `add`, asking with `ask` unless `--yes` was given.
+pub async fn add_asking(add: Add, mut ask: impl FnMut(&str) -> Result<bool>) -> Result<()> {
     let read_config = || {
         std::fs::read_to_string(&add.config)
             .with_context(|| format!("reading config {}", add.config.display()))
@@ -60,9 +74,6 @@ pub async fn add(add: Add) -> Result<()> {
         &BTreeMap::new(),
     )
     .await?;
-    if !entries.is_empty() && !add.allow.yes {
-        check_terminal()?;
-    }
 
     // Downloaded before any question, so a failure costs no answers.
     let mut tools = Vec::new();
@@ -92,7 +103,12 @@ pub async fn add(add: Add) -> Result<()> {
         // With the tools before it, which may use the same secret.
         let users = env_users(&text)?;
         let grants = approve(&tool.request.grants, &add.allow, &users, |question| {
-            add.allow.ask(question)
+            // Nobody to ask: only what the flags allow.
+            if add.allow.yes {
+                Ok(false)
+            } else {
+                ask(question)
+            }
         })?;
         println!();
         let table = tool.table(&grants)?;
@@ -103,7 +119,7 @@ pub async fn add(add: Add) -> Result<()> {
     }
     text = insert(&text, &add.name, table.clone()).with_context(|| config.clone())?;
     let reviewed = review(&text, &add.name, &config, &new).await?;
-    print!("{}", highlight(&printable(&reviewed), color()));
+    print!("{}", highlight(&printable(&reviewed.text), color()));
     // The review has it in full, quoted; as TOML its lines could pass for
     // other settings.
     let mut shown = table;
@@ -118,7 +134,6 @@ pub async fn add(add: Add) -> Result<()> {
         }
     );
     if !add.allow.yes {
-        check_terminal()?;
         let question = match &tools[..] {
             [] => format!("Add agent '{}'?", add.name),
             [tool] => format!("Add agent '{}' and tool '{}'?", add.name, tool.name),
@@ -130,7 +145,8 @@ pub async fn add(add: Add) -> Result<()> {
         }
     }
 
-    // Either may have been edited while the questions were open.
+    // Either may have been edited while the questions were open. A file that
+    // changed isn't the one reviewed, even if it reaches the same things.
     if read_config()? != original || review(&text, &add.name, &config, &new).await? != reviewed {
         bail!("{config} or a component it uses changed in the meantime; nothing was added");
     }
@@ -156,7 +172,7 @@ async fn review(
     name: &str,
     config: &str,
     new: &BTreeMap<String, Vec<u8>>,
-) -> Result<String> {
+) -> Result<Review> {
     host::review::agent_with(text, name, new)
         .await
         .map_err(|e| anyhow::anyhow!("{config} with this agent: {e}"))
@@ -236,8 +252,7 @@ fn agent_table(add: &Add) -> Result<toml_edit::Table> {
         table.insert("max_model_calls", toml_edit::value(i64::from(calls)));
     }
     if let Some(prompt) = &add.system_prompt {
-        let prompt = prompt.trim();
-        if prompt.is_empty() {
+        if prompt.trim().is_empty() {
             bail!("the system prompt is empty; leave it out to use the default");
         }
         table.insert("system_prompt", toml_edit::value(prompt));
@@ -306,7 +321,7 @@ mod tests {
         assert_eq!(notes["tools"].as_array().unwrap().len(), 2);
         assert_eq!(
             notes["system_prompt"].as_str(),
-            Some("Keep notes.\nBe \"brief\".")
+            Some("  Keep notes.\nBe \"brief\".\n")
         );
         assert_eq!(notes["include_date"].as_bool(), Some(true));
         assert_eq!(notes["max_model_calls"].as_integer(), Some(5));
