@@ -1,5 +1,5 @@
-//! `zaun tools add`: get a tool component from an OCI registry or a URL, show what the manifest
-//! inside it asks for, and add it to the config with what was approved.
+//! `zaun tools add`: get a tool component from an OCI registry, show what the
+//! manifest inside it asks for, and add it to the config with what was approved.
 //! `zaun tools pack` puts the manifest there. Both work without the
 //! daemon, which loads the tool on `zaun config reload`.
 
@@ -9,12 +9,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use futures_util::StreamExt;
 use host::install::{Grant, Request, printable};
 use reqwest::Url;
 
 use crate::attest::{self, Build};
-use crate::oci::Registry;
+use crate::oci::{Reference, Registry};
 
 /// The largest component accepted. Bundled tools are a few MiB; an
 /// interpreter like the python tool is far bigger.
@@ -23,7 +22,7 @@ const MAX_REDIRECTS: usize = 5;
 
 pub struct Add {
     pub name: String,
-    /// An OCI reference or a URL.
+    /// An OCI reference.
     pub from: String,
     /// Without one, or a digest in the reference, whatever was downloaded
     /// and approved is pinned.
@@ -48,8 +47,8 @@ pub fn default_store() -> PathBuf {
 }
 
 pub async fn add(add: Add) -> Result<()> {
-    let from = Source::parse(&add.from)?;
-    if add.yes && add.sha256.is_none() && !from.is_pinned() {
+    let from = Reference::parse(&add.from)?;
+    if add.yes && add.sha256.is_none() && from.digest().is_none() {
         bail!(
             "--yes needs --sha256, or a reference with a digest: otherwise nobody checks what \
              was downloaded"
@@ -65,9 +64,6 @@ pub async fn add(add: Add) -> Result<()> {
         .as_deref()
         .map(attest::normalize_signer)
         .transpose()?;
-    if signer.is_some() && matches!(from, Source::Url(_)) {
-        bail!("--signer needs a tool in a registry: a URL has nowhere to keep an attestation");
-    }
     let read_config = || {
         std::fs::read_to_string(&add.config)
             .with_context(|| format!("reading config {}", add.config.display()))
@@ -78,7 +74,9 @@ pub async fn add(add: Add) -> Result<()> {
     insert(&text, &add.name, toml_edit::Table::new()).with_context(|| config.clone())?;
     let users = env_users(&text)?;
 
-    let (bytes, published) = from.pull().await?;
+    let registry = Registry::new(&from)?;
+    let pulled = registry.pull().await?;
+    let (bytes, manifest) = (pulled.bytes, pulled.manifest_digest);
     let digest = host::install::digest(&bytes);
     if let Some(expected) = &expected
         && *expected != digest
@@ -86,22 +84,17 @@ pub async fn add(add: Add) -> Result<()> {
         bail!("{from} is {digest}, not the {expected} you asked for; nothing was installed");
     }
     // Before anything in it runs, which `inspect` does to ask what it is.
-    let build = match &published {
-        Some((registry, manifest)) => {
-            let bundles = registry.attestations(manifest).await?;
-            attest::builds(manifest, &bundles)
-                .and_then(|builds| attest::choose(builds, signer.as_deref()))
-                .with_context(|| format!("{from}; nothing was installed"))?
-        }
-        None => None,
-    };
+    let bundles = registry.attestations(&manifest).await?;
+    let build = attest::builds(&manifest, &bundles)
+        .and_then(|builds| attest::choose(builds, signer.as_deref()))
+        .with_context(|| format!("{from}; nothing was installed"))?;
     let path = stored_path(&add.store, &digest)?;
     let request = host::install::inspect(&add.name, &path, bytes.clone(), &add.data_dir)
         .await
         .map_err(|e| anyhow::anyhow!("{from}: {e}"))?;
     let checked = if expected.is_some() {
         "matches --sha256"
-    } else if from.is_pinned() {
+    } else if from.digest().is_some() {
         "matches the reference's digest"
     } else {
         "not checked; pinned once added"
@@ -111,13 +104,7 @@ pub async fn add(add: Add) -> Result<()> {
     print!(
         "{}",
         highlight(
-            &summary(
-                &request,
-                &digest,
-                checked,
-                published.is_some(),
-                build.as_ref()
-            ),
+            &summary(&request, &digest, checked, build.as_ref()),
             color()
         )
     );
@@ -133,7 +120,7 @@ pub async fn add(add: Add) -> Result<()> {
     let table = tool_table(
         &path,
         &digest,
-        from.reference(),
+        Some(from.to_string()),
         build.map(|build| build.signer),
         &request.approve(&approved),
     )?;
@@ -194,7 +181,6 @@ pub(crate) fn summary(
     request: &Request,
     digest: &str,
     checked: &str,
-    from_registry: bool,
     build: Option<&Build>,
 ) -> String {
     let digest = digest.strip_prefix("sha256:").unwrap_or(digest);
@@ -213,13 +199,7 @@ pub(crate) fn summary(
                 out += &format!("  Build log: {run}\n");
             }
         }
-        None if from_registry => {
-            out += "  Warning: nothing says who built it: no build attestation was found\n";
-        }
-        None => {
-            out += "  Warning: who built it wasn't checked, which only works for tools from a \
-                    registry\n";
-        }
+        None => out += "  Warning: nothing says who built it: no build attestation was found\n",
     }
     for warning in &request.warnings {
         out += &format!("  Warning: {warning}\n");
@@ -439,71 +419,7 @@ pub(crate) fn ask_on(out: &mut impl Write, question: &str) -> Result<bool> {
     ))
 }
 
-/// Where a tool is published.
-pub(crate) enum Source {
-    Oci(crate::oci::Reference),
-    Url(Url),
-}
-
-impl Source {
-    pub(crate) fn parse(text: &str) -> Result<Self> {
-        if text.contains("://") {
-            parse_url(text).map(Self::Url)
-        } else {
-            crate::oci::Reference::parse(text).map(Self::Oci)
-        }
-    }
-
-    pub(crate) async fn fetch(&self) -> Result<Vec<u8>> {
-        Ok(self.pull().await?.0)
-    }
-
-    /// The component and, if it's from a registry, that and its manifest's
-    /// digest, to ask what else is there.
-    async fn pull(&self) -> Result<(Vec<u8>, Option<(Registry, String)>)> {
-        match self {
-            Self::Oci(reference) => {
-                let registry = Registry::new(reference)?;
-                let pulled = registry.pull().await?;
-                Ok((pulled.bytes, Some((registry, pulled.manifest_digest))))
-            }
-            Self::Url(url) => Ok((fetch(&client()?, url, MAX_COMPONENT).await?, None)),
-        }
-    }
-
-    /// Whether it names exact content, not just a place whose content can
-    /// change.
-    fn is_pinned(&self) -> bool {
-        matches!(self, Self::Oci(reference) if reference.digest().is_some())
-    }
-
-    /// The reference kept in the config, so later versions can be found.
-    fn reference(&self) -> Option<String> {
-        match self {
-            Self::Oci(reference) => Some(reference.to_string()),
-            Self::Url(_) => None,
-        }
-    }
-}
-
-impl std::fmt::Display for Source {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Oci(reference) => reference.fmt(f),
-            Self::Url(url) => url.fmt(f),
-        }
-    }
-}
-
-/// HTTPS, or plain HTTP to this machine for tools served locally.
-pub(crate) fn parse_url(text: &str) -> Result<Url> {
-    let url = Url::parse(text).with_context(|| format!("'{text}' isn't a URL"))?;
-    if url.scheme() != "https" && !is_local_http(&url) {
-        bail!("{url}: only https:// URLs, or http:// to localhost, are accepted");
-    }
-    Ok(url)
-}
-
+/// Plain HTTP to this machine, for tools served locally.
 fn is_local_http(url: &Url) -> bool {
     url.scheme() == "http" && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
 }
@@ -530,7 +446,7 @@ pub fn http_client() -> reqwest::ClientBuilder {
 }
 
 pub(crate) fn client() -> Result<reqwest::Client> {
-    // Follows redirects, as release downloads usually redirect to a CDN.
+    // Follows redirects, as registries usually redirect downloads to a CDN.
     let policy = reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= MAX_REDIRECTS {
             attempt.error("too many redirects")
@@ -545,29 +461,6 @@ pub(crate) fn client() -> Result<reqwest::Client> {
         .connect_timeout(Duration::from_secs(30))
         .timeout(Duration::from_secs(10 * 60))
         .build()?)
-}
-
-pub(crate) async fn fetch(client: &reqwest::Client, url: &Url, max: u64) -> Result<Vec<u8>> {
-    let response = client
-        .get(url.clone())
-        .send()
-        .await
-        .with_context(|| format!("downloading {url}"))?
-        .error_for_status()
-        .with_context(|| format!("downloading {url}"))?;
-    if response.content_length().is_some_and(|length| length > max) {
-        bail!("{url} is larger than the {max}-byte limit");
-    }
-    let mut body = Vec::new();
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.with_context(|| format!("downloading {url}"))?;
-        if body.len() as u64 + chunk.len() as u64 > max {
-            bail!("{url} is larger than the {max}-byte limit");
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
 }
 
 /// Where a component is kept: `<store>/sha256-<hex>.wasm`.
@@ -688,26 +581,6 @@ mod tests {
 
     fn url(text: &str) -> Url {
         Url::parse(text).unwrap()
-    }
-
-    #[test]
-    fn urls_must_be_https_or_local() {
-        for ok in [
-            "https://example.com/t.wasm",
-            "http://localhost:8000/t.wasm",
-            "http://127.0.0.1/t.wasm",
-            "http://[::1]/t.wasm",
-        ] {
-            assert!(parse_url(ok).is_ok(), "{ok}");
-        }
-        for bad in [
-            "http://example.com/t.wasm",
-            "file:///etc/passwd",
-            "ftp://x/t.wasm",
-            "t.wasm",
-        ] {
-            assert!(parse_url(bad).is_err(), "{bad}");
-        }
     }
 
     #[test]
@@ -867,16 +740,10 @@ mod tests {
             env_vars: vec![env.into()],
         };
         request.grants = vec![header("ONE"), header("TWO")];
-        let text = summary(&request, "sha256:ab", "not checked", true, None);
+        let text = summary(&request, "sha256:ab", "not checked", None);
         assert!(
             text.contains("  Warning: nothing says who built it"),
             "{text}"
-        );
-        let from_url = summary(&request, "sha256:ab", "not checked", false, None);
-        assert!(
-            from_url.contains("  Warning: who built it wasn't checked, which only works for tools from a registry\n")
-                && !from_url.contains("attestation"),
-            "{from_url}"
         );
         let build = Build {
             signer: "github.com/o/r/.github/workflows/w.yml".into(),
@@ -884,7 +751,7 @@ mod tests {
             git_ref: "refs/tags/v1".into(),
             run: Some("https://github.com/o/r/actions/runs/1".into()),
         };
-        let built = summary(&request, "sha256:ab", "not checked", true, Some(&build));
+        let built = summary(&request, "sha256:ab", "not checked", Some(&build));
         assert!(
             built.contains(
                 "  Built by: github.com/o/r/.github/workflows/w.yml\n  Built from: c0ffee (refs/tags/v1)\n  Build log: https://github.com/o/r/actions/runs/1\n"
@@ -901,7 +768,7 @@ mod tests {
             resolved: None,
             writable: true,
         }];
-        let files = summary(&request, "sha256:ab", "not checked", true, None);
+        let files = summary(&request, "sha256:ab", "not checked", None);
         assert!(
             files.contains("\n  Secrets: none\n  Files:   /notes (read and write)\n"),
             "{files}"

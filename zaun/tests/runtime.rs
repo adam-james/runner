@@ -2051,27 +2051,7 @@ async fn every_current_agent_version_is_readable_before_any_run_uses_it() {
     assert!(client.agent_version(&old).await.is_ok());
 }
 
-/// Serves `body` for every request, on a port of its own.
-fn serve_file(body: Vec<u8>) -> String {
-    use std::io::{Read, Write};
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/tool.wasm", listener.local_addr().unwrap());
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let mut stream = stream.unwrap();
-            let _ = stream.read(&mut [0; 4096]);
-            let _ = write!(
-                stream,
-                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = stream.write_all(&body);
-        }
-    });
-    url
-}
-
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires WASM fixture build"]
 async fn a_packed_tool_installs_with_only_what_was_allowed() {
     let fixture = Fixture::new();
@@ -2106,7 +2086,8 @@ async fn a_packed_tool_installs_with_only_what_was_allowed() {
     let (ok, text) = run(&["pack", component, manifest.to_str().unwrap(), "-o", packed]);
     assert!(ok, "{text}");
     let digest = text.split_whitespace().next().unwrap().to_string();
-    let url = serve_file(std::fs::read(packed).unwrap());
+    let bytes = std::fs::read(packed).unwrap();
+    let from = format!("{}:1.0.0", serve_registry(vec![("1.0.0", bytes)]).await);
     let config = fixture.config.to_str().unwrap();
 
     // Refused, leaving nothing behind.
@@ -2120,14 +2101,14 @@ async fn a_packed_tool_installs_with_only_what_was_allowed() {
             "no header it asks for",
         ),
     ] {
-        let (ok, text) = run(&[&["add", "new", &url, "--config", config], &args[..]].concat());
+        let (ok, text) = run(&[&["add", "new", &from, "--config", config], &args[..]].concat());
         assert!(!ok && text.contains(want), "{args:?}: {text}");
         assert_eq!(std::fs::read_to_string(&fixture.config).unwrap(), original);
         assert!(!home.join(".zaun/components").exists());
     }
 
     let add = ["--config", config, "--yes", "--sha256", &digest];
-    let (ok, text) = run(&[&["add", "bare", &url], &add[..]].concat());
+    let (ok, text) = run(&[&["add", "bare", &from], &add[..]].concat());
     assert!(ok, "{text}");
     assert!(
         text.contains("authorization: Bearer ${FORECAST_KEY}  ->  api.example.com"),
@@ -2139,6 +2120,7 @@ async fn a_packed_tool_installs_with_only_what_was_allowed() {
     };
     let bare = tools()["bare"].clone();
     assert_eq!(bare["sha256"].as_str(), Some(digest.as_str()));
+    assert_eq!(bare["source"].as_str(), Some(from.as_str()));
     assert!(bare.get("headers").is_none() && bare.get("dir").is_none());
 
     // The daemon loads it, until the stored file changes.
@@ -2154,7 +2136,7 @@ async fn a_packed_tool_installs_with_only_what_was_allowed() {
         "--allow-dir",
         "${HOME}/notes",
     ];
-    let (ok, text) = run(&[&["add", "full", &url], &add[..], &allow[..]].concat());
+    let (ok, text) = run(&[&["add", "full", &from], &add[..], &allow[..]].concat());
     assert!(ok, "{text}");
     let full = tools()["full"].clone();
     assert_eq!(full["dir"].as_str(), Some("${HOME}/notes"));
@@ -2362,7 +2344,7 @@ async fn a_tool_updates_without_getting_more_than_it_had() {
     assert!(!ok && text.contains("missing or changed"), "{text}");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires WASM fixture build"]
 async fn a_catalog_written_from_a_tool_finds_it_until_it_is_installed() {
     let fixture = Fixture::new();
@@ -2389,10 +2371,11 @@ async fn a_catalog_written_from_a_tool_finds_it_until_it_is_installed() {
     let packed = dir.join("packed.wasm");
     let packed = packed.to_str().unwrap();
     run(&["pack", component, manifest.to_str().unwrap(), "-o", packed]);
-    let url = serve_file(std::fs::read(packed).unwrap());
+    let bytes = std::fs::read(packed).unwrap();
+    let from = format!("{}:1.0.0", serve_registry(vec![("1.0.0", bytes)]).await);
     let catalog = dir.join("catalog.toml");
     let catalog = catalog.to_str().unwrap();
-    run(&["catalog", "published", &url, "--catalog", catalog]);
+    run(&["catalog", "published", &from, "--catalog", catalog]);
 
     let search = |query: &str| -> serde_json::Value {
         let args = [

@@ -24,10 +24,9 @@ to GHCR (#116). In order, what's left:
    and saves the workflow as the tool's `signer`. See
    [Who built it](docs/tools.md#who-built-it).
 4. ~~`zaun tools update`.~~ Done: see [Updating](docs/tools.md#updating).
-5. **Registries only.** Remove installing from URLs and `url` catalog entries;
-   tools already installed keep working. Stop creating GitHub releases, and drop
-   the workflow's `contents: write`. Decide whether plain HTTP to localhost
-   stays.
+5. ~~Registries only.~~ Done: tools install only from OCI registries, and
+   releasing one no longer creates a GitHub release. Plain HTTP stays for
+   registries on `localhost`, for testing.
 6. **Delete the old GitHub releases**, the eight `v0.1.0` ones and their tags,
    once every tool installs from GHCR and the catalog has no URLs. This can't be
    undone and breaks old install commands, so list them and ask first. Keep the

@@ -39,6 +39,9 @@ impl Reference {
     /// says which tool was meant.
     pub fn parse(text: &str) -> Result<Self> {
         const FORM: &str = "write it as REGISTRY/NAME:VERSION, like ghcr.io/owner/weather:0.1.0";
+        if text.contains("://") {
+            bail!("'{text}' is a URL, and tools only install from OCI registries; {FORM}");
+        }
         let (registry, name) = text
             .split_once('/')
             .with_context(|| format!("'{text}' doesn't say which registry; {FORM}"))?;
@@ -307,7 +310,7 @@ fn layer(manifest: &OciImageManifest) -> Result<&oci_client::manifest::OciDescri
 }
 
 /// Sends the registry client's requests with ours, so it follows redirects
-/// only where a download from a URL would, and nothing it reads is unlimited.
+/// only off to HTTPS or within this machine, and nothing it reads is unlimited.
 fn transport() -> Result<
     impl tower::Service<Request, Response = Response, Error = BoxError, Future: Send + 'static>
     + Clone
@@ -377,6 +380,13 @@ mod tests {
             "ghcr.io/owner/weather@sha256:ab",
         ] {
             assert!(Reference::parse(bad).is_err(), "{bad}");
+        }
+        for url in ["https://example.com/w.wasm", "http://localhost:5000/w:1"] {
+            let error = Reference::parse(url).unwrap_err().to_string();
+            assert!(
+                error.contains("only install from OCI registries"),
+                "{error}"
+            );
         }
         let sha512 = format!("ghcr.io/o/w@sha512:{}", "ab".repeat(64));
         assert!(Reference::parse(&sha512).is_err());

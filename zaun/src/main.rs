@@ -141,8 +141,8 @@ enum Tools {
         /// The tool's name in the config, and what the model calls it.
         name: String,
         /// Where the component is: an OCI reference, like
-        /// ghcr.io/owner/weather:0.1.0, or an https:// URL. Plain HTTP only
-        /// to localhost.
+        /// ghcr.io/owner/weather:0.1.0. Over HTTPS, or plain HTTP to
+        /// localhost.
         from: String,
         /// The SHA-256 the component must have, as hex or `sha256:<hex>`.
         /// Without it, the file you approve is the one that's pinned.
@@ -218,7 +218,7 @@ enum Tools {
     Catalog {
         /// The tool's name in the catalog.
         name: String,
-        /// Where the component is published: an OCI reference or a URL.
+        /// Where the component is published: an OCI reference.
         from: String,
         /// The catalog file; created if missing.
         #[arg(long, value_name = "PATH")]
