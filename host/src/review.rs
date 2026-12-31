@@ -97,8 +97,8 @@ pub struct Provider {
     /// The component file.
     pub path: String,
     pub model: Option<String>,
-    /// The env vars its table refers to, which the daemon needs set.
-    pub env_vars: Vec<String>,
+    /// The env vars its headers refer to, which hold its credentials.
+    pub keys: Vec<String>,
 }
 
 /// What a config has to choose from.
@@ -108,22 +108,37 @@ pub struct Configured {
     /// The default agent's provider and the model it overrides that
     /// provider's with, if there is a default agent.
     pub default_agent: Option<(String, Option<String>)>,
+    /// Every env var the config refers to, all of which the daemon needs set
+    /// to start.
+    pub env_vars: Vec<String>,
+}
+
+/// The env vars that `values` refer to, sorted and deduplicated.
+fn env_vars<'a>(values: impl Iterator<Item = &'a String>) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    for value in values {
+        names.extend(crate::install::env_vars(value)?);
+    }
+    names.sort();
+    names.dedup();
+    Ok(names)
 }
 
 /// Reads the providers in the config `text`, without its env vars or files.
 pub fn configured(text: &str) -> Result<Configured> {
     let config: ZaunConfig =
         toml::from_str(text).map_err(|e| Error::msg(format!("parsing config: {e}")))?;
-    let env_vars = |component: &ComponentConfig| -> Result<Vec<String>> {
-        let mut names = Vec::new();
-        let values = component.headers.values().map(|header| &header.value);
-        for value in values.chain(&component.dir) {
-            names.extend(crate::install::env_vars(value)?);
-        }
-        names.sort();
-        names.dedup();
-        Ok(names)
-    };
+    // Everything the daemon expands when it starts, used or not.
+    let mut all = Vec::new();
+    for (entry, component) in crate::config_entries(&config) {
+        let headers = component.headers.values().map(|header| &header.value);
+        all.extend(
+            env_vars(headers.chain(&component.dir))
+                .map_err(|e| Error::msg(format!("{entry}: {e}")))?,
+        );
+    }
+    all.sort();
+    all.dedup();
     let providers = config
         .providers
         .iter()
@@ -132,8 +147,7 @@ pub fn configured(text: &str) -> Result<Configured> {
                 name: name.clone(),
                 path: provider.component.path.clone(),
                 model: provider.model.clone(),
-                env_vars: env_vars(&provider.component)
-                    .map_err(|e| Error::msg(format!("[providers.{name}]: {e}")))?,
+                keys: env_vars(provider.component.headers.values().map(|h| &h.value))?,
             })
         })
         .collect::<Result<_>>()?;
@@ -143,6 +157,7 @@ pub fn configured(text: &str) -> Result<Configured> {
             .agents
             .get(crate::DEFAULT_AGENT)
             .map(|agent| (agent.provider.clone(), agent.model.clone())),
+        env_vars: all,
     })
 }
 
@@ -275,13 +290,14 @@ mod tests {
              [agents.default]\nprovider = \"gateway\"\nmodel = \"n\"\n",
         )
         .unwrap();
-        assert_eq!(found.providers[0].env_vars, ["A_KEY"]);
+        assert_eq!(found.providers[0].keys, ["A_KEY"]);
         // The gateway adds the key, so there's nothing to set.
-        assert!(found.providers[1].env_vars.is_empty());
+        assert!(found.providers[1].keys.is_empty());
         assert_eq!(
             found.default_agent,
             Some(("gateway".into(), Some("n".into())))
         );
+        assert_eq!(found.env_vars, ["A_KEY", "HOME"]);
         assert_eq!(configured("").unwrap(), Configured::default());
     }
 }

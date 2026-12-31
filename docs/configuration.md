@@ -57,7 +57,8 @@ checks that the provider is built and the config is valid, but doesn't look for
 its key or contact it: a wrong key or model name shows up in your first chat.
 
 - It never asks for an API key. The config refers to one by name, such as
-  `${ANTHROPIC_API_KEY}`, and `init` says which to set where the daemon starts.
+  `${ANTHROPIC_API_KEY}`, and `init` says which to set where the daemon starts. It also names any other
+  variables the config refers to, since the daemon needs them all to start.
 - To have a [gateway](#sending-requests-through-a-gateway) add the key instead,
   edit the provider's table afterwards. Then there's no variable to set.
 - A new config gets a default agent with no tools. The untouched example that

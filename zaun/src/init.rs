@@ -285,22 +285,44 @@ fn next(shown: &str, text: &str, name: &str) -> Result<()> {
             }
         );
     }
-    if !chosen.env_vars.is_empty() {
-        println!("\nSet this where the daemon starts, with your own key:");
-        for name in &chosen.env_vars {
-            println!("  export {name}='...'");
-        }
-        println!(
-            "If a gateway adds the key instead, set base_url and remove headers in \
-             [providers.{name}]. See docs/configuration.md."
-        );
-    }
+    print!("{}", variables(shown, &found, &chosen));
     println!(
         "\nStart the daemon:  zaun serve --config {shown}\nThen chat:         zaun chat\n\n\
          If it's already running, `zaun config reload` loads the change. A new or changed \
          variable needs a restart."
     );
     Ok(())
+}
+
+/// Which env vars to set: the chosen provider's keys, then the names of any
+/// others the config refers to. It doesn't look at whether they're set, as
+/// the daemon may start somewhere else.
+fn variables(shown: &str, found: &Configured, chosen: &Provider) -> String {
+    let mut out = String::new();
+    if !chosen.keys.is_empty() {
+        out += "\nSet this where the daemon starts, with your own key:\n";
+        for name in &chosen.keys {
+            out += &format!("  export {name}='...'\n");
+        }
+        out += &format!(
+            "If a gateway adds the key instead, set base_url and remove headers in \
+             [providers.{}]. See docs/configuration.md.\n",
+            chosen.name
+        );
+    }
+    let others: Vec<_> = found
+        .env_vars
+        .iter()
+        .filter(|name| !chosen.keys.contains(name))
+        .map(String::as_str)
+        .collect();
+    if !others.is_empty() {
+        out += &format!(
+            "\n{shown} also refers to these, and the daemon won't start without them: {}\n",
+            others.join(", ")
+        );
+    }
+    out
 }
 
 fn provider(text: &str, name: &str) -> Result<Provider> {
@@ -436,7 +458,26 @@ mod tests {
         done.result.unwrap();
         let text = done.config.unwrap();
         assert!(text.contains("model = \"qwen3:4b\""), "{text}");
-        assert!(configured(&text).unwrap().providers[0].env_vars.is_empty());
+        assert!(configured(&text).unwrap().providers[0].keys.is_empty());
+    }
+
+    #[test]
+    fn only_header_variables_are_called_keys_and_the_rest_are_named() {
+        let found = configured(
+            "[providers.claude]\npath = \"a.wasm\"\nallowed_hosts = [\"a.com\"]\n\
+             headers = { x = { value = \"${A_KEY}\", hosts = [\"a.com\"] } }\n\
+             [providers.local]\npath = \"a.wasm\"\ndir = \"${HOME}/data\"\n",
+        )
+        .unwrap();
+        let [claude, local] = &found.providers[..] else {
+            panic!("{found:?}");
+        };
+        let text = variables("zaun.toml", &found, local);
+        assert!(!text.contains("export"), "{text}");
+        assert!(text.contains("them: A_KEY, HOME\n"), "{text}");
+        let text = variables("zaun.toml", &found, claude);
+        assert!(text.contains("export A_KEY="), "{text}");
+        assert!(text.contains("them: HOME\n"), "{text}");
     }
 
     #[tokio::test]
