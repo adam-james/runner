@@ -125,12 +125,29 @@ pub struct Schedule {
     pub notify: String,
     /// What its runs may use; see `host::version::pin`.
     pub pinned_versions: Pin,
+    /// The releases those versions' components were from when it was
+    /// approved, by agent.
+    #[serde(default)]
+    pub pinned_sources: PinnedSources,
     pub paused_reason: Option<String>,
     pub created_at: i64,
     /// Agents whose version is no longer what it's pinned to. Worked out
     /// by the service against its current config, not stored.
     #[serde(default)]
     pub changed_agents: Vec<String>,
+}
+
+/// The releases agents' components were from, by agent name.
+pub type PinnedSources = std::collections::BTreeMap<String, host::version::Sources>;
+
+/// The sources of `pin`'s versions, from `versions`.
+fn pinned_sources(pin: &Pin, versions: &[host::version::AgentVersion]) -> PinnedSources {
+    pin.iter()
+        .filter_map(|(agent, id)| {
+            let version = versions.iter().find(|version| &version.id == id)?;
+            Some((agent.clone(), version.sources.clone()))
+        })
+        .collect()
 }
 
 /// A note for the user about a run that ended, kept until read.
@@ -287,11 +304,12 @@ fn read_schedule(row: &rusqlite::Row<'_>) -> rusqlite::Result<Schedule> {
         created_at: row.get(10)?,
         cron: row.get(11)?,
         notify: row.get(12)?,
+        pinned_sources: from_json(13, &row.get::<_, String>(13)?)?,
         changed_agents: Vec::new(),
     })
 }
 
-const SCHEDULE_COLUMNS: &str = "id, agent, prompt, at, tz, next_fire_at, deadline_secs, status, pinned_versions, paused_reason, created_at, cron, notify";
+const SCHEDULE_COLUMNS: &str = "id, agent, prompt, at, tz, next_fire_at, deadline_secs, status, pinned_versions, paused_reason, created_at, cron, notify, pinned_sources";
 
 /// Appends to a schedule's history: what was done to it and what it did.
 fn schedule_event(tx: &Connection, id: &str, data: Value) -> Result<()> {
@@ -440,7 +458,7 @@ impl Database {
 
     fn from_connection(conn: Connection) -> Result<Self> {
         let version = conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?;
-        if version > 13 {
+        if version > 14 {
             bail!("service database was created by a newer zaun version");
         }
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -648,6 +666,19 @@ impl Database {
                 tx.execute_batch("ALTER TABLE notifications DROP COLUMN delivered_at;")?;
             }
             tx.execute_batch("PRAGMA user_version=13;")?;
+            tx.commit()?;
+        }
+        if version < 14 {
+            let tx = conn.unchecked_transaction()?;
+            // The releases a schedule's components were from when it was
+            // approved. Apart from agent versions, whose ids would change if
+            // they held them, and kept per approval: releases can share bytes.
+            if !has_column(&tx, "schedules", "pinned_sources")? {
+                tx.execute_batch(
+                    "ALTER TABLE schedules ADD COLUMN pinned_sources TEXT NOT NULL DEFAULT '{}';",
+                )?;
+            }
+            tx.execute_batch("PRAGMA user_version=14;")?;
             tx.commit()?;
         }
         Ok(Self(
@@ -1210,6 +1241,7 @@ impl Database {
             next_fire_at: Some(next_fire_at),
             deadline_secs,
             status: "active".into(),
+            pinned_sources: pinned_sources(&pin, versions),
             pinned_versions: pin,
             paused_reason: None,
             created_at: now(),
@@ -1226,7 +1258,7 @@ impl Database {
         }
         store_versions(&tx, versions)?;
         tx.execute(
-            &format!("INSERT INTO schedules ({SCHEDULE_COLUMNS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)"),
+            &format!("INSERT INTO schedules ({SCHEDULE_COLUMNS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)"),
             params![
                 schedule.id,
                 schedule.agent,
@@ -1241,6 +1273,7 @@ impl Database {
                 schedule.created_at,
                 schedule.cron,
                 schedule.notify,
+                serde_json::to_string(&schedule.pinned_sources)?,
             ],
         )?;
         schedule_event(
@@ -1481,7 +1514,7 @@ impl Database {
         id: &str,
         pin: Pin,
         versions: &[host::version::AgentVersion],
-    ) -> Result<(Schedule, Pin)> {
+    ) -> Result<(Schedule, Schedule)> {
         let mut conn = self.0.lock().unwrap();
         let tx = conn.transaction()?;
         let schedule = tx
@@ -1497,8 +1530,13 @@ impl Database {
         }
         store_versions(&tx, versions)?;
         tx.execute(
-            "UPDATE schedules SET status='active', paused_reason=NULL, pinned_versions=?2 WHERE id=?1",
-            params![id, serde_json::to_string(&pin)?],
+            "UPDATE schedules SET status='active', paused_reason=NULL, pinned_versions=?2,
+             pinned_sources=?3 WHERE id=?1",
+            params![
+                id,
+                serde_json::to_string(&pin)?,
+                serde_json::to_string(&pinned_sources(&pin, versions))?
+            ],
         )?;
         schedule_event(
             &tx,
@@ -1507,10 +1545,7 @@ impl Database {
         )?;
         tx.commit()?;
         drop(conn);
-        Ok((
-            self.schedule(id)?.expect("schedule exists"),
-            schedule.pinned_versions,
-        ))
+        Ok((self.schedule(id)?.expect("schedule exists"), schedule))
     }
 
     /// Pauses every active schedule whose pin no longer matches `current`,

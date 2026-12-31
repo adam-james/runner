@@ -425,8 +425,12 @@ pub(crate) fn describe(grant: &Grant, users: &BTreeMap<String, Vec<String>>) -> 
 }
 
 pub(crate) fn ask(question: &str) -> Result<bool> {
-    print!("{question} [y/N] ");
-    std::io::stdout().flush()?;
+    ask_on(&mut std::io::stdout(), question)
+}
+
+pub(crate) fn ask_on(out: &mut impl Write, question: &str) -> Result<bool> {
+    write!(out, "{question} [y/N] ")?;
+    out.flush()?;
     let mut answer = String::new();
     std::io::stdin().lock().read_line(&mut answer)?;
     Ok(matches!(

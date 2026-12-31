@@ -90,6 +90,7 @@ impl Executor for FakeExecutor {
 struct Harness {
     _dir: tempfile::TempDir,
     db: Database,
+    service: Service,
     executor: Arc<FakeExecutor>,
     client: Client,
     url: String,
@@ -128,12 +129,14 @@ impl Harness {
                 })
                 .into(),
         );
+        let router = service.router();
         let http = tokio::spawn(async move {
-            axum::serve(listener, service.router()).await.unwrap();
+            axum::serve(listener, router).await.unwrap();
         });
         Self {
             _dir: dir,
             db,
+            service,
             executor,
             client: zaun::install::http_client().no_proxy().build().unwrap(),
             url,
@@ -1497,6 +1500,84 @@ async fn resuming_needs_unchanged_agents_and_approving_re_pins() {
         h.db.fire_due(db_now(), &pin_of(&h.executor)).unwrap().len(),
         1
     );
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_changed_schedule_is_reviewed_and_only_that_review_is_approved() {
+    let h = Harness::new(1).await;
+    h.due_schedule("brief", "morning brief").await;
+    // The harness's agents have the version "".
+    let version = |id: &str, digest: &str, source: Option<&str>| host::version::AgentVersion {
+        id: id.into(),
+        definition: json!({"agent":"default", "model":"m", "tools":[
+            {"kind":"tool", "name":"search", "digest":digest, "path":"search.wasm"}]}),
+        sources: source
+            .map(|source| ("tools.search".into(), source.into()))
+            .into_iter()
+            .collect(),
+    };
+    let serve = |version: host::version::AgentVersion| {
+        h.db.store_agent_versions(std::slice::from_ref(&version))
+            .unwrap();
+        let versions = [("default".to_string(), version)].into();
+        let _ = h.service.clone().with_versions(versions);
+    };
+    let pin = |id: &str| host::version::Pin::from([("default".into(), id.into())]);
+    let old = |source| version("sha256:old", "sha256:a1", source);
+    let approve_old = |source| {
+        h.db.approve_schedule("brief", pin("sha256:old"), &[old(source)])
+            .unwrap()
+    };
+    h.db.store_agent_versions(&[old(None)]).unwrap();
+    approve_old(Some("ghcr.io/o/search:1.0.0"));
+    serve(version("", "sha256:a2", Some("ghcr.io/o/search:2.0.0")));
+
+    // Another schedule approved with the same bytes, as another release and
+    // as a local copy, doesn't change what this one was approved with.
+    h.due_schedule("other", "same bytes").await;
+    for source in [Some("ghcr.io/o/search:1.0.1"), None] {
+        h.db.approve_schedule("other", pin("sha256:old"), &[old(source)])
+            .unwrap();
+        let path = "/v1/schedules/other/changes";
+        let (_, review) = h.api(reqwest::Method::GET, path, None).await;
+        let from = &review["changes"][0]["diff"]["components"][0]["from"];
+        assert_eq!(from["source"], json!(source));
+    }
+
+    let get = "/v1/schedules/brief/changes";
+    let (status, review) = h.api(reqwest::Method::GET, get, None).await;
+    assert_eq!(status, StatusCode::OK, "{review}");
+    assert_eq!(review["versions"], json!({"default":""}));
+    let component = &review["changes"][0]["diff"]["components"][0];
+    assert_eq!(component["from"]["source"], "ghcr.io/o/search:1.0.0");
+    assert_eq!(component["to"]["source"], "ghcr.io/o/search:2.0.0");
+    // Looking changes nothing.
+    let unchanged = h.db.schedule("brief").unwrap().unwrap();
+    assert_eq!(unchanged.pinned_versions, pin("sha256:old"));
+
+    let approve = |versions: Value| {
+        h.api(
+            reqwest::Method::POST,
+            "/v1/schedules/brief/approve",
+            Some(json!({"versions":versions})),
+        )
+    };
+    // The agent changed again while the question was open.
+    let (status, error) = approve(json!({"default":"sha256:reviewed"})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    let unchanged = h.db.schedule("brief").unwrap().unwrap();
+    assert_eq!(unchanged.pinned_versions, pin("sha256:old"));
+    let (status, approval) = approve(review["versions"].clone()).await;
+    assert_eq!(status, StatusCode::OK, "{approval}");
+    assert_eq!(
+        approval["schedule"]["pinned_sources"],
+        json!({"default":{"tools.search":"ghcr.io/o/search:2.0.0"}})
+    );
+    let component = &approval["changes"][0]["diff"]["components"][0];
+    assert_eq!(component["from"]["source"], "ghcr.io/o/search:1.0.0");
+    let (_, review) = h.api(reqwest::Method::GET, get, None).await;
+    assert_eq!(review["changes"], json!([]));
     h.close().await;
 }
 

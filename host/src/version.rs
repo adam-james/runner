@@ -28,7 +28,15 @@ pub struct AgentVersion {
     /// `sha256:<hex>` of `definition`'s JSON.
     pub id: String,
     pub definition: Value,
+    /// The releases its components were installed from. Only labels, so not
+    /// part of what `id` hashes.
+    pub sources: Sources,
 }
+
+/// The release each component of an agent was installed from, e.g.
+/// `ghcr.io/owner/tool:1.0.0`, by its config table, e.g. `tools.search`.
+/// Leaves out those the config names no release for.
+pub type Sources = BTreeMap<String, String>;
 
 /// A provider or tool as configured, and the component file it loaded.
 #[derive(Serialize)]
@@ -66,6 +74,7 @@ impl Snapshot<'_> {
         AgentVersion {
             id: crate::audit::digest(definition.to_string().as_bytes()),
             definition,
+            sources: Sources::new(),
         }
     }
 }

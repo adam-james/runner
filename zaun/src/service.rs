@@ -305,6 +305,26 @@ pub struct VersionChange {
     /// The snapshot's top-level fields that differ, e.g. `tools` or
     /// `model`; `None` if either definition isn't stored.
     pub fields: Option<Vec<String>>,
+    /// What those differences are, when asked about a schedule; `None` if
+    /// either definition isn't stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<crate::changes::Diff>,
+}
+
+/// How a schedule's agents differ from what it was approved for.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ScheduleChanges {
+    pub changes: Vec<VersionChange>,
+    /// The versions approving would pin it to; pass them to `approve` to
+    /// approve only these.
+    pub versions: host::version::Pin,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Approve {
+    /// Refuse if these aren't the agents' current versions any more.
+    versions: Option<host::version::Pin>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -435,6 +455,7 @@ impl Service {
                 get(inspect_schedule).delete(delete_schedule),
             )
             .route("/v1/schedules/{id}/history", get(schedule_history))
+            .route("/v1/schedules/{id}/changes", get(schedule_changes))
             .route("/v1/schedules/{id}/pause", post(pause_schedule))
             .route("/v1/schedules/{id}/resume", post(resume_schedule))
             .route("/v1/schedules/{id}/approve", post(approve_schedule))
@@ -808,50 +829,103 @@ async fn resume_schedule(
 async fn approve_schedule(
     State(s): State<Service>,
     ApiPath(id): ApiPath<String>,
+    input: Option<Json<Approve>>,
 ) -> Result<Json<Approval>, ApiError> {
     let schedule = find_schedule(&s, &id).await?;
-    let pin = s.pin(&schedule.agent).ok_or_else(|| {
-        ApiError(
+    let pin = current_pin(&s, &schedule)?;
+    if let Some(Json(Approve {
+        versions: Some(reviewed),
+    })) = input
+        && reviewed != pin
+    {
+        return Err(ApiError(
             StatusCode::CONFLICT,
-            format!("agent '{}' is no longer configured", schedule.agent),
-        )
-    })?;
+            "its agents changed again since you reviewed them; review the changes and approve again"
+                .into(),
+        ));
+    }
     let versions = s.definitions(&pin);
+    let current = versions.clone();
     let (schedule, previous) =
         s.db.blocking(move |db| db.approve_schedule(&id, pin, &versions))
             .await
             .map_err(conflict)?;
-    let mut changes = Vec::new();
-    for agent in host::version::changed(&previous, Some(&schedule.pinned_versions)) {
-        let from = previous.get(&agent).cloned();
-        let to = schedule.pinned_versions.get(&agent).cloned();
-        let ids = [from.clone(), to.clone()];
-        let definitions =
-            s.db.blocking(move |db| {
-                ids.iter()
-                    .map(|id| match id {
-                        Some(id) => Ok(db.agent_version(id)?.map(|v| v.definition)),
-                        None => Ok(None),
-                    })
-                    .collect::<Result<Vec<_>>>()
-            })
-            .await
-            .map_err(internal)?;
-        let fields = match (&definitions[0], &definitions[1]) {
-            (Some(old), Some(new)) => changed_fields(old, new),
-            _ => None,
-        };
-        changes.push(VersionChange {
-            agent,
-            from,
-            to,
-            fields,
-        });
-    }
+    let changes = version_changes(&s, &previous, &schedule.pinned_versions, &current).await?;
     Ok(Json(Approval {
         schedule: s.with_changes(schedule),
         changes,
     }))
+}
+
+/// What approving a schedule would pin it to.
+fn current_pin(s: &Service, schedule: &Schedule) -> Result<host::version::Pin, ApiError> {
+    s.pin(&schedule.agent).ok_or_else(|| {
+        ApiError(
+            StatusCode::CONFLICT,
+            format!("agent '{}' is no longer configured", schedule.agent),
+        )
+    })
+}
+
+/// How a schedule's agents differ from what it was approved for, to review
+/// before approving it.
+async fn schedule_changes(
+    State(s): State<Service>,
+    ApiPath(id): ApiPath<String>,
+) -> Result<Json<ScheduleChanges>, ApiError> {
+    let schedule = find_schedule(&s, &id).await?;
+    let versions = current_pin(&s, &schedule)?;
+    let changes = version_changes(&s, &schedule, &versions, &s.definitions(&versions)).await?;
+    Ok(Json(ScheduleChanges { changes, versions }))
+}
+
+/// How the versions in `to`, whose definitions are `current`, differ from
+/// those `approved` is pinned to.
+async fn version_changes(
+    s: &Service,
+    approved: &Schedule,
+    to: &host::version::Pin,
+    current: &[host::version::AgentVersion],
+) -> Result<Vec<VersionChange>, ApiError> {
+    let (from, to) = (approved.pinned_versions.clone(), to.clone());
+    let (approved, current) = (approved.pinned_sources.clone(), current.to_vec());
+    s.db.blocking(move |db| {
+        let definition = |id: &Option<String>| match id {
+            Some(id) => Ok(db.agent_version(id)?.map(|v| v.definition)),
+            None => anyhow::Ok(None),
+        };
+        host::version::changed(&from, Some(&to))
+            .into_iter()
+            .map(|agent| {
+                let (from, to) = (from.get(&agent).cloned(), to.get(&agent).cloned());
+                let old_sources = approved.get(&agent).cloned().unwrap_or_default();
+                let new_sources = current
+                    .iter()
+                    .find(|version| Some(&version.id) == to.as_ref())
+                    .map(|version| version.sources.clone())
+                    .unwrap_or_default();
+                let (fields, diff) = match (definition(&from)?, definition(&to)?) {
+                    (Some(old), Some(new)) => (
+                        changed_fields(&old, &new),
+                        Some(crate::changes::diff(
+                            (&old, &old_sources),
+                            (&new, &new_sources),
+                        )),
+                    ),
+                    _ => (None, None),
+                };
+                Ok(VersionChange {
+                    agent,
+                    from,
+                    to,
+                    fields,
+                    diff,
+                })
+            })
+            .collect()
+    })
+    .await
+    .map_err(internal)
 }
 
 /// The top-level fields that differ between two agent definitions'
@@ -917,6 +991,7 @@ async fn reload_config(State(s): State<Service>) -> Result<Json<ConfigReload>, A
                 (Some(from), Some(to)) => changed_fields(&from.definition, &to.definition),
                 _ => None,
             },
+            diff: None,
         });
     }
     // As at startup, so `schedules list` shows them before they're due.

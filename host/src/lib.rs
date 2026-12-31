@@ -233,6 +233,9 @@ struct ComponentConfig {
     /// daemon refuses to start when the file's bytes don't match, so a file
     /// replaced on disk can't silently change what runs.
     sha256: Option<String>,
+    /// The release the file was installed from, e.g.
+    /// `ghcr.io/owner/tool:1.0.0`. Only a label: `sha256` says what runs.
+    source: Option<String>,
     #[serde(default)]
     allowed_hosts: Vec<String>,
     /// Where the host sends this component's requests instead of to its one
@@ -1548,7 +1551,10 @@ impl Runtime {
                 )
             })
             .collect();
-        let versions = agent_versions(&agents, &capabilities, &digests);
+        let mut versions = agent_versions(&agents, &capabilities, &digests);
+        for (name, version) in &mut versions {
+            version.sources = agent_sources(&config, &agents[name]);
+        }
         let stopped = Arc::new(AtomicBool::new(false));
         let stop = stopped.clone();
         let ticker = engine.clone();
@@ -1760,6 +1766,19 @@ impl Runtime {
             audit,
         })
     }
+}
+
+/// The releases `agent`'s components were installed from. Only for files the
+/// config pins: another file at the same path isn't that release.
+fn agent_sources(config: &ZaunConfig, agent: &AgentDefinition) -> version::Sources {
+    let provider = config.providers.get(&agent.provider_name);
+    provider
+        .map(|p| (format!("providers.{}", agent.provider_name), &p.component))
+        .into_iter()
+        .chain(agent.tools.iter().map(|(n, t)| (format!("tools.{n}"), t)))
+        .filter(|(_, component)| component.sha256.is_some())
+        .filter_map(|(table, component)| Some((table, component.source.clone()?)))
+        .collect()
 }
 
 /// Each agent definition's version, from the capabilities and digests of
@@ -2936,6 +2955,32 @@ mod tests {
         };
         let source = "source = \"ghcr.io/owner/t:1.0.0\"";
         assert_eq!(capabilities(source), capabilities(""));
+        let config: ComponentConfig =
+            toml::from_str(&format!("path = \"t.wasm\"\n{source}")).unwrap();
+        assert_eq!(config.source.as_deref(), Some("ghcr.io/owner/t:1.0.0"));
+    }
+
+    #[test]
+    fn each_tool_keeps_its_own_source_even_with_the_same_bytes() {
+        let tool = |name: &str, more: &str| format!("[tools.{name}]\npath = \"t.wasm\"\n{more}\n");
+        let pin = format!("sha256 = \"{}\"", "a".repeat(64));
+        let config: ZaunConfig = toml::from_str(&format!(
+            "[providers.main]\npath = \"p.wasm\"\nmodel = \"m\"\n{}{}{}{}\
+             [agents.default]\nprovider = \"main\"\ntools = [\"old\", \"new\", \"local\", \"unpinned\"]",
+            tool("old", &format!("{pin}\nsource = \"ghcr.io/o/t:1.0.0\"")),
+            tool("new", &format!("{pin}\nsource = \"ghcr.io/o/t:1.0.1\"")),
+            tool("local", &pin),
+            tool("unpinned", "source = \"ghcr.io/o/t:1.0.0\""),
+        ))
+        .unwrap();
+        let agents = resolve_agents(&config).unwrap();
+        assert_eq!(
+            agent_sources(&config, &agents["default"]),
+            version::Sources::from([
+                ("tools.new".into(), "ghcr.io/o/t:1.0.1".into()),
+                ("tools.old".into(), "ghcr.io/o/t:1.0.0".into()),
+            ])
+        );
     }
 
     #[test]
