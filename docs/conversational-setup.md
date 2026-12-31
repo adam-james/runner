@@ -72,6 +72,14 @@ suggest selecting it with `--tool` instead.
 
 ## 3. Chat with the builder
 
+Build it in three steps:
+
+1. [`zaun agents add-builder`](configuration.md#getting-help-from-the-builder)
+   adds an agent that reads the setup and says which `zaun agents add` command
+   to run. Done.
+2. The builder proposes the change, and `zaun chat` reviews and saves it.
+3. `zaun init` offers to add the builder.
+
 Once the builder ships, let `init` offer to configure it and start a chat.
 If the name `builder` is taken, offer another name and show the matching
 chat command. Users can also return to the builder directly.
@@ -81,13 +89,10 @@ tool list. It uses the same provider, conversation loop, WebAssembly tool
 interfaces and audit trail as other agents. Its name confers no privileges.
 The host enforces the grants on its tools.
 
-| Proposed tool | What the builder can do |
+| Tool | What the builder can do |
 | --- | --- |
-| `list_providers` | See configured provider names and models |
-| `list_agents` | See agent names and their tool assignments |
-| `search_tools` | Find installed tools and catalog entries |
-| `inspect_tool` | Explain requested or currently granted access |
-| `propose_changes` | Submit a structured proposal for the terminal to review |
+| `read_setup` | Read one file with the providers, agents, tools and catalog. This is the catalog's `files` tool |
+| `propose_changes` | Submit a structured proposal for the terminal to review (step 2) |
 
 ### How the tools see the setup
 
@@ -101,8 +106,8 @@ a reload.
 Include only provider names and models, agent names and tool assignments,
 catalog descriptions, and requested or configured grants. Omit raw TOML,
 header values, expanded environment variables, prompts and conversations.
-Treat descriptions as untrusted data. Give the read tools the ordinary
-read-only `dir` grant for that directory alone. They need no host API for
+Treat descriptions as untrusted data. Give the read tool the ordinary
+read-only `dir` grant for that directory alone. It needs no host API for
 reading configuration.
 
 ### How a proposal reaches the terminal
@@ -125,7 +130,8 @@ the briefing command above.
 
 The tool can validate the input shape. Only the client can apply the change.
 
-During a live builder chat the local client captures the structured input
+Start with `zaun chat` only; the TUI can talk to the builder but shows no
+review. During a live builder chat the local client captures the structured input
 from the proposal tool's `tool_started` event. After the matching successful
 `tool_finished` and a completed turn, it offers the [same review](#shared-review-and-save)
 as the CLI. Accept only calls from the configured proposal tool in this live
@@ -204,10 +210,8 @@ The local CLI owns these steps for both the direct command and builder chat.
 
 Only a person at the terminal can approve a proposal. The builder has
 no shell, config writer or approval operation. The client rejects attempts
-to alter the builder's own grants. The local client records the proposal,
-the user's decision, what was saved and whether reload succeeded.
-Include the agent, tool digest, signer
-and grant decisions. Exclude secret values and raw conversation text.
+to alter the builder's own grants. A proposal is already in its run's history,
+and the config shows what was saved, so there's no separate log.
 
 ## Later work
 

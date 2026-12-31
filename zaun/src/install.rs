@@ -101,6 +101,7 @@ pub async fn add(add: Add) -> Result<()> {
         signer.as_deref(),
         &add.store,
         &add.data_dir,
+        None,
     )
     .await?;
     tool.show(checked);
@@ -160,7 +161,8 @@ pub(crate) struct Downloaded {
 
 impl Downloaded {
     /// Gets the tool at `from`, refusing one that isn't `expected` or that
-    /// `signer` didn't build. Writes nothing.
+    /// `signer` didn't build. `dir` is given to it instead of the directory
+    /// its manifest asks for. Writes nothing.
     pub async fn get(
         name: &str,
         from: Reference,
@@ -168,6 +170,7 @@ impl Downloaded {
         signer: Option<&str>,
         store: &Path,
         data_dir: &Path,
+        dir: Option<&str>,
     ) -> Result<Self> {
         let registry = Registry::new(&from)?;
         let pulled = registry.pull().await?;
@@ -184,7 +187,7 @@ impl Downloaded {
             .and_then(|builds| attest::choose(builds, signer))
             .with_context(|| format!("{from}; nothing was installed"))?;
         let path = stored_path(store, &digest)?;
-        let request = host::install::inspect(name, &path, bytes.clone(), data_dir)
+        let request = host::install::inspect_with_dir(name, &path, bytes.clone(), data_dir, dir)
             .await
             .map_err(|e| anyhow::anyhow!("{from}: {e}"))?;
         Ok(Self {

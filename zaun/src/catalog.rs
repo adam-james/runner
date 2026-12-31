@@ -33,17 +33,28 @@ struct RawEntry {
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct Entry {
     pub name: String,
-    description: String,
+    pub description: String,
     /// An OCI reference.
     pub from: String,
     pub sha256: String,
-    manifest: toml::Table,
+    pub manifest: toml::Table,
     /// The command that installs it.
     add: String,
     #[serde(skip)]
     allowed_hosts: Vec<String>,
     #[serde(skip)]
     grants: Vec<Grant>,
+}
+
+impl Entry {
+    /// The env vars whose values it asks to send.
+    pub fn env_vars(&self) -> Vec<String> {
+        let headers = self.grants.iter().filter_map(|grant| match grant {
+            Grant::Header { env_vars, .. } => Some(env_vars.clone()),
+            Grant::Dir { .. } => None,
+        });
+        headers.flatten().collect()
+    }
 }
 
 /// Reads a catalog, refusing one with an entry `tools add` would refuse or

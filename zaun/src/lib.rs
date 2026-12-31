@@ -1,6 +1,7 @@
 pub mod agents;
 pub mod attest;
 pub mod audit;
+pub mod builder;
 pub mod catalog;
 pub mod changes;
 pub mod client;
