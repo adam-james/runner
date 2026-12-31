@@ -132,10 +132,6 @@ pub async fn init_asking(
             printable(&provider.path)
         );
     }
-    // Such as for a name that can't be one, before going any further.
-    if is_new {
-        review(&new, &shown).await?;
-    }
     let missing: Vec<_> = provider.env_vars.iter().filter(|v| !is_set(v)).collect();
     if !missing.is_empty() {
         let names: Vec<_> = missing.iter().map(|name| name.as_str()).collect();
@@ -148,12 +144,20 @@ pub async fn init_asking(
         );
     }
 
+    // Such as for a name that can't be one, before asking more.
+    if is_new {
+        review(&new, &shown).await?;
+    }
+
     // What runs would use: the default agent may override the provider's.
     let mut model = match &found.default_agent {
         Some((of, Some(model))) if *of == name => Some(model.clone()),
         _ => provider.model.clone(),
     };
-    if is_new || model.is_none() {
+    // Otherwise an agent uses the one in the config, so trying another would
+    // say nothing about what it runs with.
+    let asked = is_new || model.is_none();
+    if asked {
         let Some(answer) = ask("Model?", model.as_deref().unwrap_or_default())? else {
             return stopped();
         };
@@ -173,17 +177,14 @@ pub async fn init_asking(
                 ),
             }
         }
-        // Another model for a provider that's already there would change what
-        // its agents use.
-        let other = is_new || provider.model.is_none();
-        let question = if other {
+        let question = if asked {
             "Try again, use another model, or stop? (t/m/s)"
         } else {
             "Try again, or stop? (t/s)"
         };
         match ask(question, "s")?.as_deref() {
             Some("t") => {}
-            Some("m") if other => match ask("Model?", "")? {
+            Some("m") if asked => match ask("Model?", "")? {
                 Some(answer) => model = answer,
                 None => return stopped(),
             },
@@ -200,7 +201,16 @@ pub async fn init_asking(
     }
     let same = |a: &str, b: &str| configured(a).ok() == configured(b).ok();
     if new == text || (example && same(&new, BASE)) {
-        println!("{shown} already has it, so there's nothing to save.");
+        if asked && !example {
+            // The provider has no model, and what uses it isn't changed here.
+            println!(
+                "Nothing to save. Provider {name} has no model of its own, so give each agent \
+                 that uses it one, or set it in [providers.{name}]: model = {}",
+                toml_edit::Value::from(model.as_str())
+            );
+        } else {
+            println!("{shown} already has it, so there's nothing to save.");
+        }
         return next(&shown, &new, &name, &is_set);
     }
     // As the daemon will read it.
@@ -560,6 +570,33 @@ mod tests {
         let done = setup.run(&["", "typo", ""]).await;
         done.result.unwrap();
         assert!(done.config.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_model_the_config_already_uses_can_only_be_retried() {
+        let mut setup = Setup::new(&[]);
+        setup.failures = vec!["no such model"];
+        // The default agent's own model, on a provider without one.
+        let text = existing(&setup).replace("model = \"z\"\n", "");
+        setup.write(&text);
+        let done = setup.run(&["1", "m", "works"]).await;
+        done.result.unwrap();
+        assert_eq!(done.asked.last().unwrap(), "Try again, or stop? (t/s)");
+        assert_eq!(done.checked, [("zed".into(), "override".into())]);
+        assert_eq!(done.config, Some(text));
+    }
+
+    #[tokio::test]
+    async fn a_missing_key_is_named_even_if_another_provider_is_broken() {
+        let setup = Setup::new(&[]);
+        let path = setup.target().join("wasm32-wasip2/release/anthropic.wasm");
+        let text = existing(&setup).replace(path.to_str().unwrap(), "/missing.wasm");
+        setup.write(&text);
+        let done = setup.run(&["3", "1", "new", "", "y"]).await;
+        let error = done.result.unwrap_err().to_string();
+        assert!(error.contains("ANTHROPIC_API_KEY"), "{error}");
+        assert!(done.checked.is_empty());
+        assert_eq!(done.config, Some(text));
     }
 
     #[tokio::test]
