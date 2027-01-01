@@ -91,3 +91,11 @@ timeout_secs = 30
 [email.manifest.headers.authorization]
 hosts = ["api.resend.com"]
 value = "Bearer ${RESEND_API_KEY}"
+
+[propose-changes]
+description = "Propose a new zaun agent. This changes nothing: once your turn ends, the person sees what the agent could reach and decides whether to add it. Call it once for each agent."
+ref = "ghcr.io/adam-james/zaun/propose-changes:0.1.0"
+sha256 = "sha256:5aed88f2454a25d1e77059359b2a6fbe8a85e2a82b5fc0f54426eaadb8183b73"
+
+[propose-changes.manifest]
+timeout_secs = 30
