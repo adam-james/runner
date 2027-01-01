@@ -331,6 +331,45 @@ async fn wait(db: &Database, id: &str, state: &str) -> Run {
 
 #[tokio::test]
 #[ignore = "requires WASM fixture build"]
+async fn a_wasm_executor_snapshot_keeps_its_pin_across_reload() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    use zaun::service::{CurrentRuntime, Executor, Reloader, Service};
+
+    let fixture = Fixture::new();
+    let runtime = fixture.runtime().await.host;
+    let current = CurrentRuntime::new(runtime.clone());
+    let live = WasmExecutor::with_current(current.clone());
+    let approved = live.pin("notools").unwrap();
+    let snapshot = live.snapshot();
+
+    let data = tempfile::tempdir().unwrap();
+    let db = Database::open(&data.path().join("state.sqlite3")).unwrap();
+    let service = Service::new(db, "test".into(), runtime.agents())
+        .with_versions(runtime.agent_versions())
+        .with_reloader(Reloader::new(
+            fixture.config.to_str().unwrap(),
+            data.path(),
+            current,
+        ));
+    let config = std::fs::read_to_string(&fixture.config).unwrap();
+    std::fs::write(
+        &fixture.config,
+        config.replace("fixture-small", "fixture-large"),
+    )
+    .unwrap();
+    let request = Request::post("/v1/config/reload")
+        .header("authorization", "Bearer test")
+        .body(Body::empty())
+        .unwrap();
+    let response = service.router().oneshot(request).await.unwrap();
+    assert!(response.status().is_success());
+    assert_ne!(live.pin("notools").unwrap(), approved);
+    assert_eq!(snapshot.pin("notools").unwrap(), approved);
+}
+
+#[tokio::test]
+#[ignore = "requires WASM fixture build"]
 async fn configured_tools_are_listed_for_search_with_their_own_words() {
     let fixture = Fixture::new();
     let config = std::fs::read_to_string(&fixture.config).unwrap();

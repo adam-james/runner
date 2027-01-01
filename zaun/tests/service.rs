@@ -15,6 +15,8 @@ use zaun::{
     service::{Executor, LocalInstance, Service, worker},
 };
 
+type Hook = Box<dyn FnOnce() + Send>;
+
 #[derive(Clone, Default)]
 struct FakeExecutor {
     active: Arc<AtomicUsize>,
@@ -23,16 +25,16 @@ struct FakeExecutor {
     /// The version each agent runs with now, as if the config had changed
     /// since the service started; unset agents keep the service's.
     versions: Arc<Mutex<HashMap<String, String>>>,
-    after_pin: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+    after_pin: Arc<Mutex<Option<Hook>>>,
 }
 
 impl Executor for FakeExecutor {
-    fn snapshot(&self) -> Option<Arc<dyn Executor>> {
+    fn snapshot(&self) -> Arc<dyn Executor> {
         let versions = Arc::new(Mutex::new(self.versions.lock().unwrap().clone()));
-        Some(Arc::new(Self {
+        Arc::new(Self {
             versions,
             ..self.clone()
-        }))
+        })
     }
 
     /// The transcript it returns is the previous one plus `prompt|`, so a
