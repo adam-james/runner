@@ -252,6 +252,27 @@ enum Agents {
     /// What runs of an agent version were allowed: the definition it
     /// snapshots, as JSON. Runs' audit trails name their version.
     Version { id: String },
+    /// Add the builder, an agent that helps you set up others. It reads what
+    /// your setup has and tells you which `agents add` command to run. Shows
+    /// what it could reach and asks first. No daemon needed.
+    AddBuilder {
+        #[arg(long, default_value = "builder")]
+        name: String,
+        /// A `[providers.NAME]` key; the default agent's if not given.
+        #[arg(long)]
+        provider: Option<String>,
+        /// Overrides the provider's model.
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long, default_value = "zaun.toml")]
+        config: PathBuf,
+        /// Where installed components are kept.
+        #[arg(long, value_name = "DIR", default_value_os_t = zaun::install::default_store())]
+        store: PathBuf,
+        /// Add it without asking.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Add an agent definition to the config as `[agents.NAME]`, after
     /// showing everything it could reach, from the config and the
     /// components it names, and asking. No daemon needed; `config reload`
@@ -573,6 +594,29 @@ async fn main() -> Result<()> {
     }
     if let Command::Agents {
         command:
+            Agents::AddBuilder {
+                name,
+                provider,
+                model,
+                config,
+                store,
+                yes,
+            },
+    } = args.command
+    {
+        return zaun::builder::add(zaun::builder::Add {
+            name,
+            provider,
+            model,
+            config,
+            store,
+            data_dir: args.data_dir,
+            yes,
+        })
+        .await;
+    }
+    if let Command::Agents {
+        command:
             Agents::Add {
                 name,
                 provider,
@@ -605,7 +649,7 @@ async fn main() -> Result<()> {
             provider,
             model,
             tools,
-            install,
+            install: install.into_iter().map(Into::into).collect(),
             catalog,
             store,
             data_dir: args.data_dir,
@@ -642,7 +686,7 @@ async fn main() -> Result<()> {
                 | Tools::Pack { .. },
         }
         | Command::Agents {
-            command: Agents::Add { .. },
+            command: Agents::Add { .. } | Agents::AddBuilder { .. },
         }
         | Command::Init { .. } => unreachable!(),
         Command::Run {
@@ -653,6 +697,8 @@ async fn main() -> Result<()> {
             deadline_secs,
             notify,
         } => {
+            let speaker = session_agent(&client, session.as_deref(), agent.clone()).await?;
+            zaun::builder::refresh(&client, &speaker).await?;
             let run = client
                 .submit_notifying(session, agent, prompt, deadline_secs, notify)
                 .await?;
@@ -735,7 +781,7 @@ async fn main() -> Result<()> {
                 "{}",
                 serde_json::to_string_pretty(&client.agent_version(&id).await?)?
             ),
-            Agents::Add { .. } => unreachable!(),
+            Agents::Add { .. } | Agents::AddBuilder { .. } => unreachable!(),
         },
         Command::Config { command } => match command {
             ConfigCommand::Reload { json } => {
@@ -1071,6 +1117,10 @@ async fn chat(
             break;
         }
         if prompt.is_empty() {
+            continue;
+        }
+        if let Err(error) = zaun::builder::refresh(client, &agent).await {
+            ui::error(&format!("{error:#}"));
             continue;
         }
         let run = client

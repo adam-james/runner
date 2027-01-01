@@ -148,11 +148,30 @@ impl Request {
 /// that would stop the daemon, or every session using the tool, from
 /// starting. `data_dir` is the daemon's, which no tool may be given.
 pub async fn inspect(name: &str, path: &Path, bytes: Vec<u8>, data_dir: &Path) -> Result<Request> {
+    inspect_with_dir(name, path, bytes, data_dir, None).await
+}
+
+/// `inspect`, for a tool that will be given `dir` rather than the directory
+/// its manifest asks for. Refuses one that doesn't ask for any.
+pub async fn inspect_with_dir(
+    name: &str,
+    path: &Path,
+    bytes: Vec<u8>,
+    data_dir: &Path,
+    dir: Option<&str>,
+) -> Result<Request> {
     crate::validate_table_key("tool", name)?;
     check_tool(&bytes)?;
     let imports = crate::component::imports(&bytes)?;
     let text = manifest(&bytes)?;
-    let (mut config, table) = parse(text.as_deref().unwrap_or_default())?;
+    let (mut config, mut table) = parse(text.as_deref().unwrap_or_default())?;
+    if let Some(dir) = dir {
+        if config.dir.is_none() {
+            bail!("it doesn't ask for a directory, so it can't be given {dir}");
+        }
+        config.dir = Some(dir.to_string());
+        table.insert("dir".into(), dir.into());
+    }
     config.path = path.to_string_lossy().into_owned();
     let mut warnings = warnings(&config, &imports);
     if text.is_none() {

@@ -30,7 +30,7 @@ pub struct Add {
     pub max_tokens: Option<u32>,
     pub max_model_calls: Option<u32>,
     /// Catalog entries to install and give it.
-    pub install: Vec<String>,
+    pub install: Vec<Install>,
     /// Instead of the built-in one.
     pub catalog: Option<PathBuf>,
     /// Where installed components are kept.
@@ -42,6 +42,26 @@ pub struct Add {
     pub config: PathBuf,
 }
 
+/// A catalog entry to install.
+#[derive(Clone)]
+pub struct Install {
+    pub entry: String,
+    /// The tool's name in the config.
+    pub name: String,
+    /// Given to it instead of the directory it asks for.
+    pub dir: Option<PathBuf>,
+}
+
+impl From<String> for Install {
+    fn from(entry: String) -> Self {
+        Self {
+            name: entry.clone(),
+            entry,
+            dir: None,
+        }
+    }
+}
+
 pub async fn add(add: Add) -> Result<()> {
     // Before downloading what nobody could then approve.
     if !add.install.is_empty() && !add.allow.yes {
@@ -51,11 +71,12 @@ pub async fn add(add: Add) -> Result<()> {
         check_terminal()?;
         ask(question)
     })
-    .await
+    .await?;
+    Ok(())
 }
 
-/// `add`, asking with `ask` unless `--yes` was given.
-pub async fn add_asking(add: Add, mut ask: impl FnMut(&str) -> Result<bool>) -> Result<()> {
+/// `add`, asking with `ask` unless `--yes` was given. Whether it was added.
+pub async fn add_asking(add: Add, mut ask: impl FnMut(&str) -> Result<bool>) -> Result<bool> {
     let read_config = || {
         std::fs::read_to_string(&add.config)
             .with_context(|| format!("reading config {}", add.config.display()))
@@ -77,16 +98,21 @@ pub async fn add_asking(add: Add, mut ask: impl FnMut(&str) -> Result<bool>) -> 
 
     // Downloaded before any question, so a failure costs no answers.
     let mut tools = Vec::new();
-    for entry in entries {
+    for (install, entry) in add.install.iter().zip(entries) {
+        let dir = install
+            .dir
+            .as_ref()
+            .map(|dir| dir.to_str().context("the directory isn't UTF-8"));
         let from = Reference::parse(&entry.from)?;
         tools.push(
             Downloaded::get(
-                &entry.name,
+                &install.name,
                 from,
                 Some(&entry.sha256),
                 None,
                 &add.store,
                 &add.data_dir,
+                dir.transpose()?,
             )
             .await?,
         );
@@ -98,11 +124,15 @@ pub async fn add_asking(add: Add, mut ask: impl FnMut(&str) -> Result<bool>) -> 
     let mut added = String::new();
     let mut approved = Vec::new();
     let mut new = BTreeMap::new();
-    for tool in &tools {
+    for (install, tool) in add.install.iter().zip(&tools) {
         tool.show("matches the catalog");
         // With the tools before it, which may use the same secret.
         let users = env_users(&text)?;
         let grants = approve(&tool.request.grants, &add.allow, &users, |question| {
+            // zaun picked this one itself, and the review shows it.
+            if install.dir.is_some() {
+                return Ok(true);
+            }
             // Nobody to ask: only what the flags allow.
             if add.allow.yes {
                 Ok(false)
@@ -141,7 +171,7 @@ pub async fn add_asking(add: Add, mut ask: impl FnMut(&str) -> Result<bool>) -> 
         };
         if !ask(&question)? {
             println!("Not added.");
-            return Ok(());
+            return Ok(false);
         }
     }
 
@@ -164,7 +194,7 @@ pub async fn add_asking(add: Add, mut ask: impl FnMut(&str) -> Result<bool>) -> 
         add.name, add.name,
     );
     remind_env(&approved);
-    Ok(())
+    Ok(true)
 }
 
 async fn review(
@@ -178,18 +208,18 @@ async fn review(
         .map_err(|e| anyhow::anyhow!("{config} with this agent: {e}"))
 }
 
-fn check_terminal() -> Result<()> {
+pub(crate) fn check_terminal() -> Result<()> {
     if !std::io::stdin().is_terminal() {
         bail!("not a terminal, so nobody to ask; pass --yes to add it anyway");
     }
     Ok(())
 }
 
-/// The catalog's entries for `--install`, once each tool is known to be
+/// The catalog's entry for each `--install`, once each tool is known to be
 /// named once and to be new, or for `--tool`, to be there.
 fn select(add: &Add, config: &str) -> Result<Vec<Entry>> {
     let mut seen = BTreeSet::new();
-    for tool in add.tools.iter().chain(&add.install) {
+    for tool in add.tools.iter().chain(names(&add.install)) {
         if !seen.insert(tool) {
             bail!("tool '{tool}' is named more than once");
         }
@@ -199,7 +229,7 @@ fn select(add: &Add, config: &str) -> Result<Vec<Entry>> {
         let tools = parsed.get("tools").and_then(|tools| tools.as_table());
         tools.is_some_and(|tools| tools.contains_key(tool))
     };
-    let mut entries = if add.install.is_empty() && add.tools.iter().all(|tool| configured(tool)) {
+    let entries = if add.install.is_empty() && add.tools.iter().all(|tool| configured(tool)) {
         Vec::new()
     } else {
         catalog::load(add.catalog.as_deref())?
@@ -210,20 +240,29 @@ fn select(add: &Add, config: &str) -> Result<Vec<Entry>> {
             bail!("no tool named '{tool}'. The catalog has one: use --install {tool}");
         }
     }
-    for tool in &add.install {
+    for tool in names(&add.install) {
         if configured(tool) {
             bail!(
                 "it already has a tool named '{tool}'. To use that one: --tool {tool}. To install \
                  another beside it, use `zaun tools add` with a new name"
             );
         }
-        if !has(&entries, tool) {
-            bail!("the catalog has no tool named '{tool}'. Find one with `zaun tools search`");
-        }
     }
-    entries.retain(|entry| add.install.contains(&entry.name));
-    entries.sort_by_key(|entry| add.install.iter().position(|name| *name == entry.name));
-    Ok(entries)
+    let mut entries: BTreeMap<_, _> = entries.into_iter().map(|e| (e.name.clone(), e)).collect();
+    add.install
+        .iter()
+        .map(|Install { entry, .. }| {
+            entries.remove(entry).with_context(|| {
+                format!(
+                    "the catalog has no tool named '{entry}'. Find one with `zaun tools search`"
+                )
+            })
+        })
+        .collect()
+}
+
+fn names(install: &[Install]) -> impl Iterator<Item = &String> {
+    install.iter().map(|install| &install.name)
 }
 
 fn insert(text: &str, name: &str, table: toml_edit::Table) -> Result<String> {
@@ -238,7 +277,12 @@ fn agent_table(add: &Add) -> Result<toml_edit::Table> {
     if let Some(model) = &add.model {
         table.insert("model", toml_edit::value(model));
     }
-    let tools: Vec<_> = add.tools.iter().chain(&add.install).cloned().collect();
+    let tools: Vec<_> = add
+        .tools
+        .iter()
+        .chain(names(&add.install))
+        .cloned()
+        .collect();
     if !tools.is_empty() {
         table.insert("tools", list(&tools));
     }
@@ -338,10 +382,10 @@ mod tests {
     }
 
     fn select_names(tools: &[&str], install: &[&str]) -> Result<Vec<String>> {
-        let own = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let own = |name: &&str| name.to_string();
         let add = Add {
-            tools: own(tools),
-            install: own(install),
+            tools: tools.iter().map(own).collect(),
+            install: install.iter().map(own).map(Install::from).collect(),
             ..options()
         };
         let entries = select(&add, "[tools.files]\npath = \"mine.wasm\"\n")?;

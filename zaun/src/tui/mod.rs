@@ -196,6 +196,7 @@ async fn submit(
     generation: u64,
     send: &mpsc::UnboundedSender<Msg>,
 ) -> Result<crate::db::Run> {
+    crate::builder::refresh(client, &agent).await?;
     let session = match session {
         Some(session) => session,
         None => {

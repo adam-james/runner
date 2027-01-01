@@ -366,6 +366,50 @@ reload` loads the agent. Other flags: `--model`, `--include-date`, `--max-tokens
 `--system-prompt TEXT` and
 `--config` (default `zaun.toml`).
 
+## Getting help from the builder
+
+The builder is an agent that helps you set up others. Add it once, then tell it
+what you want:
+
+```bash
+zaun agents add-builder
+zaun config reload
+zaun chat --agent builder
+```
+
+```text
+> Make me an agent that can tell me the weather. Call it forecast.
+
+There's a weather tool in the catalog that fits. It reaches api.open-meteo.com
+and geocoding-api.open-meteo.com, and needs no secrets.
+
+cd '/home/me/zaun' &&
+  zaun agents add forecast \
+  --config '/home/me/zaun/zaun.toml' \
+  --provider anthropic \
+  --install weather \
+  --system-prompt 'You report the weather. Keep it brief.'
+```
+
+It can't change anything. You run the command it gives you, which shows what the
+agent could reach and [asks before saving](#adding-an-agent). Check the command
+first, as you would any command someone sends you.
+
+It's an ordinary agent with one tool, the catalog's `files`, that can only read
+the directory beside the daemon's data directory (`~/.zaun/service-builder` by
+default). The directory has to be private and hold nothing else: if anything else
+is in it, zaun stops rather than let the builder read it. Before each message in `zaun chat`, `zaun run` or `zaun tui`, zaun
+writes `setup.json` there: the config file's path, the providers, agents and
+tools with what they can reach, and the catalog. The model's provider sees it
+like anything else a tool returns. It has the names of environment variables,
+but no values, headers, gateway URLs or system prompts. If it can't be written,
+the message isn't sent. A scheduled run doesn't write it, so it may be old
+there.
+
+`add-builder` uses the default agent's provider. Other flags: `--name`,
+`--provider`, `--model`, `--config` and `--yes`. Its prompt and access are in
+the config, so you can edit them.
+
 ## Reloading the config
 
 `zaun config reload` has the daemon load the config it was started with

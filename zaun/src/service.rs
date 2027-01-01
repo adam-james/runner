@@ -281,6 +281,16 @@ fn default_notification_limit() -> usize {
     100
 }
 
+/// Which config file the daemon loads, as `GET /v1/config` reports it. Not
+/// what's in it, which can hold credentials.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ConfigFile {
+    /// Absolute, as a client may be running somewhere else.
+    pub path: String,
+    /// Where the daemon runs, which relative paths in the config start from.
+    pub working_dir: String,
+}
+
 /// What a config reload changed, as `POST /v1/config/reload` reports it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConfigReload {
@@ -440,6 +450,7 @@ impl Service {
             .route("/v1/agents", get(list_agents))
             .route("/v1/agent-versions/{id}", get(agent_version))
             .route("/v1/components", get(list_components))
+            .route("/v1/config", get(config_file))
             .route("/v1/config/reload", post(reload_config))
             .route("/v1/sessions", get(list_sessions).post(create_session))
             .route("/v1/sessions/{id}/audit", get(session_audit))
@@ -949,6 +960,21 @@ fn changed_fields(old: &Value, new: &Value) -> Option<Vec<String>> {
 /// startup, starts new runs on it. Runs already going keep the one they
 /// started with. Its new agent versions are stored before anything uses
 /// them, so each run's audit trail names one that can be read.
+async fn config_file(State(s): State<Service>) -> Result<Json<ConfigFile>, ApiError> {
+    let reloader = s.reloader.as_ref().ok_or_else(|| {
+        ApiError(
+            StatusCode::NOT_FOUND,
+            "this service has no config file".into(),
+        )
+    })?;
+    let path = std::path::absolute(&reloader.config).map_err(|e| internal(e.into()))?;
+    let working_dir = std::env::current_dir().map_err(|e| internal(e.into()))?;
+    Ok(Json(ConfigFile {
+        path: path.to_string_lossy().into_owned(),
+        working_dir: working_dir.to_string_lossy().into_owned(),
+    }))
+}
+
 async fn reload_config(State(s): State<Service>) -> Result<Json<ConfigReload>, ApiError> {
     let reloader = s.reloader.clone().ok_or_else(|| {
         ApiError(

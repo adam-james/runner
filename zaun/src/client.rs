@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -29,6 +29,7 @@ impl std::error::Error for RunFailed {}
 pub struct Client {
     http: HttpClient,
     info: ConnectionInfo,
+    data_dir: PathBuf,
 }
 
 impl Client {
@@ -44,7 +45,13 @@ impl Client {
                 .connect_timeout(Duration::from_secs(3))
                 .build()?,
             info,
+            data_dir: dir.to_path_buf(),
         })
+    }
+
+    /// The daemon's data directory.
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
     }
 
     async fn request(&self, method: Method, path: &str, body: Option<Value>) -> Result<Response> {
@@ -101,6 +108,11 @@ impl Client {
     /// What each configured provider and tool can do.
     pub async fn components(&self) -> Result<Vec<host::inspect::Capabilities>> {
         self.json(Method::GET, "/v1/components", None).await
+    }
+
+    /// The config file the daemon loads.
+    pub async fn config_file(&self) -> Result<crate::service::ConfigFile> {
+        self.json(Method::GET, "/v1/config", None).await
     }
 
     /// Loads the daemon's config again; new runs use it if it loads.

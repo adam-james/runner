@@ -646,6 +646,7 @@ fn start_with(fixture: &Fixture, data: &std::path::Path, concurrency: usize) -> 
             .arg(&fixture.config)
             .arg("--concurrency")
             .arg(concurrency.to_string())
+            .current_dir(fixture.dir.path())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
             .spawn()
@@ -2638,6 +2639,99 @@ async fn a_component_that_changes_during_the_review_is_not_what_was_approved() {
             .unwrap();
         assert_ne!(std::fs::read_to_string(&fixture.config).unwrap(), text);
     }
+}
+
+#[tokio::test]
+#[ignore = "requires WASM fixture build"]
+async fn a_builders_turn_starts_with_the_setup_as_it_is_now() {
+    let fixture = Fixture::new();
+    let data = fixture.dir.path().join("service");
+    let dir = fixture.dir.path().join("service-builder");
+    let mut text = std::fs::read_to_string(&fixture.config).unwrap();
+    // As build.sh's paths are: relative to where the daemon runs.
+    for section in ["providers", "tools"] {
+        let parsed: toml::Table = toml::from_str(&text).unwrap();
+        let path = parsed[section]["fixture"]["path"].as_str().unwrap();
+        let name = format!("{section}.wasm");
+        std::fs::copy(path, fixture.dir.path().join(&name)).unwrap();
+        text = text.replace(path, &name);
+    }
+    let parsed: toml::Table = toml::from_str(&text).unwrap();
+    let text = format!(
+        "{text}[tools.read_setup]\npath = {}\ndir = {:?}\n\
+         [agents.helper]\nprovider = \"fixture\"\ntools = [\"read_setup\"]\n",
+        parsed["tools"]["fixture"]["path"], dir,
+    );
+    std::fs::write(&fixture.config, &text).unwrap();
+    let _daemon = start(&fixture, &data);
+    let client = connect(&data).await;
+    let run = |agent: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_zaun"))
+            .arg("--data-dir")
+            .arg(&data)
+            .args(["run", "hello", "--agent", agent])
+            // Its config and components are found from anywhere.
+            .current_dir("/")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned()
+            + &String::from_utf8_lossy(&output.stderr);
+        (output.status.success(), text)
+    };
+    let file = dir.join("setup.json");
+
+    // Only for an agent that can read it, whatever its name.
+    let (ok, out) = run("default");
+    assert!(ok, "{out}");
+    assert!(!file.exists());
+    let (ok, out) = run("helper");
+    assert!(ok, "{out}");
+    let summary = std::fs::read_to_string(&file).unwrap();
+    assert!(summary.contains("\"notools\""), "{summary}");
+    assert!(!summary.contains("host-only-fixture-key"), "{summary}");
+    assert!(!summary.contains("needs_reload"), "{summary}");
+    assert!(!summary.contains("problem"), "{summary}");
+    // So is the config, by the command it suggests.
+    let parsed: Value = serde_json::from_str(&summary).unwrap();
+    let command = parsed["add_command"].as_str().unwrap().replace(
+        "zaun agents add NAME",
+        &format!("{} agents add suggested", env!("CARGO_BIN_EXE_zaun")),
+    );
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg(format!("{command} --provider fixture --yes"))
+        .current_dir("/")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        summary.contains(fixture.config.to_str().unwrap()),
+        "{summary}"
+    );
+
+    // Saved since, and not loaded yet.
+    let new = format!("{text}[agents.later]\nprovider = \"fixture\"\n");
+    std::fs::write(&fixture.config, new).unwrap();
+    run("helper");
+    let summary: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let agents = summary["agents"].as_array().unwrap();
+    let later = agents.iter().find(|a| a["name"] == "later").unwrap();
+    assert_eq!(later["needs_reload"], true);
+
+    // Without a summary it could rely on, nothing is sent.
+    let before = client.runs(None).await.unwrap().len();
+    std::fs::write(&fixture.config, "not toml").unwrap();
+    let (ok, out) = run("helper");
+    assert!(!ok && out.contains("nothing was sent"), "{out}");
+    assert_eq!(client.runs(None).await.unwrap().len(), before);
+
+    // Nor if it could read something else.
+    std::fs::write(&fixture.config, &text).unwrap();
+    std::fs::write(dir.join("personal.txt"), "").unwrap();
+    let (ok, out) = run("helper");
+    assert!(!ok && out.contains("personal.txt"), "{out}");
+    assert_eq!(client.runs(None).await.unwrap().len(), before);
 }
 
 #[tokio::test]
