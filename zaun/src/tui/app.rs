@@ -475,7 +475,7 @@ impl App {
             review.question.is_some() && self.session.as_ref() == Some(&review.session)
         });
         if here && self.popup.is_none() && self.input.is_empty() {
-            self.popup = Some(Popup::Review);
+            self.open_review();
         }
     }
 
@@ -1589,6 +1589,21 @@ mod tests {
         app.popup = Some(Popup::Help);
         app.update(question());
         assert_eq!(app.popup, Some(Popup::Help));
+    }
+
+    #[test]
+    fn a_review_opened_by_returning_has_to_settle_again() {
+        let mut app = app(Some("s"));
+        app.update(question());
+        read(&mut app);
+        app.update(press(KeyCode::Esc));
+        app.select(None);
+        app.select(Some("s".into()));
+        assert_eq!(app.popup, Some(Popup::Review));
+        assert!(app.update(press(KeyCode::Char('y'))).is_empty());
+        read(&mut app);
+        let answer = app.update(press(KeyCode::Char('y')));
+        assert_eq!(answer, vec![Action::Answer(true)]);
     }
 
     #[test]
