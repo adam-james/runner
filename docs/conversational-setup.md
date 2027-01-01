@@ -75,9 +75,8 @@ suggest selecting it with `--tool` instead.
 Build it in three steps:
 
 1. [`zaun agents add-builder`](configuration.md#getting-help-from-the-builder)
-   adds an agent that reads the setup and says which `zaun agents add` command
-   to run. Done.
-2. The builder proposes the change, and `zaun chat` reviews and saves it.
+   adds an agent that reads the setup. Done.
+2. The builder proposes an agent, and `zaun chat` reviews and saves it. Done.
 3. `zaun init` offers to add the builder.
 
 Once the builder ships, let `init` offer to configure it and start a chat.
