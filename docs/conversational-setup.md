@@ -115,7 +115,8 @@ reading configuration.
 `propose_changes` is an ordinary WASM tool with no file or network grants.
 Its input names the agent and provider, with separate lists for installed
 tools (`tools`) and catalog entries (`install`). The builder can write
-instructions in an optional `system_prompt`. The following proposal matches
+instructions in an optional `system_prompt`, and choose a `model` other than the
+provider's. The following proposal matches
 the briefing command above.
 
 ```json

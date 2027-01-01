@@ -80,6 +80,9 @@ synchronous WASI 0.2 components. Everything still builds for the
   text file (creating parent directories), and `edit_file` replaces an
   exact piece of one. Both need a `dir` with `dir_writable`. See
   [Files](tools.md#files).
+- `tools/propose-changes/` — `propose_changes`: how the builder agent will
+  propose a new agent. It only checks the proposal's shape, and reaches
+  nothing. See [Conversational setup](conversational-setup.md#how-a-proposal-reaches-the-terminal).
 - `tools/rustdocs/` — `rust_docs`: a crate's docs, or one item's, from
   docs.rs (doc.rust-lang.org for `std`, `core` and `alloc`), as text. See
   [Rust docs](tools.md#rust-docs).

@@ -1,0 +1,4 @@
+# What this tool asks for when someone installs it with `zaun tools add`.
+# Nothing: it only checks a proposal's shape. `zaun chat` shows the proposal
+# to the person, and adds the agent if they say yes.
+timeout_secs = 30
