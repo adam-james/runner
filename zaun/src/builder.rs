@@ -2,7 +2,7 @@
 //! ordinary one, with a prompt and two tools. One reads a directory, where the
 //! client writes a summary of the config and the catalog before each of its
 //! turns, without prompts or credentials. The other takes a proposal for a new
-//! agent and does nothing with it. Once the turn ends, `zaun chat` reads the
+//! agent and does nothing with it. Once the turn ends, `zaun chat` or the TUI reads the
 //! proposal from the run's events and has the person review it, as
 //! `zaun agents add` would. The builder itself can't change anything.
 
@@ -17,7 +17,8 @@ use crate::agents;
 use crate::catalog::{self, Entry};
 use crate::client::Client;
 use crate::db::Event;
-use crate::install::{Allow, ask, env_users, replace};
+use crate::install::{Allow, ask, default_store, env_users, replace};
+use crate::reviewer::{Interrupted, Reviewer, Terminal};
 
 /// The catalog tool that reads the summary.
 const READER: &str = "files";
@@ -57,7 +58,7 @@ after proposing, in a sentence, and never say that an agent was added because yo
 it was only if it's in /setup.json. If they turned it down, ask what to change.
 
 If can_review in /setup.json is false, nobody would see a proposal. Don't make one: say to talk to \
-you with `zaun chat` in a terminal instead.
+you with `zaun chat` or `zaun tui` in a terminal instead.
 
 If a tool needs a secret, name the environment variable to set where the daemon runs. Never ask \
 for its value. An agent with needs_reload is saved, but can't be used until they run `zaun config \
@@ -153,10 +154,10 @@ pub async fn add(add: Add) -> Result<()> {
             max_model_calls: None,
             config: add.config,
         },
-        |question| {
+        Terminal(|question: &str| {
             agents::check_terminal()?;
             ask(question)
-        },
+        }),
     )
     .await;
     if made && !matches!(added, Ok(true)) {
@@ -399,16 +400,16 @@ pub enum Outcome {
     Unusable(String),
 }
 
-/// Reviews a proposal with the person as `zaun agents add` would, asking with
-/// `ask`, and adds the agent if they say yes.
+/// Has `reviewer` review a proposal as `zaun agents add` would, and adds the
+/// agent if they say yes.
 pub async fn review(
     client: &Client,
     proposal: Proposal,
     catalog: Option<&Path>,
     store: &Path,
-    ask: impl FnMut(&str) -> Result<bool>,
+    reviewer: impl Reviewer,
 ) -> Result<Outcome> {
-    let data_dir = std::path::absolute(client.data_dir())?;
+    let data_dir = client.data_dir().to_path_buf();
     let crate::service::ConfigFile {
         path: config,
         working_dir,
@@ -442,11 +443,76 @@ pub async fn review(
     };
     // The config's relative paths start from where the daemon runs.
     let _back = WorkingDir::enter(Path::new(&working_dir))?;
-    Ok(if agents::add_asking(add, ask).await? {
+    Ok(if agents::add_asking(add, reviewer).await? {
         Outcome::Added
     } else {
         Outcome::TurnedDown
     })
+}
+
+/// How often in a row the builder is told what's wrong with a proposal before
+/// it's left to the person.
+pub const MAX_CORRECTIONS: usize = 2;
+
+pub struct Reviewed {
+    /// The agents that were added and can be talked to now.
+    pub loaded: Vec<String>,
+    /// What to tell the builder about the proposals that can't be used.
+    pub unusable: Option<String>,
+}
+
+/// Has `reviewer` review each agent proposed in a run that ended, and offers
+/// to load the ones they add. Only one at a time: it works from the daemon's
+/// directory. Only for a run that was just asked for, never a replayed one.
+pub async fn review_run(
+    client: &Client,
+    run: &str,
+    reviewer: &mut impl Reviewer,
+) -> Result<Reviewed> {
+    let mut reviewed = Reviewed {
+        loaded: Vec::new(),
+        unusable: None,
+    };
+    if client.run(run).await?.status != "completed" {
+        return Ok(reviewed);
+    }
+    let store = default_store();
+    let (mut added, mut unusable) = (Vec::new(), Vec::new());
+    for proposal in proposals(&client.events(run).await?) {
+        let name = proposal.name.clone();
+        reviewer.show(&format!(
+            "\nThe builder proposes an agent named {name:?}.\n\n"
+        ));
+        match review(client, proposal, None, &store, &mut *reviewer).await {
+            Ok(Outcome::Added) => added.push(name),
+            Ok(Outcome::TurnedDown) => {}
+            Ok(Outcome::Unusable(why)) => {
+                unusable.push(format!("The proposal for {name:?} can't be used: {why}."));
+            }
+            Err(error) if error.is::<Interrupted>() => return Err(error),
+            Err(error) => reviewer.error(&format!("'{name}' wasn't added: {error:#}")),
+        }
+    }
+    if !added.is_empty() {
+        reviewer.show("\n");
+        if reviewer.ask("Load it now? Any other edits to the config file load too.")? {
+            match client.reload_config().await {
+                Ok(reload) => {
+                    reviewer.show(&crate::changes::render_reload(&reload));
+                    reviewed.loaded = added;
+                }
+                Err(error) => reviewer.error(&format!(
+                    "it's saved, but the daemon still uses the config it had: {error:#}"
+                )),
+            }
+        } else {
+            reviewer.show("Not loaded. `zaun config reload` loads it.\n");
+        }
+    }
+    if !unusable.is_empty() {
+        reviewed.unusable = Some(unusable.join(" ") + " Propose it again with that fixed.");
+    }
+    Ok(reviewed)
 }
 
 /// Goes back to the directory this was run from once it's dropped.

@@ -2,6 +2,8 @@
 //! talks to the daemon: whatever needs it comes back from `update` as an
 //! `Action` for the event loop to carry out.
 
+use std::time::{Duration, Instant};
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::Value;
 
@@ -11,6 +13,9 @@ use crate::ui::{ARGS_LIMIT, denials_line, name, token_usage_line, tool_call, tru
 
 /// How far PgUp/PgDn scroll the conversation.
 const PAGE: u16 = 10;
+/// How long a review's question has to be on screen, with nothing typed, for
+/// a key to answer it. Longer than a held key takes to repeat.
+const SETTLE: Duration = Duration::from_millis(600);
 
 pub enum Msg {
     Key(KeyEvent),
@@ -55,8 +60,27 @@ pub enum Msg {
     Agents(Vec<host::AgentInfo>),
     /// The run an opened notification is about.
     Opened(Run),
+    /// Something the builder proposed is ready to review: what led up to the
+    /// question, and the question.
+    Question {
+        text: String,
+        question: String,
+    },
+    /// The review of a run's proposals is over, with anything left to show.
+    Reviewed {
+        text: String,
+        /// Tells the builder about the proposals that couldn't be used.
+        correction: Option<Correction>,
+    },
     Notice(String),
     Error(String),
+}
+
+pub struct Correction {
+    pub run: Run,
+    pub prompt: String,
+    /// How many in a row this is.
+    pub number: usize,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -67,7 +91,11 @@ pub enum Action {
         agent: String,
         prompt: String,
         generation: u64,
+        /// How many corrections in a row it is, if it's one.
+        corrections: usize,
     },
+    /// Answer the review's question.
+    Answer(bool),
     Cancel(String),
     /// Mark the notification read if it isn't, and look up its run.
     OpenNotification {
@@ -120,6 +148,34 @@ pub enum Popup {
     ConfirmCancel(String),
     /// The notifications, with the highlighted one's index.
     Notifications(usize),
+    /// `App::review`.
+    Review,
+}
+
+/// What the builder proposed, as far as it's been reviewed.
+#[derive(Default)]
+pub struct Review {
+    pub text: String,
+    /// `None` while there's something to wait for, or once it's `over`.
+    pub question: Option<String>,
+    pub over: bool,
+    /// Lines scrolled down from the top.
+    pub scroll: u16,
+    /// The end of `text` has been on screen.
+    pub read: bool,
+    /// Since when the question has been on screen with nothing typed.
+    pub quiet_since: Option<Instant>,
+}
+
+impl Review {
+    /// Whether `y` would say yes now.
+    pub fn can_approve(&self) -> bool {
+        self.question.is_some() && self.read
+    }
+
+    fn settled(&self) -> bool {
+        self.quiet_since.is_some_and(|at| at.elapsed() >= SETTLE)
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -240,6 +296,9 @@ pub struct App {
     /// drawn, so lines that arrive while scrolled up don't move the view.
     pub layout: (u16, u16, u16),
     pub popup: Option<Popup>,
+    /// Opened with Ctrl-R, never by itself: it would take keys meant for
+    /// something else.
+    pub review: Option<Review>,
     /// A notice, or an error if `true`, shown in the status bar until the next key.
     pub status: Option<(bool, String)>,
     /// The newest notifications, newest first, as last listed.
@@ -275,6 +334,7 @@ impl App {
             scroll: 0,
             layout: (0, 0, 0),
             popup: None,
+            review: None,
             status: None,
             notifications: Vec::new(),
             reveal: None,
@@ -363,9 +423,90 @@ impl App {
             Msg::Notifications(notifications) => return self.notifications(notifications),
             Msg::Agents(agents) => self.agents_listed(agents),
             Msg::Opened(run) => return self.open_run(run),
+            Msg::Question { text, question } => self.question(text, question),
+            Msg::Reviewed { text, correction } => return self.reviewed(text, correction),
             Msg::Notice(text) => self.status = Some((false, text)),
             Msg::Error(text) => self.status = Some((true, text)),
         }
+        Vec::new()
+    }
+
+    fn question(&mut self, text: String, question: String) {
+        // What an earlier review ended with may not have been seen yet.
+        let before = match self.review.take() {
+            Some(review) if review.over => review.text,
+            _ => String::new(),
+        };
+        self.review = Some(Review {
+            text: before + &text,
+            question: Some(question),
+            ..Review::default()
+        });
+    }
+
+    fn reviewed(&mut self, text: String, correction: Option<Correction>) -> Vec<Action> {
+        if text.is_empty() {
+            // Most of a builder's turns propose nothing.
+            if self.review.as_ref().is_some_and(|review| !review.over) {
+                self.review = None;
+                self.popup.take_if(|popup| *popup == Popup::Review);
+            }
+        } else {
+            self.question(text, String::new());
+            if let Some(review) = &mut self.review {
+                review.question = None;
+                review.over = true;
+            }
+        }
+        let submit = correction.map(|correction| Action::Submit {
+            session: Some(correction.run.session_id),
+            agent: correction.run.agent,
+            prompt: correction.prompt,
+            generation: self.generation,
+            corrections: correction.number,
+        });
+        submit.into_iter().collect()
+    }
+
+    fn review_key(&mut self, key: KeyEvent) -> Vec<Action> {
+        let Some(review) = &mut self.review else {
+            return Vec::new();
+        };
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Up => review.scroll = review.scroll.saturating_sub(1),
+            KeyCode::Down => review.scroll = review.scroll.saturating_add(1),
+            KeyCode::PageUp => review.scroll = review.scroll.saturating_sub(PAGE),
+            KeyCode::PageDown => review.scroll = review.scroll.saturating_add(PAGE),
+            KeyCode::Home => review.scroll = 0,
+            KeyCode::End => review.scroll = u16::MAX,
+            // Ctrl-R opens it again, unless there's nothing left to answer.
+            KeyCode::Esc => {
+                if review.over {
+                    self.review = None;
+                }
+                return Vec::new();
+            }
+            KeyCode::Char(c) if review.question.is_some() => {
+                let settled = review.settled();
+                // Whoever is typing something else didn't mean to answer.
+                review.quiet_since = Some(Instant::now());
+                let answer = match c {
+                    'y' | 'Y' if plain && settled && review.can_approve() => Some(true),
+                    'n' | 'N' if plain && settled => Some(false),
+                    _ => None,
+                };
+                if let Some(answer) = answer {
+                    *review = Review::default();
+                    self.popup = Some(Popup::Review);
+                    return vec![Action::Answer(answer)];
+                }
+            }
+            _ => {}
+        }
+        self.popup = Some(Popup::Review);
         Vec::new()
     }
 
@@ -540,6 +681,7 @@ impl App {
             KeyCode::Char('a') if ctrl => self.open_agents(),
             KeyCode::Char('o') if ctrl => self.focus_sessions(),
             KeyCode::Char('b') if ctrl => self.toggle_sidebar(),
+            KeyCode::Char('r') if ctrl => self.open_review(),
             KeyCode::Tab => self.cycle_focus(1),
             KeyCode::BackTab => self.cycle_focus(FOCUS_ORDER.len() - 1),
             KeyCode::PageUp => self.scroll = self.scroll.saturating_add(PAGE),
@@ -607,6 +749,17 @@ impl App {
         self.agents = agents;
     }
 
+    fn open_review(&mut self) {
+        match &mut self.review {
+            Some(review) => {
+                // It hasn't been on screen since it was closed.
+                review.quiet_since = None;
+                self.popup = Some(Popup::Review);
+            }
+            None => self.status = Some((false, "nothing to review".into())),
+        }
+    }
+
     fn open_agents(&mut self) {
         let index = self
             .agents
@@ -651,6 +804,7 @@ impl App {
                     agent: self.agent.clone(),
                     prompt,
                     generation: self.generation,
+                    corrections: 0,
                 }];
             }
             KeyCode::Esc => self.focus = Focus::Conversation,
@@ -759,6 +913,7 @@ impl App {
                 }
             }
             Popup::Notifications(index) => return self.notifications_key(index, key),
+            Popup::Review => return self.review_key(key),
         }
         Vec::new()
     }
@@ -1162,6 +1317,7 @@ mod tests {
                 agent: "default".into(),
                 prompt: "second task".into(),
                 generation: 1,
+                corrections: 0,
             }]
         );
         // A second Enter can't create another session meanwhile.
@@ -1227,6 +1383,7 @@ mod tests {
                 agent: "default".into(),
                 prompt: "h".into(),
                 generation: 0,
+                corrections: 0,
             }]
         );
         assert!(app.input.is_empty());
@@ -1357,5 +1514,117 @@ mod tests {
         app.popup = Some(Popup::Agents(2));
         app.update(Msg::Agents(vec![agent("added"), agent("default")]));
         assert_eq!(app.popup, Some(Popup::Agents(1)), "c is gone");
+    }
+
+    fn question() -> Msg {
+        Msg::Question {
+            text: "Tool 'weather'\n".into(),
+            question: "Add it?".into(),
+        }
+    }
+
+    /// As if it had been on screen, to the end, for a while.
+    fn read(app: &mut App) {
+        let review = app.review.as_mut().unwrap();
+        review.read = true;
+        review.quiet_since = Instant::now().checked_sub(SETTLE);
+    }
+
+    #[test]
+    fn a_review_opens_only_when_asked_for() {
+        let mut app = app(Some("s"));
+        app.update(ctrl('r'));
+        assert_eq!(app.popup, None);
+        type_text(&mut app, "ma");
+        app.update(question());
+        // What's being typed goes where it was going.
+        type_text(&mut app, "y");
+        assert_eq!((app.popup.as_ref(), app.input.as_str()), (None, "may"));
+        assert!(app.review.is_some());
+
+        app.update(ctrl('r'));
+        assert_eq!(app.popup, Some(Popup::Review));
+        // Closing it doesn't answer, and it can be opened again.
+        assert!(app.update(press(KeyCode::Esc)).is_empty());
+        assert_eq!(app.popup, None);
+        app.update(ctrl('r'));
+        read(&mut app);
+        let answer = app.update(press(KeyCode::Char('y')));
+        assert_eq!(answer, vec![Action::Answer(true)]);
+        // The same key again isn't for the next question.
+        assert!(app.update(press(KeyCode::Char('y'))).is_empty());
+        app.update(question());
+        assert!(app.update(press(KeyCode::Char('y'))).is_empty());
+        assert_eq!(app.popup, Some(Popup::Review));
+    }
+
+    #[test]
+    fn only_a_key_pressed_after_reading_it_all_approves() {
+        let mut app = app(Some("s"));
+        app.update(question());
+        app.update(ctrl('r'));
+        // Not drawn yet.
+        assert!(app.update(press(KeyCode::Char('y'))).is_empty());
+        // Drawn, but not to the end: no is fine, yes isn't.
+        read(&mut app);
+        app.review.as_mut().unwrap().read = false;
+        assert!(app.update(press(KeyCode::Char('y'))).is_empty());
+        read(&mut app);
+        // In the middle of a word, or held down.
+        for c in ['m', 'y', 'y'] {
+            assert!(app.update(press(KeyCode::Char(c))).is_empty(), "{c}");
+        }
+        read(&mut app);
+        for key in [ctrl('y'), press(KeyCode::Enter), press(KeyCode::Down)] {
+            assert!(app.update(key).is_empty());
+            read(&mut app);
+        }
+        app.review.as_mut().unwrap().read = false;
+        let answer = app.update(press(KeyCode::Char('n')));
+        assert_eq!(answer, vec![Action::Answer(false)]);
+    }
+
+    #[test]
+    fn a_review_ends_with_what_happened_and_corrects_the_builder() {
+        let mut app = app(Some("s"));
+        // A turn that proposed nothing.
+        let nothing = || Msg::Reviewed {
+            text: String::new(),
+            correction: None,
+        };
+        app.update(nothing());
+        assert!(app.review.is_none());
+        let actions = app.update(Msg::Reviewed {
+            text: "Added.\n".into(),
+            correction: Some(Correction {
+                run: run("a", "completed"),
+                prompt: "no such tool".into(),
+                number: 1,
+            }),
+        });
+        assert_eq!(
+            actions,
+            vec![Action::Submit {
+                session: Some("s".into()),
+                agent: "default".into(),
+                prompt: "no such tool".into(),
+                generation: 0,
+                corrections: 1,
+            }]
+        );
+        // It stays until it's been seen, with whatever comes next.
+        app.update(nothing());
+        app.update(question());
+        let text = &app.review.as_ref().unwrap().text;
+        assert_eq!(text, "Added.\nTool 'weather'\n");
+        app.update(Msg::Reviewed {
+            text: "Not added.\n".into(),
+            correction: None,
+        });
+        app.update(ctrl('r'));
+        app.update(press(KeyCode::Char('y')));
+        assert_eq!(app.popup, Some(Popup::Review));
+        app.update(press(KeyCode::Esc));
+        assert!(app.popup.is_none() && app.review.is_none());
     }
 }

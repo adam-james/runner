@@ -10,6 +10,7 @@ pub mod init;
 pub mod install;
 pub mod notify;
 pub mod oci;
+pub mod reviewer;
 pub mod schedule;
 pub mod service;
 pub mod summary;

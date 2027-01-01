@@ -1,13 +1,15 @@
 //! `zaun tui`: a full-screen client for the daemon. Sessions and their runs
 //! on one side, the selected session's conversation and a prompt on the
-//! other. Like `chat`, it only watches and submits; runs keep going after it
-//! quits, and reopening a session shows all of them again.
+//! other. Like `chat`, it only watches and submits, and has the builder's
+//! proposals reviewed; runs keep going after it quits, and reopening a session
+//! shows all of them again.
 
 mod app;
 mod markdown;
+mod review;
 mod view;
 
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -71,6 +73,7 @@ async fn event_loop(
         tokio::spawn(tick(send.clone())),
         tokio::spawn(poll(client.clone(), selection, send.clone())),
     ];
+    let reviews = review::start(client.clone(), send.clone());
     let mut app = App::new(agents, agent, session);
     // Tasks for the selected session's runs, dropped when it changes.
     let mut followers: Vec<JoinHandle<()>> = Vec::new();
@@ -91,7 +94,9 @@ async fn event_loop(
                     agent,
                     prompt,
                     generation,
+                    corrections,
                 } => {
+                    let runs = reviews.runs.clone();
                     tokio::spawn(async move {
                         let msg = match submit(
                             &client,
@@ -104,7 +109,21 @@ async fn event_loop(
                         )
                         .await
                         {
-                            Ok(run) => Msg::Submitted(run),
+                            Ok((run, proposes)) => {
+                                if proposes {
+                                    let asked = review::Asked {
+                                        run: run.clone(),
+                                        corrections,
+                                    };
+                                    tokio::spawn(review::once_ended(
+                                        client.clone(),
+                                        asked,
+                                        runs,
+                                        send.clone(),
+                                    ));
+                                }
+                                Msg::Submitted(run)
+                            }
                             Err(error) => Msg::SubmitFailed {
                                 prompt,
                                 error: format!("{error:#}"),
@@ -112,6 +131,9 @@ async fn event_loop(
                         };
                         send.send(msg).ok();
                     });
+                }
+                Action::Answer(yes) => {
+                    reviews.answers.send(yes).ok();
                 }
                 Action::Cancel(run_id) => {
                     tokio::spawn(async move {
@@ -186,7 +208,8 @@ async fn event_loop(
     outcome.map(|()| app.session)
 }
 
-/// Submits a turn, first creating its session if it has none yet.
+/// Submits a turn, first creating its session if it has none yet. Returns
+/// whether what it proposes is to be reviewed, too.
 async fn submit(
     client: &Client,
     session: Option<String>,
@@ -195,8 +218,10 @@ async fn submit(
     deadline_secs: u64,
     generation: u64,
     send: &mpsc::UnboundedSender<Msg>,
-) -> Result<crate::db::Run> {
-    crate::builder::refresh(client, &agent, false).await?;
+) -> Result<(crate::db::Run, bool)> {
+    // Someone is reading what's drawn, unless it goes to a file.
+    let can_review = io::stdout().is_terminal();
+    let proposes = crate::builder::refresh(client, &agent, can_review).await? && can_review;
     let session = match session {
         Some(session) => session,
         None => {
@@ -210,14 +235,15 @@ async fn submit(
             id
         }
     };
-    client
+    let run = client
         .submit(
             Some(session),
             Some(agent),
             prompt.to_string(),
             deadline_secs,
         )
-        .await
+        .await?;
+    Ok((run, proposes))
 }
 
 /// Keys, pastes and resizes, as messages.

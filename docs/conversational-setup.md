@@ -130,8 +130,8 @@ the briefing command above.
 
 The tool can validate the input shape. Only the client can apply the change.
 
-Start with `zaun chat` only; the TUI can talk to the builder but shows no
-review. During a live builder chat the local client captures the structured input
+`zaun chat` and the TUI both review proposals. During a live builder chat the
+local client captures the structured input
 from the proposal tool's `tool_started` event. After the matching successful
 `tool_finished` and a completed turn, it offers the [same review](#shared-review-and-save)
 as the CLI. Accept only calls from the configured proposal tool in this live

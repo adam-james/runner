@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
+use zaun::reviewer::Terminal as Asking;
 use zaun::{
     client::Client,
     db::{Database, Run},
@@ -2621,12 +2622,15 @@ async fn a_component_that_changes_during_the_review_is_not_what_was_approved() {
             config: fixture.config.clone(),
         };
         // An empty custom section: other bytes, but the same access.
-        let error = zaun::agents::add_asking(add("helper"), |_| {
-            let mut bytes = std::fs::read(&copy).unwrap();
-            bytes.extend([0, 2, 1, b'x']);
-            std::fs::write(&copy, bytes).unwrap();
-            Ok(true)
-        })
+        let error = zaun::agents::add_asking(
+            add("helper"),
+            Asking(|_: &str| {
+                let mut bytes = std::fs::read(&copy).unwrap();
+                bytes.extend([0, 2, 1, b'x']);
+                std::fs::write(&copy, bytes).unwrap();
+                Ok(true)
+            }),
+        )
         .await
         .unwrap_err()
         .to_string();
@@ -2634,7 +2638,7 @@ async fn a_component_that_changes_during_the_review_is_not_what_was_approved() {
         assert_eq!(std::fs::read_to_string(&fixture.config).unwrap(), text);
 
         // The changed file is fine once it's what was reviewed.
-        zaun::agents::add_asking(add("helper"), |_| Ok(true))
+        zaun::agents::add_asking(add("helper"), Asking(|_: &str| Ok(true)))
             .await
             .unwrap();
         assert_ne!(std::fs::read_to_string(&fixture.config).unwrap(), text);
@@ -2794,7 +2798,13 @@ async fn a_proposed_agent_is_added_only_if_the_person_says_so() {
     assert_eq!(saved(), text);
 
     let proposal = || proposed[0].clone();
-    let outcome = review(&client, proposal(), Some(&catalog), &store, |_| Ok(false));
+    let outcome = review(
+        &client,
+        proposal(),
+        Some(&catalog),
+        &store,
+        Asking(|_: &str| Ok(false)),
+    );
     assert_eq!(outcome.await.unwrap(), Outcome::TurnedDown);
     assert_eq!(saved(), text);
     assert!(!store.exists());
@@ -2802,17 +2812,27 @@ async fn a_proposed_agent_is_added_only_if_the_person_says_so() {
     // Nobody is asked about one that can't be added.
     let mut unusable = proposal();
     unusable.tools = vec!["propose_changes".into()];
-    let outcome = review(&client, unusable, Some(&catalog), &store, |_| {
-        panic!("asked")
-    });
+    let outcome = review(
+        &client,
+        unusable,
+        Some(&catalog),
+        &store,
+        Asking(|_: &str| panic!("asked")),
+    );
     assert!(matches!(outcome.await.unwrap(), Outcome::Unusable(why) if why.contains("only for")));
 
     let before = std::env::current_dir().unwrap();
     let mut asked = Vec::new();
-    let outcome = review(&client, proposal(), Some(&catalog), &store, |question| {
-        asked.push(question.to_string());
-        Ok(true)
-    });
+    let outcome = review(
+        &client,
+        proposal(),
+        Some(&catalog),
+        &store,
+        Asking(|question: &str| {
+            asked.push(question.to_string());
+            Ok(true)
+        }),
+    );
     assert_eq!(outcome.await.unwrap(), Outcome::Added);
     assert_eq!(asked, ["Add agent 'made' and tool 'new'?"]);
     assert_eq!(std::env::current_dir().unwrap(), before);
@@ -2842,7 +2862,7 @@ async fn a_proposed_agent_is_added_only_if_the_person_says_so() {
 #[cfg(unix)]
 const PROMPT: &str = "\x1b[36m>";
 
-/// `zaun chat --agent helper` with a terminal for its input, and for its
+/// `zaun chat --agent helper`, or `tui`, with a terminal for its input, and for its
 /// output too unless that goes to a file.
 #[cfg(unix)]
 struct Terminal {
@@ -2856,6 +2876,10 @@ struct Terminal {
 #[cfg(unix)]
 impl Terminal {
     fn chat(data: &std::path::Path, stdout: Option<std::fs::File>) -> Self {
+        Self::start("chat", data, stdout)
+    }
+
+    fn start(command: &str, data: &std::path::Path, stdout: Option<std::fs::File>) -> Self {
         use rustix::pty;
         let flags = pty::OpenptFlags::RDWR | pty::OpenptFlags::NOCTTY;
         let ours = pty::openpt(flags).unwrap();
@@ -2867,10 +2891,17 @@ impl Terminal {
             .write(true)
             .open(name.to_str().unwrap())
             .unwrap();
+        let size = rustix::termios::Winsize {
+            ws_row: 50,
+            ws_col: 200,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        rustix::termios::tcsetwinsize(&theirs, size).unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_zaun"))
             .arg("--data-dir")
             .arg(data)
-            .args(["chat", "--agent", "helper"])
+            .args([command, "--agent", "helper"])
             .stdin(theirs.try_clone().unwrap())
             .stdout(stdout.unwrap_or_else(|| theirs.try_clone().unwrap()))
             .stderr(theirs)
@@ -2913,6 +2944,82 @@ impl Terminal {
                 _ => panic!("no {text:?} in: {}", self.unread),
             }
         }
+    }
+}
+
+/// What a full-screen program has drawn: it sends only the cells that change.
+#[cfg(unix)]
+#[derive(Default)]
+struct Screen {
+    cells: std::collections::BTreeMap<(usize, usize), char>,
+    at: (usize, usize),
+    /// An escape sequence, or part of a character, still to be finished.
+    partial: Vec<u8>,
+}
+
+#[cfg(unix)]
+impl Screen {
+    fn draw(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.partial.push(byte);
+            if self.partial[0] != 0x1b {
+                if let Ok(text) = std::str::from_utf8(&self.partial) {
+                    let c = text.chars().next().unwrap();
+                    self.partial.clear();
+                    if !c.is_control() {
+                        self.cells.insert(self.at, c);
+                        self.at.1 += 1;
+                    }
+                }
+                continue;
+            }
+            // ESC [ parameters, then a letter.
+            let ends = self.partial.len() > 2 && (0x40..=0x7e).contains(&byte)
+                || self.partial.len() == 2 && byte != b'[';
+            if !ends {
+                continue;
+            }
+            let sequence = String::from_utf8(std::mem::take(&mut self.partial)).unwrap();
+            match byte {
+                b'H' => {
+                    let place = sequence[2..sequence.len() - 1].split_once(';');
+                    let (row, column) = place.unwrap_or(("1", "1"));
+                    self.at = (row.parse().unwrap(), column.parse().unwrap());
+                }
+                b'J' => self.cells.clear(),
+                _ => {}
+            }
+        }
+    }
+
+    fn text(&self) -> String {
+        let mut text = String::new();
+        let mut last = (0, 0);
+        for (&(row, column), c) in &self.cells {
+            if row != last.0 {
+                text.push('\n');
+                last = (row, 0);
+            }
+            // Blank cells may never have been drawn.
+            text.extend(std::iter::repeat_n(' ', column - last.1 - 1));
+            text.push(*c);
+            last.1 = column;
+        }
+        text
+    }
+}
+
+#[cfg(unix)]
+impl Terminal {
+    /// Waits for `text` to be on a full-screen program's `screen`.
+    async fn wait_to_see(&mut self, screen: &mut Screen, text: &str) {
+        let seen = async {
+            while !screen.text().contains(text) {
+                screen.draw(&self.output.recv().await.expect("output"));
+            }
+        };
+        let seen = tokio::time::timeout(Duration::from_secs(20), seen).await;
+        assert!(seen.is_ok(), "no {text:?} in: {}", screen.text());
     }
 }
 
@@ -2993,6 +3100,85 @@ async fn only_keys_typed_after_a_question_answer_it() {
     terminal.type_keys("y\n");
     terminal.wait_for("To talk to it").await;
     assert!(loaded("later").await);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires WASM fixture build"]
+async fn a_proposal_is_reviewed_in_the_tui() {
+    let fixture = Fixture::new();
+    let original = with_builder(&fixture);
+    let data = fixture.dir.path().join("service");
+    let _daemon = start(&fixture, &data);
+    let client = connect(&data).await;
+    let saved = || std::fs::read_to_string(&fixture.config).unwrap();
+    let propose = |name: &str, provider: &str| {
+        format!("named-tool:propose_changes:{{\"name\":\"{name}\",\"provider\":\"{provider}\"}}\r")
+    };
+    // Longer than a question has to be on screen before it's answered.
+    let read = || tokio::time::sleep(Duration::from_millis(1500));
+    let mut terminal = Terminal::start("tui", &data, None);
+    let mut screen = Screen::default();
+    terminal.wait_to_see(&mut screen, "Prompt").await;
+
+    // Typed on, which answers nothing; then turned down.
+    terminal.type_keys(&(propose("early", "fixture") + "y"));
+    terminal.wait_to_see(&mut screen, "Ctrl-R to review").await;
+    terminal.type_keys("y\x12y");
+    terminal
+        .wait_to_see(&mut screen, "Add agent 'early'?")
+        .await;
+    read().await;
+    assert_eq!(saved(), original);
+    terminal.type_keys("n");
+    terminal.wait_to_see(&mut screen, "Not added.").await;
+    terminal.type_keys("\x1b");
+    read().await;
+    assert_eq!(saved(), original);
+
+    // Over what was typed before, and with a provider that isn't there: the
+    // builder is told.
+    terminal.type_keys(&("\x7f\x7f".to_string() + &propose("lost", "nope")));
+    terminal.wait_to_see(&mut screen, "no provider named").await;
+    read().await;
+    assert_eq!(saved(), original);
+
+    terminal.type_keys(&propose("made", "fixture"));
+    terminal.wait_to_see(&mut screen, "Ctrl-R to review").await;
+    terminal.type_keys("\x12");
+    terminal.wait_to_see(&mut screen, "Add agent 'made'?").await;
+    read().await;
+    terminal.type_keys("yy");
+    terminal.wait_to_see(&mut screen, "Load it now?").await;
+    read().await;
+    let loaded = async || {
+        let agents = client.agents().await.unwrap();
+        agents.iter().any(|agent| agent.name == "made")
+    };
+    assert!(saved().contains("[agents.made]"));
+    assert!(!loaded().await, "the second y was for the first question");
+    terminal.type_keys("y");
+    terminal
+        .wait_to_see(&mut screen, "Ctrl-A, then pick made")
+        .await;
+    assert!(loaded().await);
+
+    // Quitting doesn't wait for an answer, and isn't one.
+    terminal.type_keys("\x1b");
+    read().await;
+    let before = saved();
+    terminal.type_keys(&propose("left", "fixture"));
+    terminal.wait_to_see(&mut screen, "Ctrl-R to review").await;
+    terminal.type_keys("\x03");
+    let quit = async {
+        while terminal.child.try_wait().unwrap().is_none() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), quit)
+        .await
+        .expect("quit");
+    assert_eq!(saved(), before);
 }
 
 #[cfg(unix)]

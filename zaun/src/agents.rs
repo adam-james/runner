@@ -15,10 +15,11 @@ use host::review::Review;
 
 use crate::catalog::{self, Entry};
 use crate::install::{
-    Allow, Downloaded, approve, ask, check_allowed, color, env_users, highlight, insert_table,
-    remind_env, render, replace,
+    Allow, Downloaded, approve, ask, check_allowed, env_users, insert_table, remind_env, render,
+    replace,
 };
 use crate::oci::Reference;
+use crate::reviewer::{Reviewer, Terminal};
 
 pub struct Add {
     pub name: String,
@@ -67,16 +68,16 @@ pub async fn add(add: Add) -> Result<()> {
     if !add.install.is_empty() && !add.allow.yes {
         check_terminal()?;
     }
-    add_asking(add, |question| {
+    let reviewer = Terminal(|question: &str| {
         check_terminal()?;
         ask(question)
-    })
-    .await?;
+    });
+    add_asking(add, reviewer).await?;
     Ok(())
 }
 
-/// `add`, asking with `ask` unless `--yes` was given. Whether it was added.
-pub async fn add_asking(add: Add, mut ask: impl FnMut(&str) -> Result<bool>) -> Result<bool> {
+/// `add`, asking `reviewer` unless `--yes` was given. Whether it was added.
+pub async fn add_asking(add: Add, mut reviewer: impl Reviewer) -> Result<bool> {
     let read_config = || {
         std::fs::read_to_string(&add.config)
             .with_context(|| format!("reading config {}", add.config.display()))
@@ -125,22 +126,21 @@ pub async fn add_asking(add: Add, mut ask: impl FnMut(&str) -> Result<bool>) -> 
     let mut approved = Vec::new();
     let mut new = BTreeMap::new();
     for (install, tool) in add.install.iter().zip(&tools) {
-        tool.show("matches the catalog");
+        reviewer.show(&tool.describe("matches the catalog"));
         // With the tools before it, which may use the same secret.
         let users = env_users(&text)?;
-        let grants = approve(&tool.request.grants, &add.allow, &users, |question| {
-            // zaun picked this one itself, and the review shows it.
-            if install.dir.is_some() {
-                return Ok(true);
-            }
-            // Nobody to ask: only what the flags allow.
-            if add.allow.yes {
-                Ok(false)
+        let mut answers = Answers {
+            reviewer: &mut reviewer,
+            // zaun picked this one itself, and the review shows it. With
+            // nobody to ask, only what the flags allow.
+            known: if install.dir.is_some() {
+                Some(true)
             } else {
-                ask(question)
-            }
-        })?;
-        println!();
+                add.allow.yes.then_some(false)
+            },
+        };
+        let grants = approve(&tool.request.grants, &add.allow, &users, &mut answers)?;
+        reviewer.show("\n");
         let table = tool.table(&grants)?;
         text = insert_table(&text, "tools", "tool", &tool.name, table.clone())?;
         added += &format!("{}\n", render(&tool.name, &table));
@@ -149,28 +149,28 @@ pub async fn add_asking(add: Add, mut ask: impl FnMut(&str) -> Result<bool>) -> 
     }
     text = insert(&text, &add.name, table.clone()).with_context(|| config.clone())?;
     let reviewed = review(&text, &add.name, &config, &new).await?;
-    print!("{}", highlight(&printable(&reviewed.text), color()));
+    reviewer.show(&printable(&reviewed.text));
     // The review has it in full, quoted; as TOML its lines could pass for
     // other settings.
     let mut shown = table;
     let prompt = shown.remove("system_prompt").is_some();
     added += &printable(&insert("", &add.name, shown)?);
-    println!(
-        "\nTo be added to {config}{}:\n\n{added}",
+    reviewer.show(&format!(
+        "\nTo be added to {config}{}:\n\n{added}\n",
         if prompt {
             ", with the prompt above"
         } else {
             ""
         }
-    );
+    ));
     if !add.allow.yes {
         let question = match &tools[..] {
             [] => format!("Add agent '{}'?", add.name),
             [tool] => format!("Add agent '{}' and tool '{}'?", add.name, tool.name),
             _ => format!("Add agent '{}' and {} tools?", add.name, tools.len()),
         };
-        if !ask(&question)? {
-            println!("Not added.");
+        if !reviewer.ask(&question)? {
+            reviewer.show("Not added.\n");
             return Ok(false);
         }
     }
@@ -186,15 +186,33 @@ pub async fn add_asking(add: Add, mut ask: impl FnMut(&str) -> Result<bool>) -> 
     }
     replace(&add.config, &text)?;
     for tool in &tools {
-        println!("Added [tools.{}] to {config}.", tool.name);
+        reviewer.show(&format!("Added [tools.{}] to {config}.\n", tool.name));
     }
-    println!(
+    reviewer.show(&format!(
         "Added [agents.{}] to {config}. Load it with `zaun config reload`, then try `zaun \
-         chat --agent {}`.",
+         chat --agent {}`.\n",
         add.name, add.name,
-    );
-    remind_env(&approved);
+    ));
+    reviewer.show(&remind_env(&approved));
     Ok(true)
+}
+
+/// A tool's questions, answered without asking if the answer is `known`.
+struct Answers<'a, R> {
+    reviewer: &'a mut R,
+    known: Option<bool>,
+}
+
+impl<R: Reviewer> Reviewer for Answers<'_, R> {
+    fn show(&mut self, text: &str) {
+        self.reviewer.show(text);
+    }
+    fn ask(&mut self, question: &str) -> Result<bool> {
+        match self.known {
+            Some(answer) => Ok(answer),
+            None => self.reviewer.ask(question),
+        }
+    }
 }
 
 async fn review(

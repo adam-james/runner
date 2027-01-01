@@ -14,6 +14,7 @@ use reqwest::Url;
 
 use crate::attest::{self, Build};
 use crate::oci::{Reference, Registry};
+use crate::reviewer::{self, Reviewer, Terminal};
 
 /// The largest component accepted. Bundled tools are a few MiB; an
 /// interpreter like the python tool is far bigger.
@@ -104,7 +105,7 @@ pub async fn add(add: Add) -> Result<()> {
         None,
     )
     .await?;
-    tool.show(checked);
+    reviewer::print(&tool.describe(checked));
     if !add.allow.yes && !std::io::stdin().is_terminal() {
         bail!(
             "not a terminal, so nobody to ask; pass --yes and --sha256 (or a reference with a digest) to add it anyway"
@@ -112,9 +113,12 @@ pub async fn add(add: Add) -> Result<()> {
     }
 
     check_allowed(&tool.request.grants.iter().collect::<Vec<_>>(), &add.allow)?;
-    let approved = approve(&tool.request.grants, &add.allow, &users, |question| {
-        add.allow.ask(question)
-    })?;
+    let approved = approve(
+        &tool.request.grants,
+        &add.allow,
+        &users,
+        &mut Terminal(|question: &str| add.allow.ask(question)),
+    )?;
     let table = tool.table(&approved)?;
     println!(
         "\nTo be added to {config}:\n\n{}",
@@ -134,17 +138,18 @@ pub async fn add(add: Add) -> Result<()> {
          `zaun config reload`.",
         add.name,
     );
-    remind_env(&approved);
+    print!("{}", remind_env(&approved));
     Ok(())
 }
 
 /// Names the env vars that `approved` grants need.
-pub(crate) fn remind_env(approved: &[Grant]) {
+pub(crate) fn remind_env(approved: &[Grant]) -> String {
     let env: std::collections::BTreeSet<_> = approved.iter().flat_map(env_of).collect();
-    if !env.is_empty() {
-        let env: Vec<_> = env.into_iter().collect();
-        println!("Set where the daemon runs: {}", env.join(", "));
+    if env.is_empty() {
+        return String::new();
     }
+    let env: Vec<_> = env.into_iter().collect();
+    format!("Set where the daemon runs: {}\n", env.join(", "))
 }
 
 /// A tool that's been downloaded and checked, and isn't saved yet.
@@ -201,16 +206,14 @@ impl Downloaded {
         })
     }
 
-    /// Prints what it is and asks for; `checked` says how its digest was.
-    pub fn show(&self, checked: &str) {
-        println!("Tool '{}' from {}", self.name, self.from);
-        print!(
-            "{}",
-            highlight(
-                &summary(&self.request, &self.digest, checked, self.build.as_ref()),
-                color()
-            )
-        );
+    /// What it is and asks for; `checked` says how its digest was.
+    pub fn describe(&self, checked: &str) -> String {
+        format!(
+            "Tool '{}' from {}\n{}",
+            self.name,
+            self.from,
+            summary(&self.request, &self.digest, checked, self.build.as_ref()),
+        )
     }
 
     /// Its `[tools.<name>]` table, with only the `approved` grants.
@@ -408,12 +411,12 @@ pub(crate) fn check_allowed(grants: &[&Grant], allow: &Allow) -> Result<()> {
     Ok(())
 }
 
-/// The grants `allow` approves, or `ask` does.
+/// The grants `allow` approves, or `reviewer` does.
 pub(crate) fn approve(
     grants: &[Grant],
     allow: &Allow,
     users: &BTreeMap<String, Vec<String>>,
-    mut ask: impl FnMut(&str) -> Result<bool>,
+    reviewer: &mut impl Reviewer,
 ) -> Result<Vec<Grant>> {
     let mut approved = Vec::new();
     for grant in grants {
@@ -429,14 +432,14 @@ pub(crate) fn approve(
             ),
             Grant::Dir { dir, .. } => (allow.dir.contains(dir), format!("--allow-dir '{dir}'")),
         };
-        println!("\n{}", highlight(&printable(&request), color()));
+        reviewer.show(&format!("\n{}\n", printable(&request)));
         if flagged {
-            println!("Allowed by {}.", printable(&hint));
-        } else if !ask(&printable(&question))? {
+            reviewer.show(&format!("Allowed by {}.\n", printable(&hint)));
+        } else if !reviewer.ask(&printable(&question))? {
             if allow.yes {
-                println!("Left out; {} would allow it.", printable(&hint));
+                reviewer.show(&format!("Left out; {} would allow it.\n", printable(&hint)));
             } else {
-                println!("Left out.");
+                reviewer.show("Left out.\n");
             }
             continue;
         }
@@ -782,10 +785,15 @@ mod tests {
         ];
         let users = BTreeMap::new();
         let mut asked = Vec::new();
-        let approved = approve(&grants, &allow(false, &[], &[]), &users, |question| {
-            asked.push(question.to_string());
-            Ok(question.contains("OWN_KEY"))
-        })
+        let approved = approve(
+            &grants,
+            &allow(false, &[], &[]),
+            &users,
+            &mut Terminal(|question: &str| {
+                asked.push(question.to_string());
+                Ok(question.contains("OWN_KEY"))
+            }),
+        )
         .unwrap();
         assert_eq!(approved, grants[..1]);
         assert_eq!(asked.len(), 3);
@@ -794,7 +802,8 @@ mod tests {
 
         // Flags answer for exactly what they name.
         let flags = allow(true, &["OWN_KEY"], &["${HOME}/x"]);
-        let approved = approve(&grants, &flags, &users, |_| Ok(false)).unwrap();
+        let approved =
+            approve(&grants, &flags, &users, &mut Terminal(|_: &str| Ok(false))).unwrap();
         assert_eq!(approved, [grants[0].clone(), grants[2].clone()]);
         let grants: Vec<_> = grants.iter().collect();
         check_allowed(&grants, &flags).unwrap();

@@ -45,7 +45,8 @@ impl Client {
                 .connect_timeout(Duration::from_secs(3))
                 .build()?,
             info,
-            data_dir: dir.to_path_buf(),
+            // So it's the same one wherever this process goes next.
+            data_dir: std::path::absolute(dir)?,
         })
     }
 
