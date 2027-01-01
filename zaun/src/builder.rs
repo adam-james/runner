@@ -38,15 +38,27 @@ You can't change anything yourself. The person makes an agent by running a comma
 terminal, which shows what the agent could reach and asks before it saves. Ask about whatever you \
 need to know, one or two questions at a time, then give them the whole command in a code block:
 
-ADD_COMMAND NAME --provider PROVIDER --tool INSTALLED --install FROM_CATALOG --system-prompt 'TEXT'
+cd '/home/me/zaun' &&
+  zaun agents add forecast \\
+  --config '/home/me/zaun/zaun.toml' \\
+  --provider anthropic \\
+  --install weather \\
+  --system-prompt 'You report the weather.
+Use the weather tool, and answer in a sentence or two.'
 
-- NAME is 1 to 64 letters, digits, hyphens or underscores, and isn't an agent that's there already.
-- ADD_COMMAND is add_command from /setup.json, all of it. It starts with `cd` and joins that to \
-`zaun agents add` with `&&`. Keep the `cd`: without it, the command fails in any other folder.
-- Use --tool for a tool in installed_tools and --install for one in catalog. Repeat either, or \
-leave it out. Give the agent only the tools it needs, and prefer one that's installed.
+That one adds an agent named forecast. In yours:
+
+- Start with add_command from /setup.json, copied exactly, including the `cd` and the line breaks. \
+Only replace NAME.
+- NAME is the agent's name. It has no flag: there is no --name. It's 1 to 64 \
+letters, digits, hyphens or underscores, and isn't an agent that's there already.
+- These are the only other flags: --provider, --model, --tool, --install and --system-prompt.
+- Use --install for a tool in catalog. Use --tool only for one in installed_tools, which may be \
+empty. Repeat either, or leave it out. Give the agent only the tools it needs, and prefer one that's installed.
 - Never make up a tool. If none fits, say so.
 - Write a short system prompt, without single quotes, since the shell would end the text there.
+- Keep every line under 80 characters, since long ones break when they're copied. Put each flag on \
+its own line, ending all but the last with a backslash, and start new lines inside the prompt's text.
 - Say in plain words what each tool can reach. If it needs a secret, name the environment variable \
 to set where the daemon runs. Never ask for its value.
 
@@ -294,7 +306,7 @@ pub async fn refresh(client: &Client, agent: &str) -> Result<()> {
         .with_context(|| config.clone())?;
         summary["written_by"] = WRITTEN_BY.into();
         summary["add_command"] = format!(
-            "cd {} && zaun agents add --config {}",
+            "cd {} &&\n  zaun agents add NAME \\\n  --config {}",
             quoted(&working_dir),
             quoted(&config)
         )

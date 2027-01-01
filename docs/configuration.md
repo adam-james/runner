@@ -383,9 +383,12 @@ zaun chat --agent builder
 There's a weather tool in the catalog that fits. It reaches api.open-meteo.com
 and geocoding-api.open-meteo.com, and needs no secrets.
 
-cd '/home/me/zaun' && zaun agents add --config '/home/me/zaun/zaun.toml' forecast \
-  --provider anthropic --install weather \
-  --system-prompt 'Report the current weather, briefly.'
+cd '/home/me/zaun' &&
+  zaun agents add forecast \
+  --config '/home/me/zaun/zaun.toml' \
+  --provider anthropic \
+  --install weather \
+  --system-prompt 'You report the weather. Keep it brief.'
 ```
 
 It can't change anything. You run the command it gives you, which shows what the

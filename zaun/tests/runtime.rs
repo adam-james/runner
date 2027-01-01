@@ -2694,13 +2694,13 @@ async fn a_builders_turn_starts_with_the_setup_as_it_is_now() {
     assert!(!summary.contains("problem"), "{summary}");
     // So is the config, by the command it suggests.
     let parsed: Value = serde_json::from_str(&summary).unwrap();
-    let command = parsed["add_command"]
-        .as_str()
-        .unwrap()
-        .replace("&& zaun ", &format!("&& {} ", env!("CARGO_BIN_EXE_zaun")));
+    let command = parsed["add_command"].as_str().unwrap().replace(
+        "zaun agents add NAME",
+        &format!("{} agents add suggested", env!("CARGO_BIN_EXE_zaun")),
+    );
     let output = Command::new("sh")
         .arg("-c")
-        .arg(format!("{command} suggested --provider fixture --yes"))
+        .arg(format!("{command} --provider fixture --yes"))
         .current_dir("/")
         .output()
         .unwrap();
