@@ -951,6 +951,7 @@ mod tests {
         let mut app = App::new(vec![], "builder".into(), None);
         let lines: String = (1..=40).map(|n| format!("line {n}\n")).collect();
         app.update(Msg::Question {
+            session: "s".into(),
             text: format!("\n  Warning: nothing says who built it\n{lines}"),
             question: "Add agent 'forecast'?".into(),
         });
@@ -978,6 +979,7 @@ mod tests {
     fn a_review_that_does_not_fit_cannot_be_approved() {
         let mut app = App::new(vec![], "builder".into(), None);
         app.update(Msg::Question {
+            session: "s".into(),
             text: "short\n".into(),
             question: "Add it?".into(),
         });

@@ -62,9 +62,10 @@ pub enum Msg {
     Agents(Vec<host::AgentInfo>),
     /// The run an opened notification is about.
     Opened(Run),
-    /// Something the builder proposed is ready to review: what led up to the
-    /// question, and the question.
+    /// Something the builder proposed in `session` is ready to review: what led
+    /// up to the question, and the question.
     Question {
+        session: String,
         text: String,
         question: String,
     },
@@ -157,6 +158,8 @@ pub enum Popup {
 /// What the builder proposed, as far as it's been reviewed.
 #[derive(Default)]
 pub struct Review {
+    /// The session the question came from.
+    session: String,
     pub text: String,
     /// `None` while there's something to wait for, or once it's `over`.
     pub question: Option<String>,
@@ -298,8 +301,8 @@ pub struct App {
     /// drawn, so lines that arrive while scrolled up don't move the view.
     pub layout: (u16, u16, u16),
     pub popup: Option<Popup>,
-    /// Opened with Ctrl-R, never by itself: it would take keys meant for
-    /// something else.
+    /// Opened with Ctrl-R, or by itself in the session it came from, unless it
+    /// would take keys meant for something else.
     pub review: Option<Review>,
     /// A notice, or an error if `true`, shown in the status bar until the next key.
     pub status: Option<(bool, String)>,
@@ -434,7 +437,17 @@ impl App {
             Msg::Notifications(notifications) => return self.notifications(notifications),
             Msg::Agents(agents) => self.agents_listed(agents),
             Msg::Opened(run) => return self.open_run(run),
-            Msg::Question { text, question } => self.question(text, question),
+            Msg::Question {
+                session,
+                text,
+                question,
+            } => {
+                self.question(text, question);
+                if let Some(review) = &mut self.review {
+                    review.session = session;
+                }
+                self.offer_review();
+            }
             Msg::Reviewed { text, correction } => return self.reviewed(text, correction),
             Msg::Notice(text) => self.status = Some((false, text)),
             Msg::Error(text) => self.status = Some((true, text)),
@@ -453,6 +466,17 @@ impl App {
             question: Some(question),
             ..Review::default()
         });
+    }
+
+    /// Opens a review that's waiting for an answer if its session is the one
+    /// shown, and no prompt is being typed or other popup open.
+    fn offer_review(&mut self) {
+        let here = self.review.as_ref().is_some_and(|review| {
+            review.question.is_some() && self.session.as_ref() == Some(&review.session)
+        });
+        if here && self.popup.is_none() && self.input.is_empty() {
+            self.popup = Some(Popup::Review);
+        }
     }
 
     fn reviewed(&mut self, text: String, correction: Option<Correction>) -> Vec<Action> {
@@ -662,6 +686,7 @@ impl App {
         self.focus = Focus::Input;
         self.creating = false;
         self.generation += 1;
+        self.offer_review();
         Action::SelectSession {
             session,
             generation: self.generation,
@@ -1531,6 +1556,7 @@ mod tests {
 
     fn question() -> Msg {
         Msg::Question {
+            session: "s".into(),
             text: "Tool 'weather'\n".into(),
             question: "Add it?".into(),
         }
@@ -1544,7 +1570,29 @@ mod tests {
     }
 
     #[test]
-    fn a_review_opens_only_when_asked_for() {
+    fn a_review_opens_by_itself_only_in_its_session() {
+        let mut app = app(Some("s"));
+        app.update(question());
+        assert_eq!(app.popup, Some(Popup::Review));
+        // Put off, it stays closed until the next question or visit.
+        app.update(press(KeyCode::Esc));
+        app.update(Msg::Tick);
+        assert_eq!(app.popup, None);
+        app.select(Some("other".into()));
+        assert_eq!(app.popup, None);
+        app.update(question());
+        assert_eq!(app.popup, None);
+        app.select(Some("s".into()));
+        assert_eq!(app.popup, Some(Popup::Review));
+
+        // Not over another popup.
+        app.popup = Some(Popup::Help);
+        app.update(question());
+        assert_eq!(app.popup, Some(Popup::Help));
+    }
+
+    #[test]
+    fn a_review_does_not_interrupt_typing() {
         let mut app = app(Some("s"));
         app.update(ctrl('r'));
         assert_eq!(app.popup, None);
