@@ -15,7 +15,9 @@ use zaun::{
     service::{Executor, LocalInstance, Service, worker},
 };
 
-#[derive(Default)]
+type Hook = Box<dyn FnOnce() + Send>;
+
+#[derive(Clone, Default)]
 struct FakeExecutor {
     active: Arc<AtomicUsize>,
     peak: Arc<AtomicUsize>,
@@ -23,9 +25,18 @@ struct FakeExecutor {
     /// The version each agent runs with now, as if the config had changed
     /// since the service started; unset agents keep the service's.
     versions: Arc<Mutex<HashMap<String, String>>>,
+    after_pin: Arc<Mutex<Option<Hook>>>,
 }
 
 impl Executor for FakeExecutor {
+    fn snapshot(&self) -> Arc<dyn Executor> {
+        let versions = Arc::new(Mutex::new(self.versions.lock().unwrap().clone()));
+        Arc::new(Self {
+            versions,
+            ..self.clone()
+        })
+    }
+
     /// The transcript it returns is the previous one plus `prompt|`, so a
     /// session's saved transcript lists the turns that were committed.
     fn execute(
@@ -35,6 +46,9 @@ impl Executor for FakeExecutor {
         events: host::EventSink,
         _: CancellationToken,
     ) -> BoxFuture<'static, Result<String>> {
+        if let Some(approved) = &run.pinned_versions {
+            assert_eq!(self.pin(&run.agent).as_ref(), Some(approved));
+        }
         let active = self.active.clone();
         let peak = self.peak.clone();
         let sessions = self.sessions.clone();
@@ -83,6 +97,9 @@ impl Executor for FakeExecutor {
     /// changed.
     fn pin(&self, agent: &str) -> Option<host::version::Pin> {
         let version = self.versions.lock().unwrap().get(agent).cloned();
+        if let Some(reload) = self.after_pin.lock().unwrap().take() {
+            reload();
+        }
         Some([(agent.to_string(), version.unwrap_or_default())].into())
     }
 }
@@ -1578,6 +1595,28 @@ async fn a_changed_schedule_is_reviewed_and_only_that_review_is_approved() {
     assert_eq!(component["from"]["source"], "ghcr.io/o/search:1.0.0");
     let (_, review) = h.api(reqwest::Method::GET, get, None).await;
     assert_eq!(review["changes"], json!([]));
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_scheduled_run_checks_and_executes_the_same_snapshot_across_reload() {
+    let h = Harness::new(1).await;
+    h.due_schedule("brief", "morning brief").await;
+    // Fire with the approved version. Change the live runtime immediately
+    // after the worker reads that version, before it starts execution.
+    let approved = h.executor.pin("default");
+    let live = h.executor.versions.clone();
+    *h.executor.after_pin.lock().unwrap() = Some(Box::new(move || {
+        live.lock()
+            .unwrap()
+            .insert("default".into(), "sha256:new".into());
+    }));
+    let run =
+        h.db.fire_due(db_now(), &|_| approved.clone())
+            .unwrap()
+            .remove(0);
+    h.wait_status(&run.id, "completed").await;
+    assert_eq!(h.executor.pin("default").unwrap()["default"], "sha256:new");
     h.close().await;
 }
 

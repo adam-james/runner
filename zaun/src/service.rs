@@ -37,6 +37,10 @@ pub trait Executor: Send + Sync + 'static {
         cancel: CancellationToken,
     ) -> BoxFuture<'static, Result<String>>;
 
+    /// Return a fixed view for both the scheduled run's pin check and its
+    /// execution. Later reloads must not affect either operation.
+    fn snapshot(&self) -> Arc<dyn Executor>;
+
     /// The agent version a run of `agent` would use; see `host::version::pin`. A scheduled run starts only
     /// if they're what its schedule was approved for, so `None` refuses
     /// every one.
@@ -79,6 +83,10 @@ impl WasmExecutor {
 }
 
 impl Executor for WasmExecutor {
+    fn snapshot(&self) -> Arc<dyn Executor> {
+        Arc::new(Self::new(self.current.get()))
+    }
+
     fn execute(
         &self,
         run: Run,
@@ -1252,7 +1260,9 @@ async fn execute(
 ) -> Result<()> {
     // A scheduled run starts only as its schedule was approved: one queued
     // before a restart may otherwise start under a different config.
-    if let Some(pinned) = &run.pinned_versions {
+    let executor = if let Some(pinned) = &run.pinned_versions {
+        // A reload can happen at any await between this check and execute.
+        let executor = executor.snapshot();
         let changed = host::version::changed(pinned, executor.pin(&run.agent).as_ref());
         if !changed.is_empty() {
             let reason = crate::db::version_change_reason(&changed);
@@ -1261,7 +1271,10 @@ async fn execute(
                 .await?;
             return Ok(());
         }
-    }
+        executor
+    } else {
+        executor
+    };
     let transcript = db
         .blocking({
             let session = run.session_id.clone();
