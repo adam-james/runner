@@ -29,17 +29,19 @@ pub struct Reviews {
 /// Reviews runs one at a time, on a thread of its own: it waits for answers,
 /// and unlike one of the runtime's, it doesn't hold up quitting while it does.
 pub fn start(client: Arc<Client>, send: mpsc::UnboundedSender<Msg>) -> Reviews {
-    let (runs, mut asked) = mpsc::unbounded_channel();
+    let (runs, mut asked) = mpsc::unbounded_channel::<Asked>();
     let (answers, answered) = blocking::channel();
     let runtime = tokio::runtime::Handle::current();
     std::thread::spawn(move || {
         runtime.block_on(async {
             let mut reviewer = Questions {
+                session: String::new(),
                 text: String::new(),
                 send: send.clone(),
                 answered,
             };
             while let Some(asked) = asked.recv().await {
+                reviewer.session = asked.run.session_id.clone();
                 let correction = match review(&client, asked, &mut reviewer).await {
                     Ok(correction) => correction,
                     Err(error) if error.is::<Interrupted>() => break,
@@ -102,6 +104,8 @@ pub async fn once_ended(
 
 /// Collects what leads up to each question, and sends them together.
 struct Questions {
+    /// The session of the run being reviewed.
+    session: String,
     text: String,
     send: mpsc::UnboundedSender<Msg>,
     answered: blocking::Receiver<bool>,
@@ -114,6 +118,7 @@ impl Reviewer for Questions {
 
     fn ask(&mut self, question: &str) -> Result<bool> {
         let msg = Msg::Question {
+            session: self.session.clone(),
             text: std::mem::take(&mut self.text),
             question: question.to_string(),
         };
