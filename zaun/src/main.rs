@@ -1100,9 +1100,8 @@ async fn chat(
     if existing {
         resumed(client, session, &mut seen).await?;
     }
-    let mut lines = stdin_lines();
-    // Only someone at a terminal can review what the builder proposes.
-    let can_review = std::io::IsTerminal::is_terminal(&std::io::stdin());
+    let mut lines = Lines::new();
+    let can_review = can_review();
     // For the builder, about a proposal that couldn't be used.
     let mut correction: Option<String> = None;
     let mut corrections = 0;
@@ -1119,7 +1118,7 @@ async fn chat(
             None => {
                 corrections = 0;
                 ui::prompt();
-                let line = tokio::select! { biased; result = &mut *interrupt => { result?; break; }, line = lines.recv() => line };
+                let line = tokio::select! { biased; result = &mut *interrupt => { result?; break; }, line = lines.next() => line };
                 ui::end_input();
                 let Some(line) = line else {
                     break;
@@ -1176,8 +1175,6 @@ enum Reviewed {
     Unusable(String),
     Interrupted,
 }
-
-type Lines = mpsc::UnboundedReceiver<std::io::Result<String>>;
 
 /// Ctrl-C at a question.
 #[derive(Debug)]
@@ -1254,19 +1251,37 @@ async fn review_proposals(
     })
 }
 
+/// Whether someone here can review what the builder proposes: they'd see the
+/// review, and what they typed before it can be told from their answer.
+fn can_review() -> bool {
+    use std::io::IsTerminal;
+    cfg!(unix) && std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
+/// Throws away what's been typed and not read yet, even part of a line.
+fn discard_typed() -> Result<()> {
+    #[cfg(unix)]
+    rustix::termios::tcflush(std::io::stdin(), rustix::termios::QueueSelector::IFlush)?;
+    Ok(())
+}
+
 /// Asks a yes or no question, no unless it's answered, between chat's prompts.
 fn ask_in_chat(question: &str, lines: &mut Lines, interrupt: &mut Interrupt) -> Result<bool> {
     use std::io::Write;
-    // Typed before the question was there to answer.
-    while lines.try_recv().is_ok() {}
-    print!("{question} [y/N] ");
+    print!("{question}");
+    std::io::stdout().flush()?;
+    // `lines` has read nothing since chat's last prompt, so what was typed
+    // before the question was there to answer is all still in the terminal.
+    discard_typed()?;
+    // Only now, so nothing typed once this shows is lost.
+    print!(" [y/N] ");
     std::io::stdout().flush()?;
     let line = tokio::task::block_in_place(|| {
         tokio::runtime::Handle::current().block_on(async {
             tokio::select! {
                 biased;
                 result = &mut *interrupt => { result?; Err(Interrupted.into()) },
-                line = lines.recv() => anyhow::Ok(line.transpose()?),
+                line = lines.next() => anyhow::Ok(line.transpose()?),
             }
         })
     })?;
@@ -1278,16 +1293,39 @@ fn ask_in_chat(question: &str, lines: &mut Lines, interrupt: &mut Interrupt) -> 
 /// blocking pool, which the runtime waits for on exit, so leaving with Ctrl-C
 /// while a read was pending hung until the user pressed Enter. A plain thread
 /// doesn't hold up the process's exit.
-fn stdin_lines() -> Lines {
-    let (send, receive) = mpsc::unbounded_channel();
-    std::thread::spawn(move || {
-        for line in std::io::stdin().lines() {
-            if send.send(line).is_err() {
-                break;
+///
+/// It reads only once a line is wanted. What's typed until then stays in the
+/// terminal, where `discard_typed` can reach it.
+struct Lines {
+    want: std::sync::mpsc::Sender<()>,
+    lines: mpsc::UnboundedReceiver<std::io::Result<String>>,
+}
+
+impl Lines {
+    fn new() -> Self {
+        let (want, wanted) = std::sync::mpsc::channel();
+        let (send, lines) = mpsc::unbounded_channel();
+        std::thread::spawn(move || {
+            let mut stdin = std::io::stdin().lines();
+            while wanted.recv().is_ok() {
+                // Dropping `send` is the end of the input.
+                let Some(line) = stdin.next() else { break };
+                if send.send(line).is_err() {
+                    break;
+                }
             }
-        }
-    });
-    receive
+        });
+        Self { want, lines }
+    }
+
+    /// The next line, or none at the end. If this is dropped while it waits,
+    /// the line it asked for goes to the next call, so chat only does that to
+    /// leave.
+    async fn next(&mut self) -> Option<std::io::Result<String>> {
+        // Fails once the input has ended, which `recv` then says.
+        let _ = self.want.send(());
+        self.lines.recv().await
+    }
 }
 
 /// Replays a picked-up session's conversation: each completed turn's prompt

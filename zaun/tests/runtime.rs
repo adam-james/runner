@@ -2838,6 +2838,198 @@ async fn a_proposed_agent_is_added_only_if_the_person_says_so() {
     assert_eq!(saved(), text);
 }
 
+/// Chat's `>`, as a terminal gets it.
+#[cfg(unix)]
+const PROMPT: &str = "\x1b[36m>";
+
+/// `zaun chat --agent helper` with a terminal for its input, and for its
+/// output too unless that goes to a file.
+#[cfg(unix)]
+struct Terminal {
+    child: std::process::Child,
+    keys: std::fs::File,
+    output: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    /// What's been printed since the last `wait_for` found its text.
+    unread: String,
+}
+
+#[cfg(unix)]
+impl Terminal {
+    fn chat(data: &std::path::Path, stdout: Option<std::fs::File>) -> Self {
+        use rustix::pty;
+        let flags = pty::OpenptFlags::RDWR | pty::OpenptFlags::NOCTTY;
+        let ours = pty::openpt(flags).unwrap();
+        pty::grantpt(&ours).unwrap();
+        pty::unlockpt(&ours).unwrap();
+        let name = pty::ptsname(&ours, Vec::new()).unwrap();
+        let theirs = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(name.to_str().unwrap())
+            .unwrap();
+        let child = Command::new(env!("CARGO_BIN_EXE_zaun"))
+            .arg("--data-dir")
+            .arg(data)
+            .args(["chat", "--agent", "helper"])
+            .stdin(theirs.try_clone().unwrap())
+            .stdout(stdout.unwrap_or_else(|| theirs.try_clone().unwrap()))
+            .stderr(theirs)
+            .spawn()
+            .unwrap();
+        let keys = std::fs::File::from(ours);
+        let mut screen = keys.try_clone().unwrap();
+        let (send, output) = tokio::sync::mpsc::unbounded_channel();
+        std::thread::spawn(move || {
+            let mut bytes = [0; 4096];
+            // Ends with an error once the chat has closed its side.
+            while let Ok(n) = std::io::Read::read(&mut screen, &mut bytes) {
+                if n == 0 || send.send(bytes[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            keys,
+            output,
+            unread: String::new(),
+        }
+    }
+
+    fn type_keys(&mut self, keys: &str) {
+        std::io::Write::write_all(&mut self.keys, keys.as_bytes()).unwrap();
+    }
+
+    /// Returns what was printed up to and including `text`.
+    async fn wait_for(&mut self, text: &str) -> String {
+        loop {
+            if let Some(at) = self.unread.find(text) {
+                let rest = self.unread.split_off(at + text.len());
+                return std::mem::replace(&mut self.unread, rest);
+            }
+            let more = tokio::time::timeout(Duration::from_secs(30), self.output.recv()).await;
+            match more {
+                Ok(Some(bytes)) => self.unread += &String::from_utf8_lossy(&bytes),
+                _ => panic!("no {text:?} in: {}", self.unread),
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The fixture config with `helper`, a builder whose tools are fixtures.
+#[cfg(unix)]
+fn with_builder(fixture: &Fixture) -> String {
+    let dir = fixture.dir.path().join("service-builder");
+    let text = std::fs::read_to_string(&fixture.config).unwrap();
+    let parsed: toml::Table = toml::from_str(&text).unwrap();
+    let component = parsed["tools"]["fixture"]["path"].as_str().unwrap();
+    let text = format!(
+        "{text}[tools.read_setup]\npath = {component:?}\ndir = {dir:?}\n\
+         [tools.propose_changes]\npath = {component:?}\n\
+         [agents.helper]\nprovider = \"fixture\"\n\
+         tools = [\"read_setup\", \"propose_changes\"]\n",
+    );
+    std::fs::write(&fixture.config, &text).unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    text
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires WASM fixture build"]
+async fn only_keys_typed_after_a_question_answer_it() {
+    let fixture = Fixture::new();
+    let original = with_builder(&fixture);
+    let data = fixture.dir.path().join("service");
+    let _daemon = start(&fixture, &data);
+    let client = connect(&data).await;
+    let saved = || std::fs::read_to_string(&fixture.config).unwrap();
+    let propose = |name: &str| {
+        format!("named-tool:propose_changes:{{\"name\":\"{name}\",\"provider\":\"fixture\"}}\n")
+    };
+    let mut terminal = Terminal::chat(&data, None);
+    terminal.wait_for(PROMPT).await;
+
+    // Typed with the prompt, so before the question: part of a line, a whole
+    // one, and part of one that Ctrl-D hands over early.
+    for early in ["y", "y\n", "y\x04"] {
+        terminal.type_keys(&(propose("early") + early));
+        terminal.wait_for("Add agent 'early'? [y/N] ").await;
+        terminal.type_keys("\n");
+        terminal.wait_for("Not added.").await;
+        terminal.wait_for(PROMPT).await;
+        assert_eq!(saved(), original, "{early:?}");
+    }
+
+    // The same for loading it, typed along with the answer about adding it.
+    terminal.type_keys(&propose("made"));
+    terminal.wait_for("Add agent 'made'? [y/N] ").await;
+    terminal.type_keys("y\ny");
+    terminal.wait_for("file load too. [y/N] ").await;
+    terminal.type_keys("\n");
+    terminal.wait_for("Not loaded.").await;
+    terminal.wait_for(PROMPT).await;
+    assert!(saved().contains("[agents.made]"));
+    let loaded = async |name: &str| {
+        let agents = client.agents().await.unwrap();
+        agents.iter().any(|agent| agent.name == name)
+    };
+    assert!(!loaded("made").await);
+
+    // Answers to the questions do count.
+    terminal.type_keys(&propose("later"));
+    terminal.wait_for("Add agent 'later'? [y/N] ").await;
+    terminal.type_keys("y\n");
+    terminal.wait_for("file load too. [y/N] ").await;
+    terminal.type_keys("y\n");
+    terminal.wait_for("To talk to it").await;
+    assert!(loaded("later").await);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires WASM fixture build"]
+async fn a_review_nobody_would_see_is_not_asked_about() {
+    let fixture = Fixture::new();
+    let original = with_builder(&fixture);
+    let data = fixture.dir.path().join("service");
+    let _daemon = start(&fixture, &data);
+    connect(&data).await;
+    let log = fixture.dir.path().join("chat.log");
+    let mut terminal = Terminal::chat(&data, Some(std::fs::File::create(&log).unwrap()));
+    terminal.type_keys(
+        "named-tool:propose_changes:{\"name\":\"unseen\",\"provider\":\"fixture\"}\n\
+         y\nlast\nexit\n",
+    );
+    let out = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let out = std::fs::read_to_string(&log).unwrap();
+            if out.contains("resume with") {
+                break out;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // The "y" was just the next message.
+    assert!(out.contains("turn 2: y"), "{out}");
+    assert!(!out.contains("[y/N]"), "{out}");
+    assert_eq!(std::fs::read_to_string(&fixture.config).unwrap(), original);
+    let setup = fixture.dir.path().join("service-builder/setup.json");
+    let setup: Value = serde_json::from_slice(&std::fs::read(setup).unwrap()).unwrap();
+    assert_eq!(setup["can_review"], false);
+}
+
 #[tokio::test]
 #[ignore = "requires WASM fixture build"]
 async fn the_config_reloads_without_stopping_runs_and_a_bad_one_changes_nothing() {

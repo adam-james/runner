@@ -397,8 +397,9 @@ yes in the conversation, or before the question appears, adds nothing. If a
 proposal can't be used, such as one naming a tool that isn't there, zaun tells
 the builder why, up to twice in a row.
 
-Proposals are reviewed only in `zaun chat`, at a terminal. In `zaun run`, `zaun
-tui` or a scheduled run, they do nothing.
+Proposals are reviewed only in `zaun chat`, with both its input and its output at
+a terminal. With either redirected, or in `zaun run`, `zaun tui` or a scheduled
+run, they do nothing.
 
 It's an ordinary agent with two tools from the catalog. `propose-changes` takes the
 proposal and reaches nothing. `files` can only read the directory beside the
