@@ -380,35 +380,44 @@ zaun chat --agent builder
 ```text
 > Make me an agent that can tell me the weather. Call it forecast.
 
-There's a weather tool in the catalog that fits. It reaches api.open-meteo.com
-and geocoding-api.open-meteo.com, and needs no secrets.
+The forecast agent will use the catalog's weather tool, which reaches
+api.open-meteo.com and geocoding-api.open-meteo.com and needs no secrets.
 
-cd '/home/me/zaun' &&
-  zaun agents add forecast \
-  --config '/home/me/zaun/zaun.toml' \
-  --provider anthropic \
-  --install weather \
-  --system-prompt 'You report the weather. Keep it brief.'
+The builder proposes an agent named "forecast".
+...
+Add agent 'forecast' and tool 'weather'? [y/N] y
+...
+Load it now? Any other edits to the config file load too. [y/N] y
 ```
 
-It can't change anything. You run the command it gives you, which shows what the
-agent could reach and [asks before saving](#adding-an-agent). Check the command
-first, as you would any command someone sends you.
+The builder can't change anything. It can only propose an agent. Once its turn
+ends, zaun shows you what the agent could reach, in the same review as
+[`agents add`](#adding-an-agent), and asks. Only your answer there counts: saying
+yes in the conversation, or before the question appears, adds nothing. If a
+proposal can't be used, such as one naming a tool that isn't there, zaun tells
+the builder why, up to twice in a row.
 
-It's an ordinary agent with one tool, the catalog's `files`, that can only read
-the directory beside the daemon's data directory (`~/.zaun/service-builder` by
-default). The directory has to be private and hold nothing else: if anything else
-is in it, zaun stops rather than let the builder read it. Before each message in `zaun chat`, `zaun run` or `zaun tui`, zaun
-writes `setup.json` there: the config file's path, the providers, agents and
-tools with what they can reach, and the catalog. The model's provider sees it
-like anything else a tool returns. It has the names of environment variables,
-but no values, headers, gateway URLs or system prompts. If it can't be written,
-the message isn't sent. A scheduled run doesn't write it, so it may be old
-there.
+Proposals are reviewed only in `zaun chat`, at a terminal. In `zaun run`, `zaun
+tui` or a scheduled run, they do nothing.
+
+It's an ordinary agent with two tools from the catalog. `propose-changes` takes the
+proposal and reaches nothing. `files` can only read the directory beside the
+daemon's data directory (`~/.zaun/service-builder` by default). The directory has
+to be private and hold nothing else: if anything else is in it, zaun stops rather
+than let the builder read it. Before each message in `zaun chat`, `zaun run` or
+`zaun tui`, zaun writes `setup.json` there: the providers, agents and tools with
+what they can reach, and the catalog. The model's provider sees it like anything
+else a tool returns. It has the names of environment variables, but no values,
+headers, gateway URLs or system prompts. If it can't be written, the message
+isn't sent. A scheduled run doesn't write it, so it may be old there.
 
 `add-builder` uses the default agent's provider. Other flags: `--name`,
 `--provider`, `--model`, `--config` and `--yes`. Its prompt and access are in
 the config, so you can edit them.
+
+A builder added before it could propose agents still tells you which command to
+run, but what it reads no longer has the command to copy. Remove its
+`[agents.builder]` table and run `zaun agents add-builder` again.
 
 ## Reloading the config
 

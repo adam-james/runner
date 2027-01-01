@@ -21,7 +21,8 @@ Build [conversational setup](docs/conversational-setup.md) in three PRs.
    reviews an agent and its new tools and saves them together.
 3. `zaun chat --agent builder` uses ordinary sandboxed tools to propose
    changes. The local client reuses the review and save logic from step 2.
-   So far it [suggests the command](docs/configuration.md#getting-help-from-the-builder).
+   Done for [new agents](docs/configuration.md#getting-help-from-the-builder).
+   Next, `zaun init` offers to add the builder.
 
 ## OCI migration complete
 

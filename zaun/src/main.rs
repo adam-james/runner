@@ -253,8 +253,8 @@ enum Agents {
     /// snapshots, as JSON. Runs' audit trails name their version.
     Version { id: String },
     /// Add the builder, an agent that helps you set up others. It reads what
-    /// your setup has and tells you which `agents add` command to run. Shows
-    /// what it could reach and asks first. No daemon needed.
+    /// your setup has and proposes agents, which `zaun chat` shows you and
+    /// asks about. Shows what it could reach and asks first. No daemon needed.
     AddBuilder {
         #[arg(long, default_value = "builder")]
         name: String,
@@ -698,7 +698,7 @@ async fn main() -> Result<()> {
             notify,
         } => {
             let speaker = session_agent(&client, session.as_deref(), agent.clone()).await?;
-            zaun::builder::refresh(&client, &speaker).await?;
+            zaun::builder::refresh(&client, &speaker, false).await?;
             let run = client
                 .submit_notifying(session, agent, prompt, deadline_secs, notify)
                 .await?;
@@ -1101,33 +1101,50 @@ async fn chat(
         resumed(client, session, &mut seen).await?;
     }
     let mut lines = stdin_lines();
+    // Only someone at a terminal can review what the builder proposes.
+    let can_review = std::io::IsTerminal::is_terminal(&std::io::stdin());
+    // For the builder, about a proposal that couldn't be used.
+    let mut correction: Option<String> = None;
+    let mut corrections = 0;
     loop {
         if catch_up(client, session, &mut seen, interrupt, None).await? == Attachment::Detached {
             break;
         }
-        ui::prompt();
-        let line = tokio::select! { biased; result = &mut *interrupt => { result?; break; }, line = lines.recv() => line };
-        ui::end_input();
-        let Some(line) = line else {
-            break;
+        let prompt = match correction.take() {
+            Some(correction) => {
+                ui::past_prompt(&correction);
+                corrections += 1;
+                correction
+            }
+            None => {
+                corrections = 0;
+                ui::prompt();
+                let line = tokio::select! { biased; result = &mut *interrupt => { result?; break; }, line = lines.recv() => line };
+                ui::end_input();
+                let Some(line) = line else {
+                    break;
+                };
+                line?.trim().to_string()
+            }
         };
-        let line = line?;
-        let prompt = line.trim();
-        if matches!(prompt, "exit" | "quit") {
+        if matches!(prompt.as_str(), "exit" | "quit") {
             break;
         }
         if prompt.is_empty() {
             continue;
         }
-        if let Err(error) = zaun::builder::refresh(client, &agent).await {
-            ui::error(&format!("{error:#}"));
-            continue;
-        }
+        let proposes = match zaun::builder::refresh(client, &agent, can_review).await {
+            Ok(proposes) => proposes,
+            Err(error) => {
+                ui::error(&format!("{error:#}"));
+                continue;
+            }
+        };
         let run = client
             .submit(
                 Some(session.to_string()),
                 Some(agent.clone()),
-                prompt.to_string(),
+                prompt,
                 deadline_secs,
             )
             .await?;
@@ -1136,15 +1153,132 @@ async fn chat(
         {
             break;
         }
+        // Only for the turn that was just asked for here, never a replayed one.
+        if proposes && can_review {
+            match review_proposals(client, &run.id, &mut lines, interrupt).await? {
+                Reviewed::Done => {}
+                Reviewed::Unusable(why) if corrections < MAX_CORRECTIONS => correction = Some(why),
+                Reviewed::Unusable(why) => ui::error(&why),
+                Reviewed::Interrupted => break,
+            }
+        }
     }
     Ok(())
+}
+
+/// How often in a row the builder is told what's wrong with a proposal before
+/// it's left to the person.
+const MAX_CORRECTIONS: usize = 2;
+
+enum Reviewed {
+    Done,
+    /// What to tell the builder.
+    Unusable(String),
+    Interrupted,
+}
+
+type Lines = mpsc::UnboundedReceiver<std::io::Result<String>>;
+
+/// Ctrl-C at a question.
+#[derive(Debug)]
+struct Interrupted;
+
+impl std::fmt::Display for Interrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("interrupted")
+    }
+}
+
+impl std::error::Error for Interrupted {}
+
+/// Has the person review each agent proposed in a run that just ended, and
+/// offers to load the ones they add.
+async fn review_proposals(
+    client: &Client,
+    run: &str,
+    lines: &mut Lines,
+    interrupt: &mut Interrupt,
+) -> Result<Reviewed> {
+    if client.run(run).await?.status != "completed" {
+        return Ok(Reviewed::Done);
+    }
+    let mut ask = |question: &str| ask_in_chat(question, lines, interrupt);
+    let store = zaun::install::default_store();
+    let mut unusable = Vec::new();
+    let mut added = Vec::new();
+    for proposal in zaun::builder::proposals(&client.events(run).await?) {
+        let name = proposal.name.clone();
+        println!("\nThe builder proposes an agent named {name:?}.\n");
+        let review = zaun::builder::review(client, proposal, None, &store, &mut ask);
+        // `ask` only notices Ctrl-C while it's asking, not during a download.
+        let outcome = tokio::select! {
+            outcome = review => outcome,
+            result = tokio::signal::ctrl_c() => { result?; Err(Interrupted.into()) },
+        };
+        match outcome {
+            Ok(zaun::builder::Outcome::Added) => added.push(name),
+            Ok(zaun::builder::Outcome::TurnedDown) => {}
+            Ok(zaun::builder::Outcome::Unusable(why)) => {
+                unusable.push(format!("The proposal for {name:?} can't be used: {why}."));
+            }
+            Err(error) if error.is::<Interrupted>() => {
+                println!("\nNot added.");
+                return Ok(Reviewed::Interrupted);
+            }
+            Err(error) => ui::error(&format!("'{name}' wasn't added: {error:#}")),
+        }
+    }
+    if !added.is_empty() {
+        println!();
+        match ask("Load it now? Any other edits to the config file load too.") {
+            Ok(true) => match client.reload_config().await {
+                Ok(reload) => {
+                    print!("{}", render_reload(&reload));
+                    for name in added {
+                        println!("To talk to it: zaun chat --agent {name}");
+                    }
+                }
+                Err(error) => ui::error(&format!(
+                    "it's saved, but the daemon still uses the config it had: {error:#}"
+                )),
+            },
+            Ok(false) => println!("Not loaded. `zaun config reload` loads it."),
+            Err(error) if error.is::<Interrupted>() => return Ok(Reviewed::Interrupted),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(if unusable.is_empty() {
+        Reviewed::Done
+    } else {
+        Reviewed::Unusable(unusable.join(" ") + " Propose it again with that fixed.")
+    })
+}
+
+/// Asks a yes or no question, no unless it's answered, between chat's prompts.
+fn ask_in_chat(question: &str, lines: &mut Lines, interrupt: &mut Interrupt) -> Result<bool> {
+    use std::io::Write;
+    // Typed before the question was there to answer.
+    while lines.try_recv().is_ok() {}
+    print!("{question} [y/N] ");
+    std::io::stdout().flush()?;
+    let line = tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current().block_on(async {
+            tokio::select! {
+                biased;
+                result = &mut *interrupt => { result?; Err(Interrupted.into()) },
+                line = lines.recv() => anyhow::Ok(line.transpose()?),
+            }
+        })
+    })?;
+    let answer = line.unwrap_or_default().trim().to_ascii_lowercase();
+    Ok(matches!(answer.as_str(), "y" | "yes"))
 }
 
 /// Stdin's lines, read on a thread of their own. Tokio's stdin reads on its
 /// blocking pool, which the runtime waits for on exit, so leaving with Ctrl-C
 /// while a read was pending hung until the user pressed Enter. A plain thread
 /// doesn't hold up the process's exit.
-fn stdin_lines() -> mpsc::UnboundedReceiver<std::io::Result<String>> {
+fn stdin_lines() -> Lines {
     let (send, receive) = mpsc::unbounded_channel();
     std::thread::spawn(move || {
         for line in std::io::stdin().lines() {

@@ -2692,23 +2692,9 @@ async fn a_builders_turn_starts_with_the_setup_as_it_is_now() {
     assert!(!summary.contains("host-only-fixture-key"), "{summary}");
     assert!(!summary.contains("needs_reload"), "{summary}");
     assert!(!summary.contains("problem"), "{summary}");
-    // So is the config, by the command it suggests.
+    // Nobody is there to review a proposal.
     let parsed: Value = serde_json::from_str(&summary).unwrap();
-    let command = parsed["add_command"].as_str().unwrap().replace(
-        "zaun agents add NAME",
-        &format!("{} agents add suggested", env!("CARGO_BIN_EXE_zaun")),
-    );
-    let output = Command::new("sh")
-        .arg("-c")
-        .arg(format!("{command} --provider fixture --yes"))
-        .current_dir("/")
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    assert!(
-        summary.contains(fixture.config.to_str().unwrap()),
-        "{summary}"
-    );
+    assert_eq!(parsed["can_review"], false);
 
     // Saved since, and not loaded yet.
     let new = format!("{text}[agents.later]\nprovider = \"fixture\"\n");
@@ -2732,6 +2718,124 @@ async fn a_builders_turn_starts_with_the_setup_as_it_is_now() {
     let (ok, out) = run("helper");
     assert!(!ok && out.contains("personal.txt"), "{out}");
     assert_eq!(client.runs(None).await.unwrap().len(), before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires WASM fixture build"]
+async fn a_proposed_agent_is_added_only_if_the_person_says_so() {
+    use zaun::builder::{Outcome, proposals, refresh, review};
+    let fixture = Fixture::new();
+    let data = fixture.dir.path().join("service");
+    let dir = fixture.dir.path().join("service-builder");
+    let text = std::fs::read_to_string(&fixture.config).unwrap();
+    let parsed: toml::Table = toml::from_str(&text).unwrap();
+    let component = parsed["tools"]["fixture"]["path"].as_str().unwrap();
+    let text = format!(
+        "{text}[tools.read_setup]\npath = {component:?}\ndir = {dir:?}\n\
+         [tools.propose_changes]\npath = {component:?}\n\
+         [agents.helper]\nprovider = \"fixture\"\n\
+         tools = [\"read_setup\", \"propose_changes\"]\n",
+    );
+    std::fs::write(&fixture.config, &text).unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let bytes = host::install::pack(
+        &std::fs::read(component).unwrap(),
+        "allowed_hosts = [\"new.example.com\"]\ntimeout_secs = 30\n",
+    )
+    .unwrap();
+    let digest = host::install::digest(&bytes);
+    let from = serve_registry(vec![("1.0.0", bytes)]).await;
+    let catalog = fixture.dir.path().join("catalog.toml");
+    let entry =
+        format!("[new]\ndescription = \"new\"\nref = \"{from}:1.0.0\"\nsha256 = \"{digest}\"\n");
+    std::fs::write(&catalog, entry).unwrap();
+    let store = fixture.dir.path().join("store");
+    let _daemon = start(&fixture, &data);
+    let client = connect(&data).await;
+
+    assert!(!refresh(&client, "default", true).await.unwrap());
+    assert!(refresh(&client, "helper", true).await.unwrap());
+    let read = || -> Value {
+        serde_json::from_slice(&std::fs::read(dir.join("setup.json")).unwrap()).unwrap()
+    };
+    assert_eq!(read()["can_review"], true);
+    let tools = read()["installed_tools"].as_array().unwrap().clone();
+    assert_eq!(tools.len(), 1, "{tools:?}");
+    // Another client may have written it since, so it isn't taken on trust.
+    std::fs::write(
+        dir.join("setup.json"),
+        r#"{"written_by": "zaun, for its builder agent"}"#,
+    )
+    .unwrap();
+    refresh(&client, "helper", true).await.unwrap();
+    assert_eq!(read()["can_review"], true);
+
+    let prompt = "Help.\n  Tools:      none";
+    let input = serde_json::json!({
+        "name": "made", "provider": "fixture", "tools": ["fixture"], "install": ["new"],
+        "system_prompt": prompt,
+    });
+    let run = client
+        .submit(
+            None,
+            Some("helper".into()),
+            format!("named-tool:propose_changes:{input}"),
+            60,
+        )
+        .await
+        .unwrap();
+    client.watch(&run.id, 0, false).await.unwrap();
+    let proposed = proposals(&client.events(&run.id).await.unwrap());
+    assert_eq!(proposed.len(), 1);
+    let saved = || std::fs::read_to_string(&fixture.config).unwrap();
+    // Proposing changed nothing.
+    assert_eq!(saved(), text);
+
+    let proposal = || proposed[0].clone();
+    let outcome = review(&client, proposal(), Some(&catalog), &store, |_| Ok(false));
+    assert_eq!(outcome.await.unwrap(), Outcome::TurnedDown);
+    assert_eq!(saved(), text);
+    assert!(!store.exists());
+
+    // Nobody is asked about one that can't be added.
+    let mut unusable = proposal();
+    unusable.tools = vec!["propose_changes".into()];
+    let outcome = review(&client, unusable, Some(&catalog), &store, |_| {
+        panic!("asked")
+    });
+    assert!(matches!(outcome.await.unwrap(), Outcome::Unusable(why) if why.contains("only for")));
+
+    let before = std::env::current_dir().unwrap();
+    let mut asked = Vec::new();
+    let outcome = review(&client, proposal(), Some(&catalog), &store, |question| {
+        asked.push(question.to_string());
+        Ok(true)
+    });
+    assert_eq!(outcome.await.unwrap(), Outcome::Added);
+    assert_eq!(asked, ["Add agent 'made' and tool 'new'?"]);
+    assert_eq!(std::env::current_dir().unwrap(), before);
+    let config: toml::Table = toml::from_str(&saved()).unwrap();
+    let made = &config["agents"]["made"];
+    assert_eq!(made["system_prompt"].as_str(), Some(prompt));
+    let tools: Vec<_> = made["tools"].as_array().unwrap().iter().collect();
+    assert_eq!(tools.len(), 2);
+    client.reload_config().await.unwrap();
+    let agents = client.agents().await.unwrap();
+    assert!(agents.iter().any(|agent| agent.name == "made"));
+
+    // Without a terminal nobody is asked, so a proposal in chat does nothing.
+    let text = saved();
+    let input = serde_json::json!({"name": "piped", "provider": "fixture"});
+    let out = chat(
+        &data,
+        &["--agent", "helper"],
+        &format!("named-tool:propose_changes:{input}\ny\ny\n"),
+    );
+    assert!(out.contains("propose_changes"), "{out}");
+    assert!(!out.contains("proposes an agent"), "{out}");
+    assert_eq!(saved(), text);
 }
 
 #[tokio::test]
