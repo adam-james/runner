@@ -111,9 +111,8 @@ impl Client {
     }
 
     /// The config file the daemon loads.
-    pub async fn config_path(&self) -> Result<String> {
-        let config: crate::service::ConfigFile = self.json(Method::GET, "/v1/config", None).await?;
-        Ok(config.path)
+    pub async fn config_file(&self) -> Result<crate::service::ConfigFile> {
+        self.json(Method::GET, "/v1/config", None).await
     }
 
     /// Loads the daemon's config again; new runs use it if it loads.

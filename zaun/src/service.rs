@@ -287,6 +287,8 @@ fn default_notification_limit() -> usize {
 pub struct ConfigFile {
     /// Absolute, as a client may be running somewhere else.
     pub path: String,
+    /// Where the daemon runs, which relative paths in the config start from.
+    pub working_dir: String,
 }
 
 /// What a config reload changed, as `POST /v1/config/reload` reports it.
@@ -966,8 +968,10 @@ async fn config_file(State(s): State<Service>) -> Result<Json<ConfigFile>, ApiEr
         )
     })?;
     let path = std::path::absolute(&reloader.config).map_err(|e| internal(e.into()))?;
+    let working_dir = std::env::current_dir().map_err(|e| internal(e.into()))?;
     Ok(Json(ConfigFile {
         path: path.to_string_lossy().into_owned(),
+        working_dir: working_dir.to_string_lossy().into_owned(),
     }))
 }
 

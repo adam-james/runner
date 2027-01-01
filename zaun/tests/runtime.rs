@@ -646,6 +646,7 @@ fn start_with(fixture: &Fixture, data: &std::path::Path, concurrency: usize) -> 
             .arg(&fixture.config)
             .arg("--concurrency")
             .arg(concurrency.to_string())
+            .current_dir(fixture.dir.path())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
             .spawn()
@@ -2646,8 +2647,15 @@ async fn a_builders_turn_starts_with_the_setup_as_it_is_now() {
     let fixture = Fixture::new();
     let data = fixture.dir.path().join("service");
     let dir = fixture.dir.path().join("service-builder");
-    std::fs::create_dir(&dir).unwrap();
-    let text = std::fs::read_to_string(&fixture.config).unwrap();
+    let mut text = std::fs::read_to_string(&fixture.config).unwrap();
+    // As build.sh's paths are: relative to where the daemon runs.
+    for section in ["providers", "tools"] {
+        let parsed: toml::Table = toml::from_str(&text).unwrap();
+        let path = parsed[section]["fixture"]["path"].as_str().unwrap();
+        let name = format!("{section}.wasm");
+        std::fs::copy(path, fixture.dir.path().join(&name)).unwrap();
+        text = text.replace(path, &name);
+    }
     let parsed: toml::Table = toml::from_str(&text).unwrap();
     let text = format!(
         "{text}[tools.read_setup]\npath = {}\ndir = {:?}\n\
@@ -2662,7 +2670,7 @@ async fn a_builders_turn_starts_with_the_setup_as_it_is_now() {
             .arg("--data-dir")
             .arg(&data)
             .args(["run", "hello", "--agent", agent])
-            // The daemon's config is found from anywhere.
+            // Its config and components are found from anywhere.
             .current_dir("/")
             .stdin(Stdio::null())
             .output()
@@ -2683,6 +2691,20 @@ async fn a_builders_turn_starts_with_the_setup_as_it_is_now() {
     assert!(summary.contains("\"notools\""), "{summary}");
     assert!(!summary.contains("host-only-fixture-key"), "{summary}");
     assert!(!summary.contains("needs_reload"), "{summary}");
+    assert!(!summary.contains("problem"), "{summary}");
+    // So is the config, by the command it suggests.
+    let parsed: Value = serde_json::from_str(&summary).unwrap();
+    let command = parsed["add_command"]
+        .as_str()
+        .unwrap()
+        .replace("&& zaun ", &format!("&& {} ", env!("CARGO_BIN_EXE_zaun")));
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg(format!("{command} suggested --provider fixture --yes"))
+        .current_dir("/")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
     assert!(
         summary.contains(fixture.config.to_str().unwrap()),
         "{summary}"
@@ -2702,6 +2724,13 @@ async fn a_builders_turn_starts_with_the_setup_as_it_is_now() {
     std::fs::write(&fixture.config, "not toml").unwrap();
     let (ok, out) = run("helper");
     assert!(!ok && out.contains("nothing was sent"), "{out}");
+    assert_eq!(client.runs(None).await.unwrap().len(), before);
+
+    // Nor if it could read something else.
+    std::fs::write(&fixture.config, &text).unwrap();
+    std::fs::write(dir.join("personal.txt"), "").unwrap();
+    let (ok, out) = run("helper");
+    assert!(!ok && out.contains("personal.txt"), "{out}");
     assert_eq!(client.runs(None).await.unwrap().len(), before);
 }
 

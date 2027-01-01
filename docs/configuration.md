@@ -383,8 +383,9 @@ zaun chat --agent builder
 There's a weather tool in the catalog that fits. It reaches api.open-meteo.com
 and geocoding-api.open-meteo.com, and needs no secrets.
 
-zaun agents add forecast --config '/home/me/zaun/zaun.toml' --provider anthropic \
-  --install weather --system-prompt 'Report the current weather, briefly.'
+cd '/home/me/zaun' && zaun agents add --config '/home/me/zaun/zaun.toml' forecast \
+  --provider anthropic --install weather \
+  --system-prompt 'Report the current weather, briefly.'
 ```
 
 It can't change anything. You run the command it gives you, which shows what the
@@ -393,7 +394,8 @@ first, as you would any command someone sends you.
 
 It's an ordinary agent with one tool, the catalog's `files`, that can only read
 the directory beside the daemon's data directory (`~/.zaun/service-builder` by
-default). Before each message in `zaun chat`, `zaun run` or `zaun tui`, zaun
+default). The directory has to be private and hold nothing else: if anything else
+is in it, zaun stops rather than let the builder read it. Before each message in `zaun chat`, `zaun run` or `zaun tui`, zaun
 writes `setup.json` there: the config file's path, the providers, agents and
 tools with what they can reach, and the catalog. The model's provider sees it
 like anything else a tool returns. It has the names of environment variables,
