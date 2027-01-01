@@ -1,6 +1,8 @@
 //! Draws the `App`: sessions and runs on the left, the conversation and the
 //! prompt on the right, and a status bar along the bottom.
 
+use std::time::Instant;
+
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Style, Stylize};
@@ -29,6 +31,10 @@ const HELP: &[(&str, &str)] = &[
     (
         "Ctrl-G",
         "notifications: Enter opens the run, r read, R all read",
+    ),
+    (
+        "Ctrl-R",
+        "review what the builder proposes: y adds it, n doesn't, Esc later",
     ),
     ("↑/↓ PgUp/PgDn", "scroll the conversation"),
     ("Drag to select", "copy with your terminal’s usual shortcut"),
@@ -82,7 +88,11 @@ pub fn draw(frame: &mut Frame, app: &mut App, now: i64) {
     };
     frame.render_widget(
         Paragraph::new(text).scroll((top as u16, 0)).block(pane(
-            format!(" Prompt · agent {} · Ctrl-A to change ", app.agent),
+            if app.review.as_ref().is_some_and(|review| !review.over) {
+                " Prompt · Ctrl-R to review what the builder proposes ".into()
+            } else {
+                format!(" Prompt · agent {} · Ctrl-A to change ", app.agent)
+            },
             app.focus == Focus::Input,
         )),
         input,
@@ -104,6 +114,9 @@ pub fn draw(frame: &mut Frame, app: &mut App, now: i64) {
                 .find(|agent| agent.name == app.agent)
                 .map_or_else(|| format!("agent {}", app.agent), agent_details);
             let mut spans = Vec::new();
+            if app.review.is_some() {
+                spans.push("● builder’s proposal · ^R  ".yellow());
+            }
             match app.unread() {
                 0 => {}
                 1 => spans.push("● 1 unread notification · ^G  ".yellow()),
@@ -119,7 +132,9 @@ pub fn draw(frame: &mut Frame, app: &mut App, now: i64) {
     };
     frame.render_widget(Paragraph::new(bar), status);
 
-    if let Some(popup) = &app.popup {
+    if app.popup == Some(Popup::Review) {
+        draw_review(frame, app);
+    } else if let Some(popup) = &app.popup {
         draw_popup(frame, app, popup, now);
     }
 }
@@ -406,6 +421,108 @@ fn wrap_input(input: &str, cursor: usize, width: usize) -> (Vec<String>, (usize,
     (lines, (row, col))
 }
 
+/// The review, with its question below it, always in view. Notes how far it's
+/// been read and since when the question has been there.
+fn draw_review(frame: &mut Frame, app: &mut App) {
+    let Some(review) = &mut app.review else {
+        return;
+    };
+    let area = frame.area();
+    let width = area.width.saturating_sub(4).min(110);
+    let inner = width.saturating_sub(2);
+    let waiting = review.question.is_none() && !review.over;
+    let text = if waiting {
+        "Working…"
+    } else {
+        review.text.trim_matches('\n')
+    };
+    let lines: Vec<_> = text
+        .lines()
+        .map(|line| {
+            if line.starts_with("  Warning: ") {
+                Line::from(line.to_string().yellow().bold())
+            } else {
+                Line::from(line.to_string())
+            }
+        })
+        .collect();
+    let body = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let total = body.line_count(inner);
+    let mut footer = Vec::new();
+    if let Some(question) = &review.question {
+        footer.push(Line::from(question.clone().bold()));
+    }
+    let wrapped = |lines: &[Line<'static>]| {
+        Paragraph::new(lines.to_vec())
+            .wrap(Wrap { trim: false })
+            .line_count(inner) as u16
+    };
+    // A blank line, the question and a line of keys.
+    let below = wrapped(&footer) + 2;
+    let height = (total.min(u16::MAX as usize) as u16)
+        .saturating_add(below + 2)
+        .min(area.height.saturating_sub(2));
+    let rect = Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    };
+    let border = Border::bordered()
+        .title(" The builder’s proposal ")
+        .border_style(Style::new().cyan());
+    let [body_area, _, footer_area] = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(1),
+        Constraint::Length(below - 1),
+    ])
+    .areas(border.inner(rect));
+    let max = total
+        .saturating_sub(body_area.height as usize)
+        .min(u16::MAX as usize) as u16;
+    review.scroll = review.scroll.min(max);
+    let fits = body_area.height > 0 && footer_area.height == below - 1;
+    if review.question.is_some() && fits {
+        review.read |= review.scroll == max;
+        review.quiet_since.get_or_insert_with(Instant::now);
+    } else {
+        // Out of sight, so it has to be there for a while again.
+        review.quiet_since = None;
+    }
+    footer.push(Line::from(
+        if !fits {
+            "make the window taller to answer · Esc for later"
+        } else if review.can_approve() {
+            "y yes · n no · ↑/↓ scroll · Esc for later"
+        } else if review.question.is_some() {
+            "↓ PgDn End to read the rest, then y for yes · n no · Esc for later"
+        } else if review.over {
+            "↑/↓ scroll · Esc closes"
+        } else {
+            "Esc for later"
+        }
+        .dim(),
+    ));
+    frame.render_widget(Clear, rect);
+    frame.render_widget(border, rect);
+    frame.render_widget(body.scroll((review.scroll, 0)), body_area);
+    frame.render_widget(
+        Paragraph::new(footer).wrap(Wrap { trim: false }),
+        footer_area,
+    );
+    if max > 0 {
+        let mut state = ScrollbarState::new(max as usize).position(review.scroll as usize);
+        frame.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight),
+            rect.inner(Margin {
+                vertical: 1,
+                horizontal: 0,
+            }),
+            &mut state,
+        );
+    }
+}
+
 fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup, now: i64) {
     // The highlighted item's first line and line count, kept in view.
     let mut highlighted = (0, 0);
@@ -441,6 +558,8 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup, now: i64) {
                 Line::from("y cancels it · any other key keeps it running".dim()),
             ],
         ),
+        // Drawn by `draw_review`.
+        Popup::Review => return,
         Popup::Notifications(selected) => {
             let mut lines = Vec::new();
             for (index, n) in app.notifications.iter().enumerate() {
@@ -825,5 +944,62 @@ mod tests {
             (vec!["ab".into(), "".into(), "cd".into()], (2, 0))
         );
         assert_eq!(wrap_input("abcd", 4, 4).1, (1, 0));
+    }
+
+    #[test]
+    fn a_long_review_has_to_be_read_to_the_end() {
+        let mut app = App::new(vec![], "builder".into(), None);
+        let lines: String = (1..=40).map(|n| format!("line {n}\n")).collect();
+        app.update(Msg::Question {
+            text: format!("\n  Warning: nothing says who built it\n{lines}"),
+            question: "Add agent 'forecast'?".into(),
+        });
+        let shown = screen(&mut app, 0);
+        assert!(shown.contains("Ctrl-R to review"), "{shown}");
+        assert!(!shown.contains("Add agent"), "{shown}");
+        let review = app.review.as_ref().unwrap();
+        assert!(!review.read && review.quiet_since.is_none());
+
+        app.popup = Some(Popup::Review);
+        let shown = screen(&mut app, 0);
+        assert!(shown.contains("Warning: nothing says"), "{shown}");
+        assert!(shown.contains("Add agent 'forecast'?"), "{shown}");
+        assert!(shown.contains("End to read the rest"), "{shown}");
+        assert!(!app.review.as_ref().unwrap().can_approve());
+
+        app.update(Msg::Key(crossterm::event::KeyCode::End.into()));
+        let shown = screen(&mut app, 0);
+        assert!(shown.contains("line 40"), "{shown}");
+        assert!(shown.contains("y yes · n no"), "{shown}");
+        assert!(app.review.as_ref().unwrap().can_approve());
+    }
+
+    #[test]
+    fn a_review_that_does_not_fit_cannot_be_approved() {
+        let mut app = App::new(vec![], "builder".into(), None);
+        app.update(Msg::Question {
+            text: "short\n".into(),
+            question: "Add it?".into(),
+        });
+        app.popup = Some(Popup::Review);
+        for height in [3, 5, 6] {
+            let mut terminal = Terminal::new(TestBackend::new(60, height)).unwrap();
+            terminal.draw(|frame| draw(frame, &mut app, 0)).unwrap();
+            assert!(!app.review.as_ref().unwrap().can_approve(), "{height}");
+        }
+        screen(&mut app, 0);
+        assert!(app.review.as_ref().unwrap().can_approve());
+
+        // Nor one that no longer fits, or only just does again.
+        let yes = || Msg::Key(crossterm::event::KeyCode::Char('y').into());
+        let long_ago = Instant::now().checked_sub(std::time::Duration::from_secs(60));
+        app.review.as_mut().unwrap().quiet_since = long_ago;
+        let mut terminal = Terminal::new(TestBackend::new(60, 5)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app, 0)).unwrap();
+        assert_eq!(app.review.as_ref().unwrap().quiet_since, None);
+        assert!(app.update(yes()).is_empty());
+        terminal.draw(|frame| draw(frame, &mut app, 0)).unwrap();
+        screen(&mut app, 0);
+        assert!(app.update(yes()).is_empty());
     }
 }

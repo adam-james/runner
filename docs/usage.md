@@ -76,6 +76,7 @@ table too wide for the pane is shown as one "Header: value" record per row.
 | Ctrl-A | start a new session with another agent |
 | Ctrl-B, or b outside the prompt | hide or show the Sessions and Runs panes, for a wider conversation; Ctrl-O still shows them while picking |
 | Ctrl-G | [notifications](#notifications): Enter opens the run's session at that run and marks it read; r marks one read, R all |
+| Ctrl-R | review what [the builder](configuration.md#getting-help-from-the-builder) proposes: y adds it, n doesn't, Esc leaves it for later |
 | ↑/↓, PgUp/PgDn | scroll the conversation (End follows new output) |
 | Tab / Shift-Tab | move between the prompt, Sessions, Runs and Conversation |
 | Esc, then c | cancel the highlighted run in the Runs pane, after a confirmation |

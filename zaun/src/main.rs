@@ -6,7 +6,9 @@ use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use tokio::sync::mpsc;
 use zaun::{
+    builder,
     client::{Client, RunFailed},
+    reviewer::{Interrupted, Reviewer},
     service,
     ui::{self, Ui},
 };
@@ -698,7 +700,7 @@ async fn main() -> Result<()> {
             notify,
         } => {
             let speaker = session_agent(&client, session.as_deref(), agent.clone()).await?;
-            zaun::builder::refresh(&client, &speaker, false).await?;
+            builder::refresh(&client, &speaker, false).await?;
             let run = client
                 .submit_notifying(session, agent, prompt, deadline_secs, notify)
                 .await?;
@@ -789,7 +791,7 @@ async fn main() -> Result<()> {
                 if json {
                     print(&reload)?
                 } else {
-                    print!("{}", render_reload(&reload));
+                    print!("{}", zaun::changes::render_reload(&reload));
                     if !reload.changes.is_empty() {
                         println!(
                             "New runs use it; runs already going finish on the config they \
@@ -904,52 +906,6 @@ async fn schedules(client: &Client, command: Schedules) -> Result<()> {
         Schedules::Notify { id, level } => print(&client.set_schedule_notify(&id, &level).await?)?,
     }
     Ok(())
-}
-
-/// A reload and the agents it changed, a line each.
-fn render_reload(reload: &zaun::service::ConfigReload) -> String {
-    let at = chrono::DateTime::from_timestamp_millis(reload.at)
-        .map(|at| {
-            at.with_timezone(&chrono::Local)
-                .format("%Y-%m-%d %H:%M:%S")
-                .to_string()
-        })
-        .unwrap_or_default();
-    let mut out = format!("Reloaded {} at {at}\n", reload.config);
-    if reload.changes.is_empty() {
-        out += "  no agent changed\n";
-    }
-    let short = |id: &str| {
-        let hex = id.strip_prefix("sha256:").unwrap_or(id);
-        hex[..hex.len().min(12)].to_string()
-    };
-    for change in &reload.changes {
-        out += &match (&change.from, &change.to) {
-            (None, Some(to)) => format!("  added    {} ({})\n", change.agent, short(to)),
-            (Some(from), None) => format!("  removed  {} ({})\n", change.agent, short(from)),
-            (Some(from), Some(to)) => format!(
-                "  changed  {}: {} ({} -> {})\n",
-                change.agent,
-                change
-                    .fields
-                    .as_ref()
-                    .map_or("definition".into(), |f| f.join(", ")),
-                short(from),
-                short(to),
-            ),
-            (None, None) => continue,
-        };
-    }
-    if !reload.paused_schedules.is_empty() {
-        out += &format!(
-            "  paused   schedules {}, until `zaun schedules approve`\n",
-            reload.paused_schedules.join(", ")
-        );
-    }
-    for note in &reload.notes {
-        out += &format!("  note: {note}\n");
-    }
-    out
 }
 
 fn print(value: &impl serde::Serialize) -> Result<()> {
@@ -1132,7 +1088,7 @@ async fn chat(
         if prompt.is_empty() {
             continue;
         }
-        let proposes = match zaun::builder::refresh(client, &agent, can_review).await {
+        let proposes = match builder::refresh(client, &agent, can_review).await {
             Ok(proposes) => proposes,
             Err(error) => {
                 ui::error(&format!("{error:#}"));
@@ -1154,101 +1110,52 @@ async fn chat(
         }
         // Only for the turn that was just asked for here, never a replayed one.
         if proposes && can_review {
-            match review_proposals(client, &run.id, &mut lines, interrupt).await? {
-                Reviewed::Done => {}
-                Reviewed::Unusable(why) if corrections < MAX_CORRECTIONS => correction = Some(why),
-                Reviewed::Unusable(why) => ui::error(&why),
-                Reviewed::Interrupted => break,
+            let mut reviewer = ChatReviewer {
+                lines: &mut lines,
+                interrupt: &mut *interrupt,
+            };
+            // `ask` only notices Ctrl-C while it's asking, not during a download.
+            let reviewed = tokio::select! {
+                reviewed = builder::review_run(client, &run.id, &mut reviewer) => reviewed,
+                result = tokio::signal::ctrl_c() => { result?; Err(Interrupted.into()) },
+            };
+            let reviewed = match reviewed {
+                Ok(reviewed) => reviewed,
+                Err(error) if error.is::<Interrupted>() => {
+                    println!("\nStopped. Only what it says was added was.");
+                    break;
+                }
+                Err(error) => return Err(error),
+            };
+            for name in reviewed.loaded {
+                println!("To talk to it: zaun chat --agent {name}");
+            }
+            match reviewed.unusable {
+                Some(why) if corrections < builder::MAX_CORRECTIONS => correction = Some(why),
+                Some(why) => ui::error(&why),
+                None => {}
             }
         }
     }
     Ok(())
 }
 
-/// How often in a row the builder is told what's wrong with a proposal before
-/// it's left to the person.
-const MAX_CORRECTIONS: usize = 2;
-
-enum Reviewed {
-    Done,
-    /// What to tell the builder.
-    Unusable(String),
-    Interrupted,
+/// Reviews a builder's proposals between chat's prompts.
+struct ChatReviewer<'a> {
+    lines: &'a mut Lines,
+    interrupt: &'a mut Interrupt,
 }
 
-/// Ctrl-C at a question.
-#[derive(Debug)]
-struct Interrupted;
-
-impl std::fmt::Display for Interrupted {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("interrupted")
+impl Reviewer for ChatReviewer<'_> {
+    fn show(&mut self, text: &str) {
+        zaun::reviewer::print(text);
     }
-}
-
-impl std::error::Error for Interrupted {}
-
-/// Has the person review each agent proposed in a run that just ended, and
-/// offers to load the ones they add.
-async fn review_proposals(
-    client: &Client,
-    run: &str,
-    lines: &mut Lines,
-    interrupt: &mut Interrupt,
-) -> Result<Reviewed> {
-    if client.run(run).await?.status != "completed" {
-        return Ok(Reviewed::Done);
+    fn ask(&mut self, question: &str) -> Result<bool> {
+        ask_in_chat(question, self.lines, self.interrupt)
     }
-    let mut ask = |question: &str| ask_in_chat(question, lines, interrupt);
-    let store = zaun::install::default_store();
-    let mut unusable = Vec::new();
-    let mut added = Vec::new();
-    for proposal in zaun::builder::proposals(&client.events(run).await?) {
-        let name = proposal.name.clone();
-        println!("\nThe builder proposes an agent named {name:?}.\n");
-        let review = zaun::builder::review(client, proposal, None, &store, &mut ask);
-        // `ask` only notices Ctrl-C while it's asking, not during a download.
-        let outcome = tokio::select! {
-            outcome = review => outcome,
-            result = tokio::signal::ctrl_c() => { result?; Err(Interrupted.into()) },
-        };
-        match outcome {
-            Ok(zaun::builder::Outcome::Added) => added.push(name),
-            Ok(zaun::builder::Outcome::TurnedDown) => {}
-            Ok(zaun::builder::Outcome::Unusable(why)) => {
-                unusable.push(format!("The proposal for {name:?} can't be used: {why}."));
-            }
-            Err(error) if error.is::<Interrupted>() => {
-                println!("\nNot added.");
-                return Ok(Reviewed::Interrupted);
-            }
-            Err(error) => ui::error(&format!("'{name}' wasn't added: {error:#}")),
-        }
+    fn error(&mut self, text: &str) {
+        ui::error(text);
     }
-    if !added.is_empty() {
-        println!();
-        match ask("Load it now? Any other edits to the config file load too.") {
-            Ok(true) => match client.reload_config().await {
-                Ok(reload) => {
-                    print!("{}", render_reload(&reload));
-                    for name in added {
-                        println!("To talk to it: zaun chat --agent {name}");
-                    }
-                }
-                Err(error) => ui::error(&format!(
-                    "it's saved, but the daemon still uses the config it had: {error:#}"
-                )),
-            },
-            Ok(false) => println!("Not loaded. `zaun config reload` loads it."),
-            Err(error) if error.is::<Interrupted>() => return Ok(Reviewed::Interrupted),
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(if unusable.is_empty() {
-        Reviewed::Done
-    } else {
-        Reviewed::Unusable(unusable.join(" ") + " Propose it again with that fixed.")
-    })
 }
 
 /// Whether someone here can review what the builder proposes: they'd see the

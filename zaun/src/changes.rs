@@ -347,6 +347,52 @@ pub fn ask(question: &str) -> Result<bool> {
     crate::install::ask_on(&mut std::io::stderr(), question)
 }
 
+/// A reload and the agents it changed, a line each.
+pub fn render_reload(reload: &crate::service::ConfigReload) -> String {
+    let at = chrono::DateTime::from_timestamp_millis(reload.at)
+        .map(|at| {
+            at.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_default();
+    let mut out = format!("Reloaded {} at {at}\n", reload.config);
+    if reload.changes.is_empty() {
+        out += "  no agent changed\n";
+    }
+    let short = |id: &str| {
+        let hex = id.strip_prefix("sha256:").unwrap_or(id);
+        hex[..hex.len().min(12)].to_string()
+    };
+    for change in &reload.changes {
+        out += &match (&change.from, &change.to) {
+            (None, Some(to)) => format!("  added    {} ({})\n", change.agent, short(to)),
+            (Some(from), None) => format!("  removed  {} ({})\n", change.agent, short(from)),
+            (Some(from), Some(to)) => format!(
+                "  changed  {}: {} ({} -> {})\n",
+                change.agent,
+                change
+                    .fields
+                    .as_ref()
+                    .map_or("definition".into(), |f| f.join(", ")),
+                short(from),
+                short(to),
+            ),
+            (None, None) => continue,
+        };
+    }
+    if !reload.paused_schedules.is_empty() {
+        out += &format!(
+            "  paused   schedules {}, until `zaun schedules approve`\n",
+            reload.paused_schedules.join(", ")
+        );
+    }
+    for note in &reload.notes {
+        out += &format!("  note: {note}\n");
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
