@@ -4,7 +4,7 @@
 
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use serde_json::Value;
 
 use crate::db::{Event, Notification, Run, Session};
@@ -52,6 +52,8 @@ pub enum Msg {
     SubmitFailed {
         prompt: String,
         error: String,
+        /// The session, if it was a correction and not something typed.
+        correcting: Option<String>,
     },
     /// The newest notifications, read or not.
     Notifications(Vec<Notification>),
@@ -412,7 +414,16 @@ impl App {
                     return vec![action];
                 }
             }
-            Msg::SubmitFailed { prompt, error } => {
+            // Nobody typed it, and another session may be open by now.
+            Msg::SubmitFailed {
+                error,
+                correcting: Some(session),
+                ..
+            } => {
+                let error = format!("couldn't correct the builder in session {session}: {error}");
+                self.status = Some((true, error));
+            }
+            Msg::SubmitFailed { prompt, error, .. } => {
                 self.creating = false;
                 if self.input.is_empty() {
                     self.input = prompt;
@@ -490,7 +501,8 @@ impl App {
                 return Vec::new();
             }
             KeyCode::Char(c) if review.question.is_some() => {
-                let settled = review.settled();
+                // A key still held from before, where the terminal says so.
+                let settled = review.settled() && key.kind == KeyEventKind::Press;
                 // Whoever is typing something else didn't mean to answer.
                 review.quiet_since = Some(Instant::now());
                 let answer = match c {
@@ -1390,6 +1402,7 @@ mod tests {
         app.update(Msg::SubmitFailed {
             prompt: "h".into(),
             error: "daemon down".into(),
+            correcting: None,
         });
         assert_eq!(app.input, "h");
         assert_eq!(app.status, Some((true, "daemon down".into())));
@@ -1579,9 +1592,31 @@ mod tests {
             assert!(app.update(key).is_empty());
             read(&mut app);
         }
+        for c in ['y', 'n'] {
+            let held =
+                KeyEvent::new_with_kind(KeyCode::Char(c), KeyModifiers::NONE, KeyEventKind::Repeat);
+            assert!(app.update(Msg::Key(held)).is_empty(), "{c}");
+            read(&mut app);
+        }
         app.review.as_mut().unwrap().read = false;
         let answer = app.update(press(KeyCode::Char('n')));
         assert_eq!(answer, vec![Action::Answer(false)]);
+    }
+
+    #[test]
+    fn a_correction_that_fails_leaves_the_open_session_alone() {
+        let mut app = app(None);
+        type_text(&mut app, "hi");
+        app.update(press(KeyCode::Enter));
+        assert!(app.creating && app.input.is_empty());
+        app.update(Msg::SubmitFailed {
+            prompt: "no such tool".into(),
+            error: "daemon down".into(),
+            correcting: Some("builder-session".into()),
+        });
+        assert!(app.creating && app.input.is_empty());
+        let (error, text) = app.status.unwrap();
+        assert!(error && text.contains("builder-session"), "{text}");
     }
 
     #[test]

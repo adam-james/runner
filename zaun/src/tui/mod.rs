@@ -97,6 +97,7 @@ async fn event_loop(
                     corrections,
                 } => {
                     let runs = reviews.runs.clone();
+                    let correcting = session.clone().filter(|_| corrections > 0);
                     tokio::spawn(async move {
                         let msg = match submit(
                             &client,
@@ -127,6 +128,7 @@ async fn event_loop(
                             Err(error) => Msg::SubmitFailed {
                                 prompt,
                                 error: format!("{error:#}"),
+                                correcting,
                             },
                         };
                         send.send(msg).ok();

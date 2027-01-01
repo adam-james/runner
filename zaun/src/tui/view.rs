@@ -485,6 +485,9 @@ fn draw_review(frame: &mut Frame, app: &mut App) {
     if review.question.is_some() && fits {
         review.read |= review.scroll == max;
         review.quiet_since.get_or_insert_with(Instant::now);
+    } else {
+        // Out of sight, so it has to be there for a while again.
+        review.quiet_since = None;
     }
     footer.push(Line::from(
         if !fits {
@@ -986,5 +989,17 @@ mod tests {
         }
         screen(&mut app, 0);
         assert!(app.review.as_ref().unwrap().can_approve());
+
+        // Nor one that no longer fits, or only just does again.
+        let yes = || Msg::Key(crossterm::event::KeyCode::Char('y').into());
+        let long_ago = Instant::now().checked_sub(std::time::Duration::from_secs(60));
+        app.review.as_mut().unwrap().quiet_since = long_ago;
+        let mut terminal = Terminal::new(TestBackend::new(60, 5)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app, 0)).unwrap();
+        assert_eq!(app.review.as_ref().unwrap().quiet_since, None);
+        assert!(app.update(yes()).is_empty());
+        terminal.draw(|frame| draw(frame, &mut app, 0)).unwrap();
+        screen(&mut app, 0);
+        assert!(app.update(yes()).is_empty());
     }
 }
