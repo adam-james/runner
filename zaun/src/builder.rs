@@ -75,8 +75,8 @@ pub struct Add {
     pub yes: bool,
 }
 
-/// `zaun agents add-builder`.
-pub async fn add(add: Add) -> Result<()> {
+/// `zaun agents add-builder`. Whether it was added.
+pub async fn add(add: Add) -> Result<bool> {
     let config = add.config.display().to_string();
     let text =
         std::fs::read_to_string(&add.config).with_context(|| format!("reading config {config}"))?;
@@ -164,7 +164,36 @@ pub async fn add(add: Add) -> Result<()> {
         // Only if it's empty, as it was made.
         let _ = std::fs::remove_dir(&dir);
     }
-    added.map(|_| ())
+    added
+}
+
+/// An agent in the config `text` that can read the summary and propose agents,
+/// if there is one, whatever its name.
+pub fn existing(text: &str, data_dir: &Path) -> Result<Option<String>> {
+    let config: toml::Table = toml::from_str(text).context("parsing config")?;
+    let dir = dir(data_dir)?;
+    let tools = config.get("tools").and_then(|tools| tools.as_table());
+    let is = |name: &str, what: &dyn Fn(&toml::Table) -> bool| {
+        let tool = tools.and_then(|tools| tools.get(name));
+        tool.and_then(|tool| tool.as_table()).is_some_and(what)
+    };
+    let is_builder = |agent: &toml::Value| {
+        let uses = agent.get("tools").and_then(|tools| tools.as_array());
+        let uses: Vec<_> = uses
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t.as_str())
+            .collect();
+        uses.contains(&PROPOSE)
+            && is(PROPOSE, &reaches_nothing)
+            && uses.iter().any(|name| is(name, &|tool| reads(tool, &dir)))
+    };
+    let agents = config.get("agents").and_then(|agents| agents.as_table());
+    Ok(agents
+        .into_iter()
+        .flatten()
+        .find(|(_, agent)| is_builder(agent))
+        .map(|(name, _)| name.clone()))
 }
 
 /// Where the summary goes: beside the daemon's data directory, which no tool

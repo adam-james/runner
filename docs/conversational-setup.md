@@ -1,6 +1,6 @@
 # Conversational setup
 
-The [roadmap](../todo.md#next-conversational-setup) splits this proposal into
+The [roadmap](../todo.md#conversational-setup-complete) splits this proposal into
 three PRs. First configure a provider, then make it possible to install tools
 and create an agent in one review. Finally let a builder agent propose the
 same change through chat. Each step works on its own.
@@ -77,11 +77,13 @@ Build it in three steps:
 1. [`zaun agents add-builder`](configuration.md#getting-help-from-the-builder)
    adds an agent that reads the setup. Done.
 2. The builder proposes an agent, and `zaun chat` reviews and saves it. Done.
-3. `zaun init` offers to add the builder.
+3. [`zaun init`](configuration.md#choose-a-provider) offers to add the builder.
+   Done.
 
-Once the builder ships, let `init` offer to configure it and start a chat.
-If the name `builder` is taken, offer another name and show the matching
-chat command. Users can also return to the builder directly.
+`init` shows the command to chat with the builder instead of starting the chat:
+that needs the daemon, which needs the provider's key first. If the name
+`builder` is taken, it offers another name. Users can also return to the builder
+directly.
 
 Ship the builder as a predefined agent with a system prompt and a small
 tool list. It uses the same provider, conversation loop, WebAssembly tool
