@@ -84,6 +84,8 @@ variable that holds it:
 ./target/release/zaun init
 ```
 
+It also offers to add the builder, an agent that helps you set up others.
+
 Add the two tables above to `zaun.toml`, using your provider's name in the
 agent's, then set the key and start the daemon:
 

@@ -65,6 +65,10 @@ its key or contact it: a wrong key or model name shows up in your first chat.
   `./build.sh` makes counts as new and is replaced.
 - With providers already configured, it offers to use one of them or add
   another. What's there stays as it was, and existing agents keep their provider.
+- Last, it offers to add [the builder](#getting-help-from-the-builder), on the
+  provider you picked, unless the config has one. Saying yes downloads its two
+  tools, shows what they can reach and asks again before adding it. If that
+  fails, the provider stays saved.
 
 Run it from the repository root, where `./build.sh` puts the providers.
 `CARGO_TARGET_DIR` is respected.
@@ -368,8 +372,8 @@ reload` loads the agent. Other flags: `--model`, `--include-date`, `--max-tokens
 
 ## Getting help from the builder
 
-The builder is an agent that helps you set up others. Add it once, then tell it
-what you want:
+The builder is an agent that helps you set up others. `zaun init` offers to add
+it. You can also add it yourself, once, then tell it what you want:
 
 ```bash
 zaun agents add-builder

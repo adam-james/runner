@@ -35,7 +35,8 @@ fn default_data_dir() -> PathBuf {
 enum Command {
     /// Set up a model provider: save it to the config, with a default agent
     /// if there's none. Asks before saving, and never for an API key: it names
-    /// the variable to set. No daemon needed.
+    /// the variable to set. Then offers to add the builder, an agent that helps
+    /// you set up others. No daemon needed.
     Init {
         #[arg(long, default_value = "zaun.toml")]
         config: PathBuf,
@@ -502,6 +503,8 @@ async fn main() -> Result<()> {
         return zaun::init::init(zaun::init::Init {
             config,
             target: zaun::init::default_target(),
+            other_data_dir: args.data_dir != default_data_dir(),
+            data_dir: args.data_dir,
         })
         .await;
     }
@@ -615,7 +618,8 @@ async fn main() -> Result<()> {
             data_dir: args.data_dir,
             yes,
         })
-        .await;
+        .await
+        .map(|_| ());
     }
     if let Command::Agents {
         command:

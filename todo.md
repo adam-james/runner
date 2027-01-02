@@ -11,9 +11,10 @@ is how you find out what happened. Agents are the unit of capability: no separat
 system; for narrower access, define a narrower agent.
 An agent can use only the tools in its list, and every tool is sandboxed.
 
-## Next: conversational setup
+## Conversational setup complete
 
-Build [conversational setup](docs/conversational-setup.md) in three PRs.
+We built [conversational setup](docs/conversational-setup.md) in three steps.
+What's left is under [later work](docs/conversational-setup.md#later-work).
 
 1. Done: [`zaun init`](docs/configuration.md#choose-a-provider) configures a
    locally built provider.
@@ -21,8 +22,8 @@ Build [conversational setup](docs/conversational-setup.md) in three PRs.
    reviews an agent and its new tools and saves them together.
 3. `zaun chat --agent builder` uses ordinary sandboxed tools to propose
    changes. The local client reuses the review and save logic from step 2.
-   Done for [new agents](docs/configuration.md#getting-help-from-the-builder).
-   Next, `zaun init` offers to add the builder.
+   Done for [new agents](docs/configuration.md#getting-help-from-the-builder),
+   and `zaun init` offers to add the builder.
 
 ## OCI migration complete
 
