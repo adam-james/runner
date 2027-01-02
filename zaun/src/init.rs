@@ -15,7 +15,7 @@ use host::review::{Configured, Provider, configured};
 use toml_edit::{DocumentMut, Item, Table};
 
 use crate::builder;
-use crate::install::{fetch, insert_table, replace, store, stored_path};
+use crate::install::{default_store, fetch, insert_table, replace, store, stored_path};
 use crate::oci::Reference;
 
 /// Where the built-in providers' settings come from.
@@ -64,6 +64,34 @@ pub struct Published {
 /// The released providers by kind.
 pub fn published() -> Result<BTreeMap<String, Published>> {
     toml::from_str(PUBLISHED).context("parsing the built-in providers")
+}
+
+/// What the provider `name` in the config `text` was downloaded as, if it was.
+fn downloaded_as(text: &str, name: &str) -> Result<Option<Published>> {
+    let config: toml::Table = toml::from_str(text).context("parsing config")?;
+    let provider = &config["providers"][name];
+    let field = |key: &str| provider.get(key).and_then(|value| value.as_str());
+    let (Some(from), Some(sha256)) = (field("source"), field("sha256")) else {
+        return Ok(None);
+    };
+    Ok(Some(Published {
+        from: from.into(),
+        sha256: host::install::normalize_digest(sha256).map_err(|e| anyhow::anyhow!("{e}"))?,
+    }))
+}
+
+/// `get`s a provider, saying so.
+async fn downloading(
+    provider: &Published,
+    get: impl AsyncFnOnce(&Published) -> Result<Vec<u8>>,
+) -> Result<Vec<u8>> {
+    println!("\nDownloading {}", printable(&provider.from));
+    let bytes = get(provider).await.context(
+        "couldn't get the provider. No changes saved. To use one you built from zaun's source, \
+         run `zaun init --local` there",
+    )?;
+    println!("It's the released file, built by {SIGNER}.\n");
+    Ok(bytes)
 }
 
 /// Downloads a provider, refusing it unless it's the file that was released
@@ -232,6 +260,9 @@ fn add_builder(init: &Init, ready: &Ready, name: &str, model: Option<&str>) -> R
     if let Some(model) = model {
         command += &format!(" --model {}", quoted(model));
     }
+    if init.store != default_store() {
+        command += &format!(" --store {}", quoted(&init.store.display().to_string()));
+    }
     Ok(command)
 }
 
@@ -325,7 +356,27 @@ pub async fn init_asking(
     };
     let mut downloaded = None;
     let (name, table) = match (choice, &init.local) {
-        (Choice::Existing(name), _) => (name, None),
+        (Choice::Existing(name), local) => {
+            let path = provider(&text, &name)?.path;
+            if !Path::new(&path).is_file() {
+                println!("Its file is missing: {}", printable(&path));
+                let provider = match (downloaded_as(&text, &name)?, local) {
+                    (Some(provider), None) => provider,
+                    (from, _) => bail!(
+                        "[providers.{name}] uses it, so the daemon can't start without it. Put it \
+                         back: {}. No changes saved.",
+                        if from.is_some() {
+                            "it was downloaded, so run `zaun init` without --local"
+                        } else {
+                            "if you built it, run ./build.sh in zaun's repository"
+                        }
+                    ),
+                };
+                let bytes = downloading(&provider, get).await?;
+                downloaded = Some((PathBuf::from(path), provider.sha256, bytes));
+            }
+            (name, None)
+        }
         (Choice::New(name, kind), Some(target)) => {
             let path = target.join(format!("wasm32-wasip2/release/{kind}.wasm"));
             (name, Some(example_table(kind, &path, None)?))
@@ -335,15 +386,10 @@ pub async fn init_asking(
                 .published
                 .get(kind)
                 .with_context(|| format!("no released provider {kind}"))?;
-            println!("\nDownloading {}", provider.from);
-            let bytes = get(provider).await.context(
-                "couldn't get the provider. No changes saved. To use one you built from zaun's \
-                 source, run `zaun init --local` there",
-            )?;
-            println!("It's the released file, built by {SIGNER}.\n");
+            let bytes = downloading(provider, get).await?;
             let path = stored_path(&init.store, &provider.sha256)?;
             let table = example_table(kind, &path, Some(provider))?;
-            downloaded = Some((path, &provider.sha256, bytes));
+            downloaded = Some((path, provider.sha256.clone(), bytes));
             (name, Some(table))
         }
     };
@@ -362,17 +408,10 @@ pub async fn init_asking(
     let provider = provider(&new, &name)?;
 
     if unsaved.is_none() && !Path::new(&provider.path).is_file() {
-        let path = printable(&provider.path);
-        if is_new {
-            bail!(
-                "there's no component at {path}. Run ./build.sh in zaun's repository, and \
-                 `zaun init --local` from there, or leave out --local to download it. No changes \
-                 saved."
-            );
-        }
         bail!(
-            "there's no component at {path}, where [providers.{name}] has it. Put it back, or run \
-             `zaun init` again and add another to download one. No changes saved."
+            "there's no component at {}. Run ./build.sh in zaun's repository, and `zaun init \
+             --local` from there, or leave out --local to download it. No changes saved.",
+            printable(&provider.path)
         );
     }
     // Such as for a name that can't be one, before asking more.
@@ -396,7 +435,16 @@ pub async fn init_asking(
     review(&new, &name, unsaved, &shown).await?;
     let same = |a: &str, b: &str| configured(a).ok() == configured(b).ok();
     if new == text || (example && same(&new, BASE)) {
-        println!("{shown} already has it, so there's nothing to save.");
+        if let Some((path, digest, bytes)) = &downloaded {
+            let question = format!("Save it as {}? [y/N]", printable(&path.to_string_lossy()));
+            if !yes(ask(&question, "")?) {
+                return stopped();
+            }
+            store(path, digest, bytes)?;
+            println!("Saved. {shown} stays as it was.");
+        } else {
+            println!("{shown} already has it, so there's nothing to save.");
+        }
         return Ok(Some(Ready {
             shown,
             text: new,
@@ -884,6 +932,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_missing_download_is_restored_on_a_yes() {
+        let setup = Setup::new();
+        let get = || Ok(COMPONENT.to_vec());
+        let done = setup.run_downloading(&[OLLAMA, "", "y"], get()).await;
+        let text = done.config.unwrap();
+        let path = configured(&text).unwrap().providers[0].path.clone();
+        let path = Path::new(&path);
+        std::fs::remove_file(path).unwrap();
+        // The default agent uses it, so nothing else would load either.
+        for answers in [&["1", "n"][..], &["1"]] {
+            let done = setup.run_downloading(answers, get()).await;
+            done.result.unwrap();
+            assert!(!path.exists(), "{answers:?}");
+        }
+        // Another file there wouldn't be the one it was set up with.
+        let other = setup
+            .run_downloading(&["1", "y"], Ok(b"another".to_vec()))
+            .await;
+        assert!(other.result.is_err() && !path.exists());
+        let done = setup.run_downloading(&["1", "y"], get()).await;
+        done.result.unwrap();
+        assert_eq!(done.config.as_ref(), Some(&text));
+        assert_eq!(std::fs::read(path).unwrap(), COMPONENT);
+
+        // Adding another that's the same file puts it back for both.
+        std::fs::remove_file(path).unwrap();
+        let done = setup
+            .run_downloading(&["2", OLLAMA, "", "", "y"], get())
+            .await;
+        done.result.unwrap();
+        assert_eq!(
+            configured(&done.config.unwrap()).unwrap().providers.len(),
+            2
+        );
+        assert!(path.exists());
+    }
+
+    #[tokio::test]
+    async fn a_missing_provider_that_was_not_downloaded_says_to_put_it_back() {
+        let setup = Setup::new();
+        let text = existing(&setup);
+        setup.write(&text);
+        std::fs::remove_dir_all(setup.target()).unwrap();
+        let get = Err(anyhow::anyhow!("nothing says where it's from"));
+        let done = setup.run_downloading(&["1", "y"], get).await;
+        let error = format!("{:#}", done.result.unwrap_err());
+        assert!(error.contains("Put it back"), "{error}");
+        assert_eq!(done.config, Some(text));
+    }
+
+    #[tokio::test]
     async fn a_download_that_is_not_the_released_file_is_not_used() {
         let setup = Setup::new();
         for download in [Ok(b"another".to_vec()), Err(anyhow::anyhow!("offline"))] {
@@ -1077,6 +1176,7 @@ mod tests {
         let setup = Setup::new();
         let mut init = setup.init();
         init.config = "zaun.toml".into();
+        init.store = default_store();
         let text = existing(&setup);
         assert_eq!(later(&init, &text, "zed", &["n"], offline()).await, ADD);
         assert_eq!(later(&init, &text, "zed", &["y"], offline()).await, ADD);
@@ -1098,6 +1198,7 @@ mod tests {
         let setup = Setup::new();
         let mut init = setup.init();
         init.config = "zaun.toml".into();
+        init.store = default_store();
         let text = existing(&setup);
         let text = text
             .replace("model = \"a\"\n", "")
@@ -1125,13 +1226,15 @@ mod tests {
         let mut init = setup.init();
         init.config = "my config's $HOME.toml".into();
         init.data_dir = "/tmp/my data".into();
+        init.store = "custom store".into();
         init.other_data_dir = true;
         let text = existing(&setup);
         let data = ["--data-dir", "/tmp/my data"];
         let config = ["--config", "my config's $HOME.toml"];
         for answer in ["n", "y"] {
             let command = later(&init, &text, "zed", &[answer], offline()).await;
-            assert_eq!(command, [&data[..], &ADD, &config].concat());
+            let store = ["--store", "custom store"];
+            assert_eq!(command, [&data[..], &ADD, &config, &store].concat());
         }
         let text = commands(&init, Some("builder"));
         let command = |label: &str| {

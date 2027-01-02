@@ -38,7 +38,8 @@ pub async fn agent_with(
     review(text, agent, new, None).await
 }
 
-/// `agent_with`, with the name and bytes of a provider that isn't saved yet.
+/// `agent_with`, with a provider's file that isn't saved yet: where it will be,
+/// and its bytes.
 async fn review(
     text: &str,
     agent: &str,
@@ -69,7 +70,10 @@ async fn review(
         let unsaved = if key.0 {
             new.get(name).map(Vec::as_slice)
         } else {
-            unsaved(provider, name)
+            // By path, as two providers can have the same file.
+            provider
+                .filter(|(path, _)| *path == component.path)
+                .map(|(_, bytes)| bytes)
         };
         let (digest, caps) = match unsaved {
             Some(bytes) => (
@@ -120,26 +124,19 @@ async fn review(
     Ok(Review { text: out, digests })
 }
 
-/// The bytes of the provider `name`, if it's the one that isn't saved yet.
-fn unsaved<'a>(provider: Option<(&str, &'a [u8])>, name: &str) -> Option<&'a [u8]> {
-    provider
-        .filter(|(new, _)| *new == name)
-        .map(|(_, bytes)| bytes)
-}
-
 /// Checks the agent and the provider `name` in the config `text`. The
 /// provider's component file has to be readable, match its pinned SHA-256 and
 /// be a component, even if the agent uses another: the daemon loads them all.
 /// `bytes` is that file if it isn't saved yet.
 pub async fn setup(text: &str, agent: &str, name: &str, bytes: Option<&[u8]>) -> Result<()> {
-    let new = bytes.map(|bytes| (name, bytes));
-    review(text, agent, &BTreeMap::new(), new).await?;
     let config: ZaunConfig =
         toml::from_str(text).map_err(|e| Error::msg(format!("parsing config: {e}")))?;
     let provider = config
         .providers
         .get(name)
         .ok_or_else(|| Error::msg(format!("no provider named '{name}'")))?;
+    let new = bytes.map(|bytes| (provider.component.path.as_str(), bytes));
+    review(text, agent, &BTreeMap::new(), new).await?;
     match bytes {
         Some(bytes) => {
             examine(ComponentKind::Provider, name, &provider.component, bytes)?;

@@ -62,6 +62,8 @@ a wrong key or model name shows up in your first chat.
   [release workflow built it](tools.md#who-built-it). The config pins its SHA-256.
   It's kept in `~/.zaun/components` (`--store DIR` to change that), once you say
   yes.
+- If that file goes missing, run `zaun init` again and pick the same provider. It
+  offers to download the file again, and leaves the config as it was.
 - `zaun init --local` uses a provider you built with `./build.sh` instead, and
   doesn't pin it, so you can build it again. Run it from the repository root.
   `CARGO_TARGET_DIR` is respected.
