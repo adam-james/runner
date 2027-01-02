@@ -14,6 +14,7 @@ use host::install::printable;
 use host::review::Review;
 
 use crate::catalog::{self, Entry};
+use crate::client::Client;
 use crate::install::{
     Allow, Downloaded, approve, ask, check_allowed, env_users, insert_table, remind_env, render,
     replace,
@@ -72,12 +73,25 @@ pub async fn add(add: Add) -> Result<()> {
         check_terminal()?;
         ask(question)
     });
-    add_asking(add, reviewer).await?;
+    add_asking(add, None, reviewer).await?;
     Ok(())
 }
 
+/// The env vars the config `text` refers to that `daemon` doesn't have, all of
+/// which it needs to load it. `None` if it can't say, as an older one can't.
+pub(crate) async fn unset_env(daemon: &Client, text: &str) -> Option<Vec<String>> {
+    let names = host::review::configured(text).ok()?.env_vars;
+    daemon.unset_env(&names).await.ok()
+}
+
 /// `add`, asking `reviewer` unless `--yes` was given. Whether it was added.
-pub async fn add_asking(add: Add, mut reviewer: impl Reviewer) -> Result<bool> {
+/// With a `daemon` that uses this config, it warns about env vars that aren't
+/// set there.
+pub async fn add_asking(
+    add: Add,
+    daemon: Option<&Client>,
+    mut reviewer: impl Reviewer,
+) -> Result<bool> {
     let read_config = || {
         std::fs::read_to_string(&add.config)
             .with_context(|| format!("reading config {}", add.config.display()))
@@ -163,6 +177,18 @@ pub async fn add_asking(add: Add, mut reviewer: impl Reviewer) -> Result<bool> {
             ""
         }
     ));
+    let unset = match daemon {
+        Some(daemon) => unset_env(daemon, &text).await,
+        None => None,
+    };
+    let missing = unset.as_deref().unwrap_or_default();
+    if let Some(names) = not_set(missing) {
+        reviewer.show(&format!(
+            "  Warning: {names} where the daemon runs. Once this is added, the daemon can't load \
+             the config, or start again, without {}.\n\n",
+            if missing.len() == 1 { "it" } else { "them" }
+        ));
+    }
     if !add.allow.yes {
         let question = match &tools[..] {
             [] => format!("Add agent '{}'?", add.name),
@@ -188,13 +214,29 @@ pub async fn add_asking(add: Add, mut reviewer: impl Reviewer) -> Result<bool> {
     for tool in &tools {
         reviewer.show(&format!("Added [tools.{}] to {config}.\n", tool.name));
     }
-    reviewer.show(&format!(
-        "Added [agents.{}] to {config}. Load it with `zaun config reload`, then try `zaun \
-         chat --agent {}`.\n",
-        add.name, add.name,
-    ));
-    reviewer.show(&remind_env(&approved));
+    reviewer.show(&format!("Added [agents.{}] to {config}.", add.name));
+    // Loading it would fail.
+    if missing.is_empty() {
+        reviewer.show(&format!(
+            " Load it with `zaun config reload`, then try `zaun chat --agent {}`.",
+            add.name
+        ));
+    }
+    reviewer.show("\n");
+    // Otherwise it's known which are missing.
+    if unset.is_none() {
+        reviewer.show(&remind_env(&approved));
+    }
     Ok(true)
+}
+
+/// "A isn't set" or "A and B aren't set", if there are any.
+pub(crate) fn not_set(names: &[String]) -> Option<String> {
+    match names {
+        [] => None,
+        [name] => Some(format!("{name} isn't set")),
+        [first @ .., last] => Some(format!("{} and {last} aren't set", first.join(", "))),
+    }
 }
 
 /// A tool's questions, answered without asking if the answer is `known`.

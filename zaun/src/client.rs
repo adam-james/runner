@@ -116,6 +116,14 @@ impl Client {
         self.json(Method::GET, "/v1/config", None).await
     }
 
+    /// Which of these env vars aren't set where the daemon runs. It reads them
+    /// only when it starts.
+    pub async fn unset_env(&self, names: &[String]) -> Result<Vec<String>> {
+        let names = json!({"names": names});
+        self.json(Method::POST, "/v1/config/unset-env", Some(names))
+            .await
+    }
+
     /// Loads the daemon's config again; new runs use it if it loads.
     pub async fn reload_config(&self) -> Result<crate::service::ConfigReload> {
         self.json(Method::POST, "/v1/config/reload", None).await
