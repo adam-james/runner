@@ -51,11 +51,20 @@ The daemon continues running.
 
 ### Choose a provider
 
-`zaun init` sets up Anthropic, OpenAI or Ollama. It asks for a provider and a
-model, shows what it will add to `zaun.toml`, and saves only if you say yes. It
-checks that the provider is built and the config is valid, but doesn't look for
-its key or contact it: a wrong key or model name shows up in your first chat.
+`zaun init` sets up Anthropic, OpenAI or Ollama, in whichever folder you run it.
+It asks for a provider and a model, downloads the provider's component, shows
+what it will add to `zaun.toml`, and saves only if you say yes. It checks that
+the config is valid, but doesn't look for the provider's key or contact its API:
+a wrong key or model name shows up in your first chat.
 
+- It downloads the component from GHCR, and refuses it unless it's the exact file
+  this version of zaun expects and zaun's
+  [release workflow built it](tools.md#who-built-it). The config pins its SHA-256.
+  It's kept in `~/.zaun/components` (`--store DIR` to change that), once you say
+  yes.
+- `zaun init --local` uses a provider you built with `./build.sh` instead, and
+  doesn't pin it, so you can build it again. Run it from the repository root.
+  `CARGO_TARGET_DIR` is respected.
 - It never asks for an API key. The config refers to one by name, such as
   `${ANTHROPIC_API_KEY}`, and `init` says which to set where the daemon starts. It also names any other
   variables the config refers to, since the daemon needs them all to start.
@@ -69,9 +78,6 @@ its key or contact it: a wrong key or model name shows up in your first chat.
   provider you picked, unless the config has one. Saying yes downloads its two
   tools, shows what they can reach and asks again before adding it. If that
   fails, the provider stays saved.
-
-Run it from the repository root, where `./build.sh` puts the providers.
-`CARGO_TARGET_DIR` is respected.
 
 Note: if `target/` lives on a filesystem that doesn't support `mmap` for
 rlib archiving (e.g. a virtiofs-mounted directory on macOS-hosted sandboxes),
@@ -302,7 +308,8 @@ ollama serve
 ollama pull qwen3:8b
 ```
 
-`./build.sh` builds the Ollama component with the other providers.
+[`zaun init`](#choose-a-provider) downloads the Ollama component, and `./build.sh`
+builds it with the other providers.
 `zaun.full.example.toml` includes a `local` agent; with it as your
 `zaun.toml` and the zaun daemon started, use
 `zaun chat --agent local`. Choose a model that supports tools when enabling

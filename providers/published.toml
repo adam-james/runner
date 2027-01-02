@@ -1,0 +1,15 @@
+# The released providers that `zaun init` downloads, built into zaun. What one
+# may reach isn't here: it comes from zaun.full.example.toml. To change one,
+# release it (see docs/tools.md) and copy the SHA-256 from the run's summary.
+
+[anthropic]
+ref = "ghcr.io/adam-james/zaun/provider-anthropic:0.1.0"
+sha256 = "sha256:ff516ca8f2100e0586b70cb7f0f6e402d93f44e7e63a00f7cf511aec75ef78ee"
+
+[openai]
+ref = "ghcr.io/adam-james/zaun/provider-openai:0.1.0"
+sha256 = "sha256:dc1ff22744be435dc6aff38adb7069d7b4418db2e37f3a3b1cf386503aea2b07"
+
+[ollama]
+ref = "ghcr.io/adam-james/zaun/provider-ollama:0.1.0"
+sha256 = "sha256:b9c7de4f2db235e8e0c35684cf74dd50d895ff93bc6fb486e71a67fb48499670"

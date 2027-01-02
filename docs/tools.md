@@ -266,8 +266,11 @@ tool=provider-openai version=0.1.0
 
 A provider has no manifest, as what it may reach comes from the config. It isn't
 in the tool catalog and `zaun tools add` doesn't install it. The run's summary
-has its SHA-256 and the command that checks who built it. For now, `zaun init`
-still uses the ones you build.
+has its SHA-256 and the command that checks who built it.
+
+`zaun init` downloads the ones in `providers/published.toml`. Once a new version
+is out, change its `ref` and `sha256` there, and open a pull request. Configs that
+have the old one keep it: `zaun tools update` doesn't cover providers yet.
 
 ## Python
 

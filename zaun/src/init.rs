@@ -1,9 +1,11 @@
 //! `zaun init`: set up a provider and, in a new config, an agent that uses
-//! it. Runs locally, needing no model or daemon, and contacts nothing. It
-//! never asks for a key, only names the env var the config refers to. Nothing
-//! is saved until the change has been shown and agreed to. Then it offers to
-//! add the builder, whose tools are downloaded.
+//! it. Needs no model or daemon. It downloads the provider's component, unless
+//! told to use one built here, and contacts nothing else. It never asks for a
+//! key, only names the env var the config refers to. Nothing is saved, not even
+//! the download, until the change has been shown and agreed to. Then it offers
+//! to add the builder, whose tools are downloaded too.
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
@@ -13,10 +15,15 @@ use host::review::{Configured, Provider, configured};
 use toml_edit::{DocumentMut, Item, Table};
 
 use crate::builder;
-use crate::install::{default_store, insert_table, replace};
+use crate::install::{fetch, insert_table, replace, store, stored_path};
+use crate::oci::Reference;
 
 /// Where the built-in providers' settings come from.
 const EXAMPLES: &str = include_str!("../../zaun.full.example.toml");
+/// Where they're downloaded from.
+const PUBLISHED: &str = include_str!("../../providers/published.toml");
+/// The workflow that releases them.
+const SIGNER: &str = "github.com/adam-james/zaun/.github/workflows/release-tool.yml";
 /// What `./build.sh` starts `zaun.toml` from.
 const BASE: &str = include_str!("../../zaun.example.toml");
 const KINDS: [(&str, &str); 3] = [
@@ -33,12 +40,38 @@ type Ask<'a> = dyn FnMut(&str, &str) -> Result<Option<String>> + 'a;
 
 pub struct Init {
     pub config: PathBuf,
-    /// Where the providers were built.
-    pub target: PathBuf,
+    /// Where the providers were built, to use those instead of downloading one.
+    pub local: Option<PathBuf>,
+    /// The ones to download, by kind.
+    pub published: BTreeMap<String, Published>,
+    /// Where downloads are kept.
+    pub store: PathBuf,
     /// The daemon's, which the builder's directory is beside.
     pub data_dir: PathBuf,
     /// It isn't the usual one, so commands have to say so.
     pub other_data_dir: bool,
+}
+
+/// A released provider.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Published {
+    #[serde(rename = "ref")]
+    pub from: String,
+    pub sha256: String,
+}
+
+/// The released providers by kind.
+pub fn published() -> Result<BTreeMap<String, Published>> {
+    toml::from_str(PUBLISHED).context("parsing the built-in providers")
+}
+
+/// Downloads a provider, refusing it unless it's the file that was released
+/// and the release workflow built it. Writes nothing.
+pub async fn download(provider: &Published) -> Result<Vec<u8>> {
+    let from = Reference::parse(&provider.from)?;
+    let (bytes, ..) = fetch(&from, Some(&provider.sha256), Some(SIGNER)).await?;
+    Ok(bytes)
 }
 
 /// A config that's as it should be, and the provider chosen.
@@ -59,7 +92,7 @@ pub async fn init(init: Init) -> Result<()> {
     if !std::io::stdin().is_terminal() {
         bail!("not a terminal, so nobody to ask");
     }
-    let Some(ready) = init_asking(&init, &mut ask).await? else {
+    let Some(ready) = init_asking(&init, &mut ask, download).await? else {
         return Ok(());
     };
     let builder = match offer_builder(&init, &ready, &mut ask, builder::add).await? {
@@ -137,7 +170,7 @@ async fn offer_builder(
         provider: Some(ready.provider.clone()),
         model: model.clone(),
         config: init.config.clone(),
-        store: default_store(),
+        store: init.store.clone(),
         data_dir: init.data_dir.clone(),
         yes: false,
     })
@@ -260,8 +293,13 @@ fn ask(question: &str, default: &str) -> Result<Option<String>> {
     ))
 }
 
-/// Sets up the provider, asking with `ask`. `None` if they stopped.
-pub async fn init_asking(init: &Init, ask: &mut Ask<'_>) -> Result<Option<Ready>> {
+/// Sets up the provider, asking with `ask` and downloading with `get`. `None`
+/// if they stopped.
+pub async fn init_asking(
+    init: &Init,
+    ask: &mut Ask<'_>,
+    get: impl AsyncFnOnce(&Published) -> Result<Vec<u8>>,
+) -> Result<Option<Ready>> {
     let path = &init.config;
     let shown = printable(&path.display().to_string());
     let read = || match std::fs::read_to_string(path) {
@@ -282,13 +320,34 @@ pub async fn init_asking(init: &Init, ask: &mut Ask<'_>) -> Result<Option<Ready>
         println!("{shown} is still the example that build.sh made, so this starts it afresh.\n");
     }
 
-    let Some(choice) = choose(&found, &shown, &init.target, ask)? else {
+    let Some(choice) = choose(&found, &shown, ask)? else {
         return stopped();
     };
-    let (name, table) = match choice {
-        Choice::Existing(name) => (name, None),
-        Choice::New(name, table) => (name, Some(table)),
+    let mut downloaded = None;
+    let (name, table) = match (choice, &init.local) {
+        (Choice::Existing(name), _) => (name, None),
+        (Choice::New(name, kind), Some(target)) => {
+            let path = target.join(format!("wasm32-wasip2/release/{kind}.wasm"));
+            (name, Some(example_table(kind, &path, None)?))
+        }
+        (Choice::New(name, kind), None) => {
+            let provider = init
+                .published
+                .get(kind)
+                .with_context(|| format!("no released provider {kind}"))?;
+            println!("\nDownloading {}", provider.from);
+            let bytes = get(provider).await.context(
+                "couldn't get the provider. No changes saved. To use one you built from zaun's \
+                 source, run `zaun init --local` there",
+            )?;
+            println!("It's the released file, built by {SIGNER}.\n");
+            let path = stored_path(&init.store, &provider.sha256)?;
+            let table = example_table(kind, &path, Some(provider))?;
+            downloaded = Some((path, &provider.sha256, bytes));
+            (name, Some(table))
+        }
     };
+    let unsaved = downloaded.as_ref().map(|(.., bytes)| bytes.as_slice());
     let is_new = table.is_some();
     let mut new = match table {
         Some(table) => insert_table(&text, "providers", "provider", &name, table)?,
@@ -302,16 +361,23 @@ pub async fn init_asking(init: &Init, ask: &mut Ask<'_>) -> Result<Option<Ready>
     }
     let provider = provider(&new, &name)?;
 
-    if !Path::new(&provider.path).is_file() {
+    if unsaved.is_none() && !Path::new(&provider.path).is_file() {
+        let path = printable(&provider.path);
+        if is_new {
+            bail!(
+                "there's no component at {path}. Run ./build.sh in zaun's repository, and \
+                 `zaun init --local` from there, or leave out --local to download it. No changes \
+                 saved."
+            );
+        }
         bail!(
-            "there's no component at {}. Providers are built from source for now: run \
-             ./build.sh in zaun's repository, and run `zaun init` from there. No changes saved.",
-            printable(&provider.path)
+            "there's no component at {path}, where [providers.{name}] has it. Put it back, or run \
+             `zaun init` again and add another to download one. No changes saved."
         );
     }
     // Such as for a name that can't be one, before asking more.
     if is_new {
-        review(&new, &name, &shown).await?;
+        review(&new, &name, unsaved, &shown).await?;
     }
 
     // One that's already there keeps its model, or its lack of one: then the
@@ -327,7 +393,7 @@ pub async fn init_asking(init: &Init, ask: &mut Ask<'_>) -> Result<Option<Ready>
         };
     }
     // As the daemon will read it.
-    review(&new, &name, &shown).await?;
+    review(&new, &name, unsaved, &shown).await?;
     let same = |a: &str, b: &str| configured(a).ok() == configured(b).ok();
     if new == text || (example && same(&new, BASE)) {
         println!("{shown} already has it, so there's nothing to save.");
@@ -360,6 +426,10 @@ pub async fn init_asking(init: &Init, ask: &mut Ask<'_>) -> Result<Option<Ready>
     if text.is_empty() {
         new = format!("{HEADER}{new}");
     }
+    // First, so the config never names a file that isn't there.
+    if let Some((path, digest, bytes)) = &downloaded {
+        store(path, digest, bytes)?;
+    }
     replace(path, &new)?;
     println!("Saved.");
     Ok(Some(Ready {
@@ -370,27 +440,21 @@ pub async fn init_asking(init: &Init, ask: &mut Ask<'_>) -> Result<Option<Ready>
 }
 
 /// Checks the config `text`, its default agent and the provider `name`, as
-/// the daemon would.
-async fn review(text: &str, name: &str, shown: &str) -> Result<()> {
-    let checked = match host::review::agent(text, host::DEFAULT_AGENT).await {
-        Ok(_) => host::review::provider(text, name).await,
-        Err(e) => Err(e),
-    };
+/// the daemon would. `unsaved` is the provider's component if it's only been
+/// downloaded.
+async fn review(text: &str, name: &str, unsaved: Option<&[u8]>, shown: &str) -> Result<()> {
+    let checked = host::review::setup(text, host::DEFAULT_AGENT, name, unsaved).await;
     checked.map_err(|e| anyhow::anyhow!("the daemon couldn't load {shown}: {e}. No changes saved."))
 }
 
 enum Choice {
     Existing(String),
-    New(String, Table),
+    /// Its name, and which of `KINDS` it is.
+    New(String, &'static str),
 }
 
 /// A provider that's there, the default agent's first, or a new one.
-fn choose(
-    found: &Configured,
-    shown: &str,
-    target: &Path,
-    ask: &mut Ask<'_>,
-) -> Result<Option<Choice>> {
+fn choose(found: &Configured, shown: &str, ask: &mut Ask<'_>) -> Result<Option<Choice>> {
     if !found.providers.is_empty() {
         let default = found.default_agent.as_ref().map(|(name, _)| name);
         let mut providers: Vec<_> = found.providers.iter().collect();
@@ -434,7 +498,7 @@ fn choose(
     let Some(name) = free_name("a provider named", kind, &taken, ask)? else {
         return Ok(None);
     };
-    Ok(Some(Choice::New(name, example_table(kind, target)?)))
+    Ok(Some(Choice::New(name, kind)))
 }
 
 /// The number picked, from 0; asks again if it isn't one of them.
@@ -546,19 +610,27 @@ fn provider(text: &str, name: &str) -> Result<Provider> {
         .with_context(|| format!("no provider named '{name}'"))
 }
 
-/// A built-in provider's table, pointing at where it's built.
-fn example_table(kind: &str, target: &Path) -> Result<Table> {
+/// A built-in provider's table, with its component at `path`, and what was
+/// `published` there if it was downloaded.
+fn example_table(kind: &str, path: &Path, published: Option<&Published>) -> Result<Table> {
     let examples: DocumentMut = EXAMPLES.parse().context("parsing the built-in examples")?;
-    let mut table = examples["providers"][kind]
+    let example = examples["providers"][kind]
         .as_table()
-        .with_context(|| format!("no example for provider {kind}"))?
-        .clone();
-    // Without the comment above it or its place in that file.
-    table.decor_mut().clear();
-    table.set_position(None);
-    let path = target.join(format!("wasm32-wasip2/release/{kind}.wasm"));
-    let path = path.to_str().context("the build folder isn't UTF-8")?;
-    table["path"] = toml_edit::value(path);
+        .with_context(|| format!("no example for provider {kind}"))?;
+    // A new one, without the comment above it or its place in that file.
+    let mut table = Table::new();
+    let path = path
+        .to_str()
+        .context("the path to the provider isn't UTF-8")?;
+    table.insert("path", toml_edit::value(path));
+    if let Some(Published { from, sha256 }) = published {
+        table.insert("sha256", toml_edit::value(sha256));
+        table.insert("source", toml_edit::value(from));
+        table.insert("signer", toml_edit::value(SIGNER));
+    }
+    for (key, item) in example.iter().filter(|(key, _)| *key != "path") {
+        table.insert(key, item.clone());
+    }
     Ok(table)
 }
 
@@ -583,6 +655,9 @@ fn copy(text: &str, to: &str, section: &str, name: &str) -> Result<String> {
 mod tests {
     use super::*;
 
+    /// The smallest component.
+    const COMPONENT: &[u8] = b"\0asm\x0d\0\x01\0";
+
     /// A config folder with built components, and what `init` was told.
     struct Setup {
         dir: tempfile::TempDir,
@@ -600,8 +675,7 @@ mod tests {
             let built = dir.path().join("built/wasm32-wasip2/release");
             std::fs::create_dir_all(&built).unwrap();
             for (_, kind) in KINDS {
-                // The smallest component.
-                std::fs::write(built.join(format!("{kind}.wasm")), b"\0asm\x0d\0\x01\0").unwrap();
+                std::fs::write(built.join(format!("{kind}.wasm")), COMPONENT).unwrap();
             }
             Self { dir }
         }
@@ -618,11 +692,13 @@ mod tests {
             std::fs::write(self.path(), text).unwrap();
         }
 
-        /// Runs `init` with these answers, `""` for Enter, then end of input.
+        /// To use the ones built here.
         fn init(&self) -> Init {
             Init {
                 config: self.path(),
-                target: self.target(),
+                local: Some(self.target()),
+                published: published().unwrap(),
+                store: self.dir.path().join("store"),
                 data_dir: self.dir.path().join("data"),
                 other_data_dir: false,
             }
@@ -646,10 +722,33 @@ mod tests {
             (name, adding, asked)
         }
 
+        /// Runs `init --local` with these answers, `""` for Enter, then end
+        /// of input.
         async fn run(&self, answers: &[&str]) -> Outcome {
+            let get = async |_: &Published| panic!("it was to use the one built here");
+            self.run_with(&self.init(), answers, get).await
+        }
+
+        /// Runs `init`, where downloading gives `download`.
+        async fn run_downloading(&self, answers: &[&str], download: Result<Vec<u8>>) -> Outcome {
+            let mut init = self.init();
+            init.local = None;
+            for provider in init.published.values_mut() {
+                provider.sha256 = host::install::digest(COMPONENT);
+            }
+            self.run_with(&init, answers, async |_: &Published| download)
+                .await
+        }
+
+        async fn run_with(
+            &self,
+            init: &Init,
+            answers: &[&str],
+            get: impl AsyncFnOnce(&Published) -> Result<Vec<u8>>,
+        ) -> Outcome {
             let mut answers = answers.iter();
             let mut asked = Vec::new();
-            let result = init_asking(&self.init(), &mut |question, default| {
+            let mut ask = |question: &str, default: &str| {
                 asked.push(question.to_string());
                 Ok(answers.next().map(|answer| {
                     if let Some(text) = answer.strip_prefix("edit:") {
@@ -658,9 +757,8 @@ mod tests {
                     }
                     if answer.is_empty() { default } else { answer }.to_string()
                 }))
-            })
-            .await
-            .map(|_| ());
+            };
+            let result = init_asking(init, &mut ask, get).await.map(|_| ());
             Outcome {
                 result,
                 config: std::fs::read_to_string(self.path()).ok(),
@@ -748,6 +846,53 @@ mod tests {
         let text = done.config.unwrap();
         assert!(text.contains("model = \"qwen3:4b\""), "{text}");
         assert!(configured(&text).unwrap().providers[0].keys.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_downloaded_provider_is_saved_only_on_a_yes_and_pinned() {
+        let setup = Setup::new();
+        // Nothing built here is used.
+        std::fs::remove_dir_all(setup.target()).unwrap();
+        let store = setup.init().store;
+        for answers in [&["", "", "n"][..], &["", ""], &["", "", "edit:# theirs\n"]] {
+            let done = setup.run_downloading(answers, Ok(COMPONENT.to_vec())).await;
+            assert_eq!(
+                done.result.is_err(),
+                answers.len() == 3 && answers[2] != "n"
+            );
+            assert!(!store.exists(), "{answers:?}");
+        }
+        std::fs::remove_file(setup.path()).unwrap();
+        let download = Ok(COMPONENT.to_vec());
+        let done = setup.run_downloading(&[OPENAI, "", "y"], download).await;
+        done.result.unwrap();
+        let text = done.config.unwrap();
+        let config: toml::Table = toml::from_str(&text).unwrap();
+        let provider = &config["providers"]["openai"];
+        let path = Path::new(provider["path"].as_str().unwrap());
+        assert!(path.is_absolute() && path.starts_with(&store), "{text}");
+        assert_eq!(std::fs::read(path).unwrap(), COMPONENT);
+        let digest = host::install::digest(COMPONENT);
+        assert_eq!(provider["sha256"].as_str(), Some(digest.as_str()));
+        assert_eq!(provider["signer"].as_str(), Some(SIGNER));
+        // What it may reach is zaun's to say.
+        assert_eq!(
+            provider["allowed_hosts"][0].as_str(),
+            Some("api.openai.com")
+        );
+        assert!(text.contains("${OPENAI_API_KEY}"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_download_that_is_not_the_released_file_is_not_used() {
+        let setup = Setup::new();
+        for download in [Ok(b"another".to_vec()), Err(anyhow::anyhow!("offline"))] {
+            let done = setup.run_downloading(&["", "", "y"], download).await;
+            let error = format!("{:#}", done.result.unwrap_err());
+            assert!(error.contains("No changes saved"), "{error}");
+            assert!(done.config.is_none());
+            assert!(!setup.init().store.exists());
+        }
     }
 
     #[test]
@@ -1052,9 +1197,15 @@ mod tests {
     #[test]
     fn every_kind_has_an_example() {
         for (_, kind) in KINDS {
-            let table = example_table(kind, Path::new("target")).unwrap();
-            let path = format!("target/wasm32-wasip2/release/{kind}.wasm");
-            assert_eq!(table["path"].as_str(), Some(path.as_str()));
+            let released = &published().unwrap()[kind];
+            let from = Reference::parse(&released.from).unwrap().to_string();
+            let name = format!("ghcr.io/adam-james/zaun/provider-{kind}:");
+            assert!(from.starts_with(&name), "{from}");
+            let digest = host::install::normalize_digest(&released.sha256).unwrap();
+            assert_eq!(digest, released.sha256);
+            let table = example_table(kind, Path::new("a.wasm"), Some(released)).unwrap();
+            assert_eq!(table["path"].as_str(), Some("a.wasm"));
+            assert_eq!(table["sha256"].as_str(), Some(digest.as_str()));
             assert!(table["model"].is_str(), "{kind}");
         }
     }
