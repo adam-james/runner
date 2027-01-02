@@ -253,6 +253,22 @@ there.
 `tools add` checks who built the file; the run's summary also has the
 `gh attestation verify` command that does.
 
+### Releasing the providers
+
+Providers in `providers/` are released the same way, with `provider-` in front of
+the name, so `provider-openai-v0.1.0` publishes `providers/openai` to
+`ghcr.io/adam-james/zaun/provider-openai`. Follow steps 1 to 3 above with, for
+example:
+
+```bash
+tool=provider-openai version=0.1.0
+```
+
+A provider has no manifest, as what it may reach comes from the config. It isn't
+in the tool catalog and `zaun tools add` doesn't install it. The run's summary
+has its SHA-256 and the command that checks who built it. For now, `zaun init`
+still uses the ones you build.
+
 ## Python
 
 The `run_python` tool runs a script the model writes and returns what it
