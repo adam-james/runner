@@ -7,10 +7,11 @@ same change through chat. Each step works on its own.
 
 ## 1. Configure a provider with `zaun init`
 
-For the first version, [run `./build.sh`](configuration.md#build-and-run)
-first. Providers are local WebAssembly components and aren't published to
-GHCR yet. If the selected component is missing, show the expected path and
-build instructions. The build script also creates an example `zaun.toml`
+Providers are WebAssembly components published to GHCR. `init` downloads the
+selected one, pinned to a SHA-256 built into zaun and signed by the release
+workflow. With `--local` it uses one
+[built with `./build.sh`](configuration.md#build-and-run), and if that's missing,
+shows the expected path and build instructions. The build script also creates an example `zaun.toml`
 when none exists. Replace it if it's unchanged, so its provider's key isn't
 needed for another one. Otherwise treat it as an existing config.
 
@@ -220,8 +221,8 @@ and the config shows what was saved, so there's no separate log.
 Let people ask which agents can access a service, diagnose a denied
 request, change an existing agent or propose a schedule. Show every affected
 agent before changing a shared tool. Keep schedule approval separate.
-Publishing provider components to GHCR, binary installation, recipes and a
-full setup wizard can wait.
+Updating providers, binary installation, recipes and a full setup wizard can
+wait.
 
 ## How to test the first version
 

@@ -40,6 +40,13 @@ enum Command {
     Init {
         #[arg(long, default_value = "zaun.toml")]
         config: PathBuf,
+        /// Use the provider you built with ./build.sh, in `target/` or
+        /// $CARGO_TARGET_DIR, instead of downloading the released one.
+        #[arg(long)]
+        local: bool,
+        /// Where downloaded components are kept.
+        #[arg(long, value_name = "DIR", default_value_os_t = zaun::install::default_store())]
+        store: PathBuf,
     },
     /// Start the daemon in the foreground. Keep it running for detached jobs.
     Serve {
@@ -499,10 +506,17 @@ async fn main() -> Result<()> {
             .init();
         return service::serve(&config, &args.data_dir, concurrency).await;
     }
-    if let Command::Init { config } = args.command {
+    if let Command::Init {
+        config,
+        local,
+        store,
+    } = args.command
+    {
         return zaun::init::init(zaun::init::Init {
             config,
-            target: zaun::init::default_target(),
+            local: local.then(zaun::init::default_target),
+            published: zaun::init::published()?,
+            store,
             other_data_dir: args.data_dir != default_data_dir(),
             data_dir: args.data_dir,
         })

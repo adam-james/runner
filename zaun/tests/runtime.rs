@@ -2254,6 +2254,27 @@ async fn serve_registry(versions: Vec<(&'static str, Vec<u8>)>) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_provider_is_refused_unless_it_was_released_and_signed() {
+    use zaun::init::{Published, download};
+    let bytes = b"a provider".to_vec();
+    let sha256 = host::install::digest(&bytes);
+    let from = serve_registry(vec![("0.1.0", bytes)]).await;
+    let refused = async |from: String, sha256: &str| {
+        let sha256 = sha256.to_string();
+        let error = download(&Published { from, sha256 }).await.unwrap_err();
+        format!("{error:#}")
+    };
+    let other = host::install::digest(b"another");
+    let error = refused(format!("{from}:0.1.0"), &other).await;
+    assert!(error.contains("not the expected"), "{error}");
+    // The right file, but nothing says who built it.
+    let error = refused(format!("{from}:0.1.0"), &sha256).await;
+    assert!(error.contains("no build attestation"), "{error}");
+    let error = refused(format!("{from}:9.9.9"), &sha256).await;
+    assert!(error.contains("9.9.9"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires WASM fixture build"]
 async fn a_tool_updates_without_getting_more_than_it_had() {
     let fixture = Fixture::new();

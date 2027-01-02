@@ -35,6 +35,17 @@ pub async fn agent_with(
     agent: &str,
     new: &BTreeMap<String, Vec<u8>>,
 ) -> Result<Review> {
+    review(text, agent, new, None).await
+}
+
+/// `agent_with`, with a provider's file that isn't saved yet: where it will be,
+/// and its bytes.
+async fn review(
+    text: &str,
+    agent: &str,
+    new: &BTreeMap<String, Vec<u8>>,
+    provider: Option<(&str, &[u8])>,
+) -> Result<Review> {
     let config: ZaunConfig =
         toml::from_str(text).map_err(|e| Error::msg(format!("parsing config: {e}")))?;
     let agents = crate::resolve_agents(&config)?;
@@ -56,7 +67,15 @@ pub async fn agent_with(
     let mut digests = BTreeMap::new();
     for (kind, name, component) in needed {
         let key = (kind == ComponentKind::Tool, name.clone());
-        let (digest, caps) = match new.get(name).filter(|_| key.0) {
+        let unsaved = if key.0 {
+            new.get(name).map(Vec::as_slice)
+        } else {
+            // By path, as two providers can have the same file.
+            provider
+                .filter(|(path, _)| *path == component.path)
+                .map(|(_, bytes)| bytes)
+        };
+        let (digest, caps) = match unsaved {
             Some(bytes) => (
                 crate::audit::digest(bytes),
                 examine(kind, name, component, bytes)?,
@@ -105,17 +124,27 @@ pub async fn agent_with(
     Ok(Review { text: out, digests })
 }
 
-/// Checks the provider `name`'s component file in the config `text`: that it
-/// can be read, matches its pinned SHA-256 and is a component. `agent` only
-/// covers the providers its agent uses, but the daemon loads them all.
-pub async fn provider(text: &str, name: &str) -> Result<()> {
+/// Checks the agent and the provider `name` in the config `text`. The
+/// provider's component file has to be readable, match its pinned SHA-256 and
+/// be a component, even if the agent uses another: the daemon loads them all.
+/// `bytes` is that file if it isn't saved yet.
+pub async fn setup(text: &str, agent: &str, name: &str, bytes: Option<&[u8]>) -> Result<()> {
     let config: ZaunConfig =
         toml::from_str(text).map_err(|e| Error::msg(format!("parsing config: {e}")))?;
     let provider = config
         .providers
         .get(name)
         .ok_or_else(|| Error::msg(format!("no provider named '{name}'")))?;
-    read(ComponentKind::Provider, name, &provider.component).await?;
+    let new = bytes.map(|bytes| (provider.component.path.as_str(), bytes));
+    review(text, agent, &BTreeMap::new(), new).await?;
+    match bytes {
+        Some(bytes) => {
+            examine(ComponentKind::Provider, name, &provider.component, bytes)?;
+        }
+        None => {
+            read(ComponentKind::Provider, name, &provider.component).await?;
+        }
+    }
     Ok(())
 }
 

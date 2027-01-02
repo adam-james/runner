@@ -77,8 +77,8 @@ rustup target add wasm32-wasip2
 ./build.sh                    # also creates zaun.toml
 ```
 
-Choose a provider. `init` never asks for its key; the config only names the
-variable that holds it:
+Choose a provider, which `init` downloads. It never asks for its key; the config
+only names the variable that holds it:
 
 ```bash
 ./target/release/zaun init

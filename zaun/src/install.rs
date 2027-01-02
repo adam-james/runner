@@ -152,6 +152,29 @@ pub(crate) fn remind_env(approved: &[Grant]) -> String {
     format!("Set where the daemon runs: {}\n", env.join(", "))
 }
 
+/// The file at `from`, its SHA-256 and who built it, refusing one that isn't
+/// `expected` or that `signer` didn't build. Writes nothing.
+pub(crate) async fn fetch(
+    from: &Reference,
+    expected: Option<&str>,
+    signer: Option<&str>,
+) -> Result<(Vec<u8>, String, Option<Build>)> {
+    let registry = Registry::new(from)?;
+    let pulled = registry.pull().await?;
+    let (bytes, manifest) = (pulled.bytes, pulled.manifest_digest);
+    let digest = host::install::digest(&bytes);
+    if let Some(expected) = expected
+        && expected != digest
+    {
+        bail!("{from} is {digest}, not the expected {expected}; nothing was installed");
+    }
+    let bundles = registry.attestations(&manifest).await?;
+    let build = attest::builds(&manifest, &bundles)
+        .and_then(|builds| attest::choose(builds, signer))
+        .with_context(|| format!("{from}; nothing was installed"))?;
+    Ok((bytes, digest, build))
+}
+
 /// A tool that's been downloaded and checked, and isn't saved yet.
 pub(crate) struct Downloaded {
     pub name: String,
@@ -177,20 +200,8 @@ impl Downloaded {
         data_dir: &Path,
         dir: Option<&str>,
     ) -> Result<Self> {
-        let registry = Registry::new(&from)?;
-        let pulled = registry.pull().await?;
-        let (bytes, manifest) = (pulled.bytes, pulled.manifest_digest);
-        let digest = host::install::digest(&bytes);
-        if let Some(expected) = expected
-            && expected != digest
-        {
-            bail!("{from} is {digest}, not the expected {expected}; nothing was installed");
-        }
         // Before anything in it runs, which `inspect` does to ask what it is.
-        let bundles = registry.attestations(&manifest).await?;
-        let build = attest::builds(&manifest, &bundles)
-            .and_then(|builds| attest::choose(builds, signer))
-            .with_context(|| format!("{from}; nothing was installed"))?;
+        let (bytes, digest, build) = fetch(&from, expected, signer).await?;
         let path = stored_path(store, &digest)?;
         let request = host::install::inspect_with_dir(name, &path, bytes.clone(), data_dir, dir)
             .await
