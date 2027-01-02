@@ -154,6 +154,7 @@ pub async fn add(add: Add) -> Result<bool> {
             max_model_calls: None,
             config: add.config,
         },
+        None,
         Terminal(|question: &str| {
             agents::check_terminal()?;
             ask(question)
@@ -472,7 +473,7 @@ pub async fn review(
     };
     // The config's relative paths start from where the daemon runs.
     let _back = WorkingDir::enter(Path::new(&working_dir))?;
-    Ok(if agents::add_asking(add, reviewer).await? {
+    Ok(if agents::add_asking(add, Some(client), reviewer).await? {
         Outcome::Added
     } else {
         Outcome::TurnedDown
@@ -524,7 +525,23 @@ pub async fn review_run(
     }
     if !added.is_empty() {
         reviewer.show("\n");
-        if reviewer.ask("Load it now? Any other edits to the config file load too.")? {
+        // As saved, with whatever else was edited.
+        let config = client.config_file().await?.path;
+        let text =
+            std::fs::read_to_string(&config).with_context(|| format!("reading config {config}"))?;
+        let unset = agents::unset_env(client, &text).await.unwrap_or_default();
+        if let Some(names) = agents::not_set(&unset) {
+            reviewer.show(&format!(
+                "Not loaded: {names} where the daemon runs, and it reads the environment only when \
+                 it starts. Until then it keeps the config it had.\n\
+                 Stop the daemon, set {} there, and start it again:\n{}",
+                if unset.len() == 1 { "it" } else { "them" },
+                unset
+                    .iter()
+                    .map(|name| format!("  export {name}='...'\n"))
+                    .collect::<String>()
+            ));
+        } else if reviewer.ask("Load it now? Any other edits to the config file load too.")? {
             match client.reload_config().await {
                 Ok(reload) => {
                     reviewer.show(&crate::changes::render_reload(&reload));

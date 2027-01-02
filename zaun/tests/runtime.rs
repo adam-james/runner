@@ -2663,6 +2663,7 @@ async fn a_component_that_changes_during_the_review_is_not_what_was_approved() {
         // An empty custom section: other bytes, but the same access.
         let error = zaun::agents::add_asking(
             add("helper"),
+            None,
             Asking(|_: &str| {
                 let mut bytes = std::fs::read(&copy).unwrap();
                 bytes.extend([0, 2, 1, b'x']);
@@ -2677,7 +2678,7 @@ async fn a_component_that_changes_during_the_review_is_not_what_was_approved() {
         assert_eq!(std::fs::read_to_string(&fixture.config).unwrap(), text);
 
         // The changed file is fine once it's what was reviewed.
-        zaun::agents::add_asking(add("helper"), Asking(|_: &str| Ok(true)))
+        zaun::agents::add_asking(add("helper"), None, Asking(|_: &str| Ok(true)))
             .await
             .unwrap();
         assert_ne!(std::fs::read_to_string(&fixture.config).unwrap(), text);
@@ -3139,6 +3140,55 @@ async fn only_keys_typed_after_a_question_answer_it() {
     terminal.type_keys("y\n");
     terminal.wait_for("To talk to it").await;
     assert!(loaded("later").await);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires WASM fixture build"]
+async fn an_agent_whose_key_is_not_set_is_warned_about_and_not_loaded() {
+    let fixture = Fixture::new();
+    let text = with_builder(&fixture);
+    let data = fixture.dir.path().join("service");
+    let _daemon = start(&fixture, &data);
+    let client = connect(&data).await;
+    // Installed since the daemon started, without its key.
+    let parsed: toml::Table = toml::from_str(&text).unwrap();
+    let component = parsed["tools"]["fixture"]["path"].as_str().unwrap();
+    let text = format!(
+        "{text}[tools.keyed]\npath = {component:?}\nallowed_hosts = [\"fixture.invalid\"]\n\
+         headers = {{ x-key = {{ value = \"${{ZAUN_TEST_UNSET}}\", hosts = [\"fixture.invalid\"] }} }}\n"
+    );
+    std::fs::write(&fixture.config, &text).unwrap();
+    let saved = || std::fs::read_to_string(&fixture.config).unwrap();
+    let mut terminal = Terminal::chat(&data, None);
+    terminal.wait_for(PROMPT).await;
+    let propose = "named-tool:propose_changes:\
+                   {\"name\":\"made\",\"provider\":\"fixture\",\"tools\":[\"keyed\"]}\n";
+
+    terminal.type_keys(propose);
+    let shown = terminal.wait_for("Add agent 'made'? [y/N] ").await;
+    let warning = "Warning: ZAUN_TEST_UNSET isn't set where the daemon runs.";
+    assert!(shown.contains(warning), "{shown}");
+    terminal.type_keys("n\n");
+    terminal.wait_for("Not added.").await;
+    terminal.wait_for(PROMPT).await;
+    assert_eq!(saved(), text);
+
+    terminal.type_keys(propose);
+    terminal.wait_for("Add agent 'made'? [y/N] ").await;
+    terminal.type_keys("y\n");
+    let shown = terminal.wait_for("export ZAUN_TEST_UNSET=").await;
+    assert!(
+        shown.contains("Not loaded: ZAUN_TEST_UNSET isn't set"),
+        "{shown}"
+    );
+    assert!(!shown.contains("config reload"), "{shown}");
+    // Nothing else is asked.
+    let shown = terminal.wait_for(PROMPT).await;
+    assert!(!shown.contains("Load it now?"), "{shown}");
+    assert!(saved().contains("[agents.made]"));
+    let agents = client.agents().await.unwrap();
+    assert!(!agents.iter().any(|agent| agent.name == "made"));
 }
 
 #[cfg(unix)]

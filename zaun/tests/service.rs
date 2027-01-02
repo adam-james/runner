@@ -242,6 +242,22 @@ async fn detached_runs_replay_and_reconnect_over_http() {
 }
 
 #[tokio::test]
+async fn unset_env_vars_are_named_and_set_ones_say_nothing() {
+    let h = Harness::new(1).await;
+    let ask = |token: &str| {
+        h.client
+            .post(format!("{}/v1/config/unset-env", h.url))
+            .bearer_auth(token)
+            .json(&json!({"names": ["ZAUN_TEST_UNSET", "PATH", "A=B", ""]}))
+            .send()
+    };
+    let unset = ask("test-token").await.unwrap().text().await.unwrap();
+    assert_eq!(unset, r#"["ZAUN_TEST_UNSET","A=B",""]"#);
+    assert_eq!(ask("wrong").await.unwrap().status(), 401);
+    h.close().await;
+}
+
+#[tokio::test]
 async fn agent_versions_are_stored_once_and_served_by_id() {
     let h = Harness::new(1).await;
     let run =

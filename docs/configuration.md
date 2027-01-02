@@ -401,6 +401,12 @@ yes in the conversation, or before the question appears, adds nothing. If a
 proposal can't be used, such as one naming a tool that isn't there, zaun tells
 the builder why, up to twice in a row.
 
+If the config would need an environment variable that isn't set where the daemon
+runs, such as a new tool's API key, the review warns you before you answer. If
+you add the agent anyway, zaun doesn't offer to load it. The daemon reads its
+environment only when it starts, so stop it, set the variable and start it
+again. It won't start without it.
+
 Proposals are reviewed only in `zaun chat` and `zaun tui`, for messages sent from
 there, with both input and output at a terminal. With either redirected, or in
 `zaun run` or a scheduled run, they do nothing. `zaun chat` asks as soon as the

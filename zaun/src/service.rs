@@ -460,6 +460,7 @@ impl Service {
             .route("/v1/components", get(list_components))
             .route("/v1/config", get(config_file))
             .route("/v1/config/reload", post(reload_config))
+            .route("/v1/config/unset-env", post(unset_env))
             .route("/v1/sessions", get(list_sessions).post(create_session))
             .route("/v1/sessions/{id}/audit", get(session_audit))
             .route("/v1/runs", get(list_runs).post(submit))
@@ -981,6 +982,18 @@ async fn config_file(State(s): State<Service>) -> Result<Json<ConfigFile>, ApiEr
         path: path.to_string_lossy().into_owned(),
         working_dir: working_dir.to_string_lossy().into_owned(),
     }))
+}
+
+#[derive(Deserialize)]
+struct EnvNames {
+    names: Vec<String>,
+}
+
+/// Which of the env vars named a config couldn't use, as it would need them
+/// here. Never says what one that's set holds.
+async fn unset_env(Json(EnvNames { names }): Json<EnvNames>) -> Json<Vec<String>> {
+    let unset = |name: &String| std::env::var(name).is_err();
+    Json(names.into_iter().filter(unset).collect())
 }
 
 async fn reload_config(State(s): State<Service>) -> Result<Json<ConfigReload>, ApiError> {
