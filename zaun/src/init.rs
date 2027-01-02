@@ -62,99 +62,142 @@ pub async fn init(init: Init) -> Result<()> {
     let Some(ready) = init_asking(&init, &mut ask).await? else {
         return Ok(());
     };
-    let builder = offer_builder(&init, &ready, &mut ask, builder::add).await?;
+    let builder = match offer_builder(&init, &ready, &mut ask, builder::add).await? {
+        Offer::There(name) => Some(name),
+        Offer::Not(why) => {
+            println!("{why}");
+            None
+        }
+    };
     next(&init, &ready, builder.as_deref())
 }
 
-/// Offers to add the builder with `add`, unless there's one. Returns its name
-/// if there is now. The provider is already saved, so failing to add it is
-/// only reported.
+/// What came of offering the builder.
+enum Offer {
+    /// The config has one, with this name.
+    There(String),
+    /// It doesn't. Says so, and how to add it later.
+    Not(String),
+}
+
+/// Offers to add the builder with `add`, unless there's one. The provider is
+/// already saved, so failing to add it is only reported.
 async fn offer_builder(
     init: &Init,
     ready: &Ready,
     ask: &mut Ask<'_>,
     add: impl AsyncFnOnce(builder::Add) -> Result<bool>,
-) -> Result<Option<String>> {
+) -> Result<Offer> {
     if let Some(name) = builder::existing(&ready.text, &init.data_dir)? {
-        return Ok(Some(name));
+        return Ok(Offer::There(name));
     }
     println!(
         "\nThe builder is an agent that helps you set up others. Tell it what you want, and it \
          proposes an agent for you to review. Adding it downloads its two tools, and shows what \
          they can reach before you decide."
     );
-    if !yes(ask("Add the builder? [y/N]", "")?) {
-        println!(
-            "Not added. To add it later: `{}`.",
-            add_builder(init, ready)?
-        );
-        return Ok(None);
-    }
     let config: toml::Table = toml::from_str(&ready.text).context("parsing config")?;
     let agents = config.get("agents").and_then(|agents| agents.as_table());
     let taken = |name: &str| agents.is_some_and(|agents| agents.contains_key(name));
-    let Some(name) = free_name("an agent named", "builder", &taken, ask)? else {
-        return Ok(None);
-    };
     // An agent on a provider without a model has to say which.
     let found = configured(&ready.text).map_err(|e| anyhow::anyhow!("{e}"))?;
-    let model = match (
-        provider(&ready.text, &ready.provider)?.model,
-        found.default_agent,
-    ) {
-        (Some(_), _) => None,
-        (None, Some((of, Some(model)))) if of == ready.provider => Some(model),
-        _ => match ask_model(ask, "")? {
+    let needs_model = provider(&ready.text, &ready.provider)?.model.is_none();
+    let model = found
+        .default_agent
+        .filter(|(of, _)| needs_model && *of == ready.provider)
+        .and_then(|(_, model)| model);
+    // With what's been settled so far, or else what would be suggested.
+    let later = |name: Option<&str>, model: Option<&str>| {
+        let name = name.map_or_else(|| unused("builder", &taken), Into::into);
+        let model = model.or(needs_model.then_some("MODEL"));
+        let command = add_builder(init, ready, &name, model)?;
+        anyhow::Ok(format!("To add it later: `{command}`."))
+    };
+    let not_added = |name: Option<&str>, model: Option<&str>| {
+        anyhow::Ok(Offer::Not(format!("Not added. {}", later(name, model)?)))
+    };
+
+    if !yes(ask("Add the builder? [y/N]", "")?) {
+        return not_added(None, model.as_deref());
+    }
+    let Some(name) = free_name("an agent named", "builder", &taken, ask)? else {
+        return not_added(None, model.as_deref());
+    };
+    let model = if needs_model && model.is_none() {
+        match ask_model(ask, "")? {
             Some(model) => Some(model),
-            None => return Ok(None),
-        },
+            None => return not_added(Some(&name), None),
+        }
+    } else {
+        model
     };
     println!();
     let added = add(builder::Add {
         name: name.clone(),
         provider: Some(ready.provider.clone()),
-        model,
+        model: model.clone(),
         config: init.config.clone(),
         store: default_store(),
         data_dir: init.data_dir.clone(),
         yes: false,
     })
     .await;
-    match added {
-        Ok(added) => Ok(added.then_some(name)),
-        Err(error) => {
-            println!(
-                "Couldn't add the builder: {}\nThe rest is set up. To try again: `{}`.",
-                printable(&format!("{error:#}")),
-                add_builder(init, ready)?
-            );
-            Ok(None)
-        }
+    Ok(match added {
+        Ok(true) => Offer::There(name),
+        // The review has said that it wasn't.
+        Ok(false) => Offer::Not(later(Some(&name), model.as_deref())?),
+        Err(error) => Offer::Not(format!(
+            "Couldn't add the builder: {}\nThe rest is set up. {}",
+            printable(&format!("{error:#}")),
+            later(Some(&name), model.as_deref())?
+        )),
+    })
+}
+
+/// `text` as one argument in a command to copy into a shell.
+fn quoted(text: &str) -> String {
+    let text = printable(text);
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./:@%+=,".contains(c);
+    if !text.is_empty() && text.chars().all(plain) {
+        text
+    } else {
+        format!("'{}'", text.replace('\'', r"'\''"))
     }
 }
 
 /// How to run zaun for the same daemon.
 fn zaun(init: &Init) -> String {
     if init.other_data_dir {
-        let dir = printable(&init.data_dir.display().to_string());
-        format!("zaun --data-dir {dir}")
+        let dir = init.data_dir.display().to_string();
+        format!("zaun --data-dir {}", quoted(&dir))
     } else {
         "zaun".into()
     }
 }
 
+/// `--config`, for a command that looks for `zaun.toml` otherwise.
+fn config_flag(init: &Init) -> String {
+    if init.config == Path::new("zaun.toml") {
+        return String::new();
+    }
+    format!(" --config {}", quoted(&init.config.display().to_string()))
+}
+
 /// The command that adds the builder as `init` would have.
-fn add_builder(init: &Init, ready: &Ready) -> Result<String> {
-    let mut command = format!("{} agents add-builder", zaun(init));
-    if init.config != Path::new("zaun.toml") {
-        command += &format!(" --config {}", ready.shown);
+fn add_builder(init: &Init, ready: &Ready, name: &str, model: Option<&str>) -> Result<String> {
+    let mut command = format!("{} agents add-builder{}", zaun(init), config_flag(init));
+    if name != "builder" {
+        command += &format!(" --name {}", quoted(name));
     }
     let found = configured(&ready.text).map_err(|e| anyhow::anyhow!("{e}"))?;
     if found
         .default_agent
         .is_none_or(|(of, _)| of != ready.provider)
     {
-        command += &format!(" --provider {}", printable(&ready.provider));
+        command += &format!(" --provider {}", quoted(&ready.provider));
+    }
+    if let Some(model) = model {
+        command += &format!(" --model {}", quoted(model));
     }
     Ok(command)
 }
@@ -172,6 +215,14 @@ fn ask_model(ask: &mut Ask<'_>, default: &str) -> Result<Option<String>> {
     }
 }
 
+/// The `usual` name, or with the first number that isn't `taken`.
+fn unused(usual: &str, taken: &dyn Fn(&str) -> bool) -> String {
+    std::iter::once(usual.to_string())
+        .chain((2..).map(|n| format!("{usual}-{n}")))
+        .find(|name| !taken(name))
+        .expect("there's always another number")
+}
+
 /// The `usual` name, or another if that's `taken`. `what` is what has it.
 fn free_name(
     what: &str,
@@ -181,10 +232,7 @@ fn free_name(
 ) -> Result<Option<String>> {
     let mut name = usual.to_string();
     while taken(&name) {
-        let free = (2..)
-            .map(|n| format!("{usual}-{n}"))
-            .find(|name| !taken(name))
-            .expect("there's always another number");
+        let free = unused(usual, taken);
         println!("There's already {what} {name}, which stays as it is.");
         match ask("Name for the new one?", &free)? {
             Some(answer) => name = answer,
@@ -421,7 +469,10 @@ fn next(init: &Init, ready: &Ready, builder: Option<&str>) -> Result<()> {
     {
         println!(
             "The default agent uses {of}. For an agent that uses this one: \
-             `zaun agents add NAME --provider {name}{}`.",
+             `{} agents add NAME{} --provider {}{}`.",
+            zaun(init),
+            config_flag(init),
+            quoted(name),
             // Without a model of its own, each agent has to say which.
             if chosen.model.is_none() {
                 " --model MODEL"
@@ -431,19 +482,28 @@ fn next(init: &Init, ready: &Ready, builder: Option<&str>) -> Result<()> {
         );
     }
     print!("{}", variables(shown, &found, &chosen));
+    print!("{}", commands(init, builder));
+    Ok(())
+}
+
+/// The commands to start with.
+fn commands(init: &Init, builder: Option<&str>) -> String {
     let zaun = zaun(init);
-    println!("\nStart the daemon:  {zaun} serve --config {shown}\nThen chat:         {zaun} chat");
+    let config = quoted(&init.config.display().to_string());
+    let mut out = format!(
+        "\nStart the daemon:  {zaun} serve --config {config}\nThen chat:         {zaun} chat\n"
+    );
     if let Some(builder) = builder {
-        println!(
-            "Or add agents:     {zaun} chat --agent {}",
-            printable(builder)
+        out += &format!(
+            "Or add agents:     {zaun} chat --agent {}\n",
+            quoted(builder)
         );
     }
-    println!(
+    out += &format!(
         "\nIf it's already running, `{zaun} config reload` loads the change. A new or changed \
-         variable needs a restart."
+         variable needs a restart.\n"
     );
-    Ok(())
+    out
 }
 
 /// Which env vars to set: the chosen provider's keys, then the names of any
@@ -577,25 +637,12 @@ mod tests {
             answers: &[&str],
             added: Result<bool>,
         ) -> (Option<String>, Option<builder::Add>, Vec<String>) {
-            let ready = Ready {
-                shown: "zaun.toml".into(),
-                text: text.into(),
-                provider: provider.into(),
+            let init = self.init();
+            let (offer, adding, asked) = offer(&init, text, provider, answers, added).await;
+            let name = match offer {
+                Offer::There(name) => Some(name),
+                Offer::Not(_) => None,
             };
-            let (mut adding, mut asked) = (None, Vec::new());
-            let mut answers = answers.iter();
-            let mut ask = |question: &str, default: &str| {
-                asked.push(question.to_string());
-                Ok(answers
-                    .next()
-                    .map(|a| if a.is_empty() { default } else { a }.to_string()))
-            };
-            let name = offer_builder(&self.init(), &ready, &mut ask, async |add| {
-                adding = Some(add);
-                added
-            })
-            .await
-            .unwrap();
             (name, adding, asked)
         }
 
@@ -620,6 +667,61 @@ mod tests {
                 asked,
             }
         }
+    }
+
+    async fn offer(
+        init: &Init,
+        text: &str,
+        provider: &str,
+        answers: &[&str],
+        added: Result<bool>,
+    ) -> (Offer, Option<builder::Add>, Vec<String>) {
+        let ready = Ready {
+            shown: "zaun.toml".into(),
+            text: text.into(),
+            provider: provider.into(),
+        };
+        let (mut adding, mut asked) = (None, Vec::new());
+        let mut answers = answers.iter();
+        let mut ask = |question: &str, default: &str| {
+            asked.push(question.to_string());
+            Ok(answers
+                .next()
+                .map(|a| if a.is_empty() { default } else { a }.to_string()))
+        };
+        let name = offer_builder(init, &ready, &mut ask, async |add| {
+            adding = Some(add);
+            added
+        })
+        .await
+        .unwrap();
+        (name, adding, asked)
+    }
+
+    /// The arguments a shell would pass for the command in what was said after
+    /// `offer`, which has to end without the builder.
+    async fn later(
+        init: &Init,
+        text: &str,
+        provider: &str,
+        answers: &[&str],
+        added: Result<bool>,
+    ) -> Vec<String> {
+        let (Offer::Not(said), ..) = offer(init, text, provider, answers, added).await else {
+            panic!("it was added");
+        };
+        arguments(said.split('`').nth(1).unwrap())
+    }
+
+    fn arguments(command: &str) -> Vec<String> {
+        let script = format!("zaun() {{ printf '%s\\n' \"$@\"; }}; {command}");
+        let out = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{command}");
+        let out = String::from_utf8(out.stdout).unwrap();
+        out.lines().map(Into::into).collect()
     }
 
     const OPENAI: &str = "2";
@@ -819,28 +921,85 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_command_to_add_the_builder_later_says_what_is_not_usual() {
+    fn offline() -> Result<bool> {
+        Err(anyhow::anyhow!("offline"))
+    }
+
+    const ADD: [&str; 2] = ["agents", "add-builder"];
+
+    #[tokio::test]
+    async fn adding_it_later_uses_a_name_that_is_free() {
         let setup = Setup::new();
         let mut init = setup.init();
         init.config = "zaun.toml".into();
-        let mut ready = Ready {
-            shown: "zaun.toml".into(),
-            text: existing(&setup),
-            provider: "zed".into(),
-        };
-        let command = add_builder(&init, &ready).unwrap();
-        assert_eq!(command, "zaun agents add-builder");
-        init.config = "b.toml".into();
-        init.data_dir = "/d".into();
+        let text = existing(&setup);
+        assert_eq!(later(&init, &text, "zed", &["n"], offline()).await, ADD);
+        assert_eq!(later(&init, &text, "zed", &["y"], offline()).await, ADD);
+        let text = text + "[agents.builder]\nprovider = \"zed\"\n";
+        // Declined, left at the name, turned down in the review, or failed.
+        for (answers, added, name) in [
+            (&["n"][..], offline(), "builder-2"),
+            (&["y"], offline(), "builder-2"),
+            (&["y", "helper"], Ok(false), "helper"),
+            (&["y", "helper"], offline(), "helper"),
+        ] {
+            let command = later(&init, &text, "zed", answers, added).await;
+            assert_eq!(command, [&ADD[..], &["--name", name]].concat());
+        }
+    }
+
+    #[tokio::test]
+    async fn adding_it_later_says_the_model_if_the_provider_has_none() {
+        let setup = Setup::new();
+        let mut init = setup.init();
+        init.config = "zaun.toml".into();
+        let text = existing(&setup);
+        let text = text
+            .replace("model = \"a\"\n", "")
+            .replace("model = \"z\"\n", "");
+        // The default agent's.
+        for answer in ["n", "y"] {
+            let command = later(&init, &text, "zed", &[answer], offline()).await;
+            assert_eq!(command, [&ADD[..], &["--model", "override"]].concat());
+        }
+        // Only known once it's been typed.
+        for (answers, model) in [
+            (&["n"][..], "MODEL"),
+            (&["y"], "MODEL"),
+            (&["y", "my model"], "my model"),
+        ] {
+            let command = later(&init, &text, "anthropic", answers, offline()).await;
+            let flags = ["--provider", "anthropic", "--model", model];
+            assert_eq!(command, [&ADD[..], &flags].concat());
+        }
+    }
+
+    #[tokio::test]
+    async fn paths_in_commands_survive_a_shell() {
+        let setup = Setup::new();
+        let mut init = setup.init();
+        init.config = "my config's $HOME.toml".into();
+        init.data_dir = "/tmp/my data".into();
         init.other_data_dir = true;
-        ready.shown = "b.toml".into();
-        ready.provider = "anthropic".into();
-        let command = add_builder(&init, &ready).unwrap();
-        assert_eq!(
-            command,
-            "zaun --data-dir /d agents add-builder --config b.toml --provider anthropic"
-        );
+        let text = existing(&setup);
+        let data = ["--data-dir", "/tmp/my data"];
+        let config = ["--config", "my config's $HOME.toml"];
+        for answer in ["n", "y"] {
+            let command = later(&init, &text, "zed", &[answer], offline()).await;
+            assert_eq!(command, [&data[..], &ADD, &config].concat());
+        }
+        let text = commands(&init, Some("builder"));
+        let command = |label: &str| {
+            let line = text.lines().find_map(|line| line.strip_prefix(label));
+            arguments(line.unwrap())
+        };
+        let serve = [&data[..], &["serve"], &config].concat();
+        assert_eq!(command("Start the daemon:"), serve);
+        assert_eq!(command("Then chat:"), [&data[..], &["chat"]].concat());
+        let chat = [&data[..], &["chat", "--agent", "builder"]].concat();
+        assert_eq!(command("Or add agents:"), chat);
+        let reload = arguments(text.split('`').nth(1).unwrap());
+        assert_eq!(reload, [&data[..], &["config", "reload"]].concat());
     }
 
     #[tokio::test]
